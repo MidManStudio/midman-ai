@@ -89,6 +89,24 @@ on:
         description: 'Batches of held-out data per evaluation (16 is 32,768 tokens at batch 8 x 256; more gives a steadier number)'
         type: string
         default: '16'
+      quality_filter:
+        description: 'Leave out generated files, minified files and files with very long lines from the sample'
+        type: choice
+        default: 'false'
+        options:
+          - 'false'
+          - 'true'
+      near_dup:
+        description: 'Leave out files that are nearly a file already kept, or nearly a held-out file'
+        type: choice
+        default: 'false'
+        options:
+          - 'false'
+          - 'true'
+      min_code_kb:
+        description: 'Leave out a source with less than this many KB of code of its category (0 keeps all)'
+        type: string
+        default: '0'
       resume_run_id:
         description: 'Id of an earlier run of this workflow to continue (empty starts a new run)'
         type: string
@@ -124,6 +142,9 @@ jobs:
       HOLDOUT_PERCENT: ${{ inputs.holdout_percent }}
       RESUME_RUN_ID: ${{ inputs.resume_run_id }}
       EVAL_BATCHES: ${{ inputs.eval_batches }}
+      QUALITY_FILTER: ${{ inputs.quality_filter }}
+      NEAR_DUP: ${{ inputs.near_dup }}
+      MIN_CODE_KB: ${{ inputs.min_code_kb }}
 
     steps:
       - name: Checkout
@@ -212,7 +233,7 @@ jobs:
             if [ "$kind" = code ]; then mb="$CODE_MB"; else mb="$DOCS_MB"; fi
             python3 scripts/ingest.py files --manifest "$MANIFEST" --accepted usable.txt \
               --dest data-src --kind "$kind" --sample-mb "$mb" --sample-seed "$SEED" \
-              --max-source-share "$MAX_SOURCE_SHARE" \
+              --max-source-share "$MAX_SOURCE_SHARE" --min-code-kb "$MIN_CODE_KB" \
               --holdout-percent "$HOLDOUT_PERCENT" --holdout-out "held-$kind.tsv" \
               --out "train-$kind.tsv" 2>&1 | tee -a ingest-raw.txt
           done
@@ -220,9 +241,44 @@ jobs:
           cat held-code.tsv held-docs.tsv | cut -f4 > held-files.txt
           wc -l train-files.txt held-files.txt | tee -a ingest-raw.txt
 
+      # The filters act on the sample, never on the held-out files (so the held-out set is the
+      # same with them on and off), but a sample file that is nearly a held-out file is left out.
+      - name: Filter the corpus
+        id: filter
+        if: steps.corpus.outcome == 'success'
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          echo "=== filter ===" | tee -a ingest-raw.txt
+          if [ "$QUALITY_FILTER" != true ] && [ "$NEAR_DUP" != true ]; then
+            echo "filter: off" | tee -a ingest-raw.txt
+            exit 0
+          fi
+          flags=()
+          [ "$QUALITY_FILTER" = true ] || flags+=(--no-quality)
+          [ "$NEAR_DUP" = true ] || flags+=(--no-near-dup)
+          cp train-files.txt train-files.unfiltered.txt
+          cat train-code.tsv train-docs.tsv > train-all.tsv
+          cat held-code.tsv held-docs.tsv > held-all.tsv
+          cargo run -q --release --locked -p midman-data --example filter_files -- \
+            --held held-all.tsv --out train-files.txt --rejects filter-rejects.tsv \
+            "${flags[@]}" < train-all.tsv 2> filter-report.txt || {
+              tee -a ingest-raw.txt < filter-report.txt
+              exit 1
+            }
+          tee -a ingest-raw.txt < filter-report.txt
+          {
+            echo "### midman-ai filter"
+            echo ""
+            echo '```'
+            grep '^filter:' filter-report.txt | sed 's/^filter: //'
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          wc -l train-files.unfiltered.txt train-files.txt | tee -a ingest-raw.txt
+
       - name: Train the vocabulary
         id: tokenizer
-        if: steps.corpus.outcome == 'success'
+        if: steps.filter.outcome == 'success'
         continue-on-error: true
         run: |
           set -o pipefail
@@ -310,7 +366,7 @@ jobs:
       - name: Say what happened
         if: always()
         env:
-          STEP_OUTCOMES: policy=${{ steps.policy.outcome }},fetch=${{ steps.fetch.outcome }},notices=${{ steps.notices.outcome }},corpus=${{ steps.corpus.outcome }},tokenizer=${{ steps.tokenizer.outcome }},shards=${{ steps.shards.outcome }},previous=${{ steps.previous.outcome }},train=${{ steps.train.outcome }},summary=${{ steps.summary.outcome }}
+          STEP_OUTCOMES: policy=${{ steps.policy.outcome }},fetch=${{ steps.fetch.outcome }},notices=${{ steps.notices.outcome }},corpus=${{ steps.corpus.outcome }},filter=${{ steps.filter.outcome }},tokenizer=${{ steps.tokenizer.outcome }},shards=${{ steps.shards.outcome }},previous=${{ steps.previous.outcome }},train=${{ steps.train.outcome }},summary=${{ steps.summary.outcome }}
         run: |
           {
             echo "### Steps"
@@ -333,6 +389,8 @@ jobs:
             ingest-raw.txt
             policy-report.tsv
             notices.tsv
+            filter-report.txt
+            filter-rejects.tsv
           retention-days: 14
           if-no-files-found: warn
 
@@ -341,7 +399,7 @@ jobs:
       - name: Fail if a step failed
         if: always()
         env:
-          STEP_OUTCOMES: policy=${{ steps.policy.outcome }},fetch=${{ steps.fetch.outcome }},notices=${{ steps.notices.outcome }},corpus=${{ steps.corpus.outcome }},tokenizer=${{ steps.tokenizer.outcome }},shards=${{ steps.shards.outcome }},train=${{ steps.train.outcome }},summary=${{ steps.summary.outcome }}
+          STEP_OUTCOMES: policy=${{ steps.policy.outcome }},fetch=${{ steps.fetch.outcome }},notices=${{ steps.notices.outcome }},corpus=${{ steps.corpus.outcome }},filter=${{ steps.filter.outcome }},tokenizer=${{ steps.tokenizer.outcome }},shards=${{ steps.shards.outcome }},train=${{ steps.train.outcome }},summary=${{ steps.summary.outcome }}
           PREVIOUS: ${{ steps.previous.outcome }}
         run: |
           set -eu
