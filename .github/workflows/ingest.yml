@@ -14,7 +14,10 @@
 #             reStructuredText without release notes), where the documentation is, sources
 #             with no file of their category, files that are not UTF-8, files with a very
 #             long line, and everything fetched by extension. It also writes the list of
-#             files training would read. Nothing is trained and no shard is written.
+#             files training would read. It then measures what the quality filters and the
+#             near-duplicate check would leave out of all of it (examples/filter_files.rs, with
+#             5 percent of the sources held out as Train does). Nothing is trained and no shard
+#             is written.
 #
 #   discover  Builds a NEW proposed manifest: the most downloaded crates on crates.io (Rust),
 #             the most starred Rust repositories on GitHub (their license is read from the
@@ -206,10 +209,37 @@ jobs:
           python3 scripts/ingest.py files --manifest "$MANIFEST" --accepted usable.txt \
             --dest data-src --out files.tsv 2>&1 | tee -a ingest-raw.txt
 
+      # What the quality filters and the near-duplicate check would leave out of the whole
+      # corpus, with 5 percent of the sources held out the way Train does it. Nothing is changed.
+      - name: Measure the quality filters
+        id: filters
+        if: steps.files.outcome == 'success'
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          echo "=== filters ===" | tee -a ingest-raw.txt
+          python3 scripts/ingest.py files --manifest "$MANIFEST" --accepted usable.txt \
+            --dest data-src --holdout-percent 5 --holdout-out held.tsv --out train.tsv \
+            2>&1 | tee -a ingest-raw.txt
+          cargo run -q --release --locked -p midman-data --example filter_files -- \
+            --held held.tsv --out kept.txt --rejects filter-rejects.tsv \
+            < train.tsv 2> filter-report.txt || {
+              tee -a ingest-raw.txt < filter-report.txt
+              exit 1
+            }
+          tee -a ingest-raw.txt < filter-report.txt
+          {
+            echo "### midman-ai filter"
+            echo ""
+            echo '```'
+            grep '^filter:' filter-report.txt | sed 's/^filter: //'
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
       - name: Say what happened
         if: always()
         env:
-          STEP_OUTCOMES: build=${{ steps.build.outcome }},policy=${{ steps.policy.outcome }},fetch=${{ steps.fetch.outcome }},notices=${{ steps.notices.outcome }},measure=${{ steps.measure.outcome }},files=${{ steps.files.outcome }}
+          STEP_OUTCOMES: build=${{ steps.build.outcome }},policy=${{ steps.policy.outcome }},fetch=${{ steps.fetch.outcome }},notices=${{ steps.notices.outcome }},measure=${{ steps.measure.outcome }},files=${{ steps.files.outcome }},filters=${{ steps.filters.outcome }}
         run: |
           {
             echo "### Steps"
@@ -230,13 +260,15 @@ jobs:
             usable.txt
             notices.tsv
             files.tsv
+            filter-report.txt
+            filter-rejects.tsv
           retention-days: 30
           if-no-files-found: warn
 
       - name: Fail if a step failed
         if: always()
         env:
-          STEP_OUTCOMES: build=${{ steps.build.outcome }},policy=${{ steps.policy.outcome }},fetch=${{ steps.fetch.outcome }},notices=${{ steps.notices.outcome }},measure=${{ steps.measure.outcome }},files=${{ steps.files.outcome }}
+          STEP_OUTCOMES: build=${{ steps.build.outcome }},policy=${{ steps.policy.outcome }},fetch=${{ steps.fetch.outcome }},notices=${{ steps.notices.outcome }},measure=${{ steps.measure.outcome }},files=${{ steps.files.outcome }},filters=${{ steps.filters.outcome }}
         run: |
           set -eu
           case "$STEP_OUTCOMES" in
