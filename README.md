@@ -22,7 +22,7 @@ Status as of 2026-10-31. Working means it has code, tests and a document in `doc
 | `midman-optim` | AdamW (its state can be saved and restored), warmup-and-cosine schedule, gradient clipping | 🟢 Working |
 | `midman-checkpoint` | Weights in the standard safetensors format; the state of a training run is stored in the same format | 🟢 Working |
 | `midman-tokenizer` | Byte-level BPE with a trainer, special tokens and a code-and-shell pre-tokenizer | 🟢 Working |
-| `midman-data` | License policy, source manifest, secret scrubber, exact deduplication, token shards, batcher | 🟡 In progress (ingestion works on 480 sources; no quality filters or near-duplicate detection yet) |
+| `midman-data` | License policy, source manifest, secret scrubber, exact and near-duplicate removal, quality filters, token shards, batcher | 🟡 In progress (ingestion works on 480 sources; quality filters and near-duplicate detection exist and are off by default) |
 | `midman-api` | Safe Rust API and a C ABI, also compiled to WebAssembly for the website | 🟢 Working |
 | `benches/midman-bench` | Benchmarks with plain C twins as baselines | 🟢 Working |
 | `midman-training` | The training loop: steps, held-out loss, a state that can be saved and resumed | 🟡 In progress (one thread; no gradient accumulation) |
