@@ -25,7 +25,7 @@ impl Hash for Digest {
 
 /// A hasher that passes through the one `u64` it is given.
 #[derive(Default)]
-struct PassThrough(u64);
+pub(crate) struct PassThrough(u64);
 
 impl Hasher for PassThrough {
     fn finish(&self) -> u64 {

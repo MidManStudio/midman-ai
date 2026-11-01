@@ -16,6 +16,7 @@ Standard library only (plus the `git` program). Four commands:
     ingest.py files    --manifest manifest.txt --accepted ids.txt --dest DIR --out files.tsv
                        [--kind all|code|docs] [--max-bytes N] [--sample-mb N] [--sample-seed N]
                        [--max-source-share F] [--holdout-percent P --holdout-out FILE]
+                       [--min-code-kb N]
     ingest.py measure  --manifest manifest.txt --accepted ids.txt --dest DIR --out results.json
                        [--markdown FILE] [--report check_manifest.tsv] [--note TEXT]
     ingest.py report   --report check_manifest.tsv --markdown FILE [--note TEXT]
@@ -421,6 +422,16 @@ def select_files(dest, category, max_bytes, kind="code"):
                 continue
             found.append(path)
     return sorted(found)
+
+
+def source_code_bytes(root, category, max_bytes):
+    """Bytes of the usable code files of one source (the files `files --kind code` would list)."""
+    total = 0
+    for path in select_files(root, category, max_bytes, "code"):
+        stats = file_stats(path)
+        if stats is not None and stats[1]:
+            total += stats[0]
+    return total
 
 
 def sample_rows(rows, budget_bytes, seed, max_share=1.0):
@@ -1260,12 +1271,16 @@ def cmd_files(args):
         raise IngestError("--holdout-percent must be between 0 and 50")
     if args.holdout_percent > 0 and not args.holdout_out:
         raise IngestError("--holdout-percent needs --holdout-out")
+    if args.min_code_kb < 0:
+        raise IngestError("--min-code-kb cannot be negative")
+    min_code_bytes = round(args.min_code_kb * 1000)
     with open(args.manifest, encoding="utf-8") as handle:
         records = {r["id"]: r for r in read_manifest(handle.read())}
     with open(args.accepted, encoding="utf-8") as handle:
         wanted = [line.strip() for line in handle if line.strip()]
     kinds = ("code", "docs") if args.kind == "all" else (args.kind,)
     by_kind = {kind: [] for kind in kinds}
+    small = []
     for ident in wanted:
         record = records.get(ident)
         if record is None:
@@ -1273,6 +1288,7 @@ def cmd_files(args):
         root = source_dir(args.dest, ident)
         if not os.path.isdir(root):
             raise IngestError("`" + ident + "` has not been fetched into " + args.dest)
+        rows = {kind: [] for kind in kinds}
         for kind in kinds:
             for path in select_files(root, record["category"], args.max_bytes, kind):
                 stats = file_stats(path)
@@ -1280,7 +1296,17 @@ def cmd_files(args):
                     continue
                 line = "\t".join([record["category"], kind, ident, path]) + "\n"
                 key = ident + "\0" + os.path.relpath(path, root)
-                by_kind[kind].append((key, ident, stats[0], (record["category"], line, stats[0])))
+                rows[kind].append((key, ident, stats[0], (record["category"], line, stats[0])))
+        if min_code_bytes > 0:
+            if "code" in kinds:
+                code_bytes = sum(row[2] for row in rows["code"])
+            else:
+                code_bytes = source_code_bytes(root, record["category"], args.max_bytes)
+            if code_bytes < min_code_bytes:
+                small.append(ident)
+                continue
+        for kind in kinds:
+            by_kind[kind].extend(rows[kind])
     counts = {}
     sizes = {}
     outputs = [("", args.out, 100 - args.holdout_percent)]
@@ -1313,6 +1339,12 @@ def cmd_files(args):
         sys.stderr.write(
             "files: %s%s %s: %d (%s MB)\n"
             % (label, category, kind, count, megabytes(sizes[(label, category, kind)]))
+        )
+    if small:
+        shown = ", ".join(small[:10]) + (", ..." if len(small) > 10 else "")
+        sys.stderr.write(
+            "files: left out %d sources with under %s KB of code: %s\n"
+            % (len(small), args.min_code_kb, shown)
         )
 
 
@@ -1412,6 +1444,11 @@ def build_parser():
     files.add_argument(
         "--max-source-share", type=float, default=1.0,
         help="with a sample: no source gives more than this share of it (0 to 1)",
+    )
+    files.add_argument(
+        "--min-code-kb", type=float, default=0,
+        help="leave out a source (code and docs) whose usable code files add up to less than "
+        "this many KB (0 keeps all): drops repositories that are not projects of their category",
     )
     files.set_defaults(run=cmd_files)
     return parser

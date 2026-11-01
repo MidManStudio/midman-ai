@@ -990,6 +990,71 @@ class FilesCommandTests(unittest.TestCase):
                  "files: shell code: 2 (0.0 MB)", "files: shell docs: 1 (0.0 MB)"],
             )
 
+    def test_a_source_with_too_little_code_is_left_out_whole(self):
+        with tempfile.TemporaryDirectory() as root:
+            manifest, accepted, dest = self.make(root)
+            out = os.path.join(root, "f.tsv")
+            base = ["files", "--manifest", manifest, "--accepted", accepted, "--dest", dest, "--out", out]
+
+            def listed(extra):
+                code, _o, err = self.run_main(base + extra)
+                self.assertEqual(code, 0, err)
+                with open(out, encoding="utf-8") as handle:
+                    rows = [line.split("\t") for line in handle.read().splitlines()]
+                return {(r[2], r[1]) for r in rows}, err
+
+            # t/code and t/last have 10 bytes of code each, t/scripts has 20.
+            everything, _e = listed([])
+            self.assertEqual(len(everything), 5)
+            kept, err = listed(["--min-code-kb", "0.011"])
+            self.assertEqual(kept, {("t/scripts", "code"), ("t/scripts", "docs")})
+            self.assertIn("files: left out 2 sources with under 0.011 KB of code: t/code, t/last", err)
+            # Exactly at the limit stays; one byte under goes.
+            kept, _e = listed(["--min-code-kb", "0.02"])
+            self.assertEqual(kept, {("t/scripts", "code"), ("t/scripts", "docs")})
+            kept, err = listed(["--min-code-kb", "0.021"])
+            self.assertEqual(kept, set())
+            self.assertIn("left out 3 sources", err)
+            # The docs of a source with too little code go too, also when only docs are listed.
+            kept, _e = listed(["--min-code-kb", "0.011", "--kind", "docs"])
+            self.assertEqual(kept, {("t/scripts", "docs")})
+            kept, err = listed(["--min-code-kb", "0.011", "--kind", "code"])
+            self.assertEqual(kept, {("t/scripts", "code")})
+            # Off by default and at 0: nothing is said and nothing is left out.
+            kept, err = listed(["--min-code-kb", "0"])
+            self.assertEqual(len(kept), 5)
+            self.assertNotIn("left out", err)
+            code, _o, err = self.run_main(base + ["--min-code-kb", "-1"])
+            self.assertEqual(code, 1)
+            self.assertIn("--min-code-kb cannot be negative", err)
+
+    def test_the_list_of_small_sources_is_cut_after_ten(self):
+        with tempfile.TemporaryDirectory() as root:
+            records, files, ids = [], {}, []
+            for n in range(12):
+                ident = "t/s%02d" % n
+                ids.append(ident)
+                records.append({"id": ident, "url": "https://github.com/" + ident, "revision": "a" * 40,
+                                "license": "MIT", "fetched": "2026-10-30", "category": "rust"})
+                files["src/t__s%02d/a.rs" % n] = "x\n"
+            write_files(root, files)
+            manifest = os.path.join(root, "m.txt")
+            with open(manifest, "w", encoding="utf-8") as handle:
+                handle.write(ingest.manifest_text(records))
+            accepted = os.path.join(root, "a.txt")
+            with open(accepted, "w", encoding="utf-8") as handle:
+                handle.write("\n".join(ids) + "\n")
+            err = io.StringIO()
+            with redirect_stdout(io.StringIO()), redirect_stderr(err):
+                code = ingest.main(["files", "--manifest", manifest, "--accepted", accepted,
+                                    "--dest", os.path.join(root, "src"), "--out", os.path.join(root, "f.tsv"),
+                                    "--min-code-kb", "1"])
+            self.assertEqual(code, 0)
+            line = [l for l in err.getvalue().splitlines() if "left out" in l][0]
+            self.assertTrue(line.startswith("files: left out 12 sources with under 1.0 KB"), line)
+            self.assertTrue(line.endswith("t/s09, ..."), line)
+            self.assertNotIn("t/s10", line)
+
     def test_one_kind_and_errors(self):
         with tempfile.TemporaryDirectory() as root:
             manifest, accepted, dest = self.make(root)

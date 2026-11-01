@@ -13,23 +13,33 @@
 //! - [`Sequences`] cuts shards into training windows and [`Batcher`] hands them out in a
 //!   seeded, resumable order, in the shape `MidManModel::loss` takes.
 //!
-//! Quality filters, near-duplicate detection, weighted mixing of sources and
-//! fill-in-the-middle are not built yet. See `docs/midman-data.md` for the design and the limits.
+//! - [`QualityPolicy`] flags files by their shape (generated, minified, long lines, few
+//!   letters), [`NearDedup`] finds documents that are nearly another one (MinHash), and
+//!   [`CorpusFilter`] applies both to a stream of documents, with the held-out set remembered.
+//!
+//! Weighted mixing of sources and fill-in-the-middle are not built yet. See
+//! `docs/midman-data.md` for the design and the limits.
 
 mod batch;
 mod dedup;
+mod filter;
 mod hash;
 mod license;
 mod manifest;
+mod neardup;
 mod pack;
+mod quality;
 mod scrub;
 mod shard;
 
 pub use batch::{Batch, Batcher, Sequences};
 pub use dedup::ExactDedup;
+pub use filter::{CorpusFilter, Decision, Origin, Tally};
 pub use hash::{sha256, to_hex, Sha256};
 pub use license::{LicenseExpr, LicensePolicy, Verdict, PERMISSIVE, WEAK_COPYLEFT};
 pub use manifest::{Manifest, Partition, Rejected, Source, MANIFEST_VERSION};
+pub use neardup::{NearDedup, NearDupConfig, NearVerdict};
 pub use pack::Packer;
+pub use quality::{QualityPolicy, Rejection, TextStats, COMMENT_LEADERS, GENERATED_MARKERS};
 pub use scrub::{Finding, Scrubbed, Scrubber, REDACTION};
 pub use shard::{TokenShard, SHARD_VERSION};
