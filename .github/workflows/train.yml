@@ -309,6 +309,30 @@ jobs:
           cargo run -q --release --locked -p midman-data --example build_shards -- \
             --tokenizer tokenizer.txt --out shards/held --seq-len "$SEQ" --shard-tokens 4000000 \
             < held-files.txt 2>&1 | tee -a ingest-raw.txt
+          # The held-out files by category and kind too, so the loss can be read for Rust code,
+          # Rust documentation, shell code and shell documentation separately. A kind with no
+          # held-out file, or too little text for one window, is left out and logged.
+          : > held-sets.txt
+          for set in rust-code rust-docs shell-code shell-docs; do
+            category=${set%-*}
+            kind=${set#*-}
+            cat held-code.tsv held-docs.tsv \
+              | awk -F'\t' -v c="$category" -v k="$kind" '$1 == c && $2 == k { print $4 }' \
+              > "held-$set.txt"
+            if [ ! -s "held-$set.txt" ]; then
+              echo "shards: no held-out files of $set" | tee -a ingest-raw.txt
+              continue
+            fi
+            mkdir -p "shards/held-$set"
+            cargo run -q --release --locked -p midman-data --example build_shards -- \
+              --tokenizer tokenizer.txt --out "shards/held-$set" --seq-len "$SEQ" --shard-tokens 4000000 \
+              < "held-$set.txt" 2>&1 | tee -a ingest-raw.txt
+            if ls "shards/held-$set"/*.mmtokens > /dev/null 2>&1; then
+              echo "$set" >> held-sets.txt
+            else
+              echo "shards: the held-out files of $set made no shard" | tee -a ingest-raw.txt
+            fi
+          done
           du -sh shards | tee -a ingest-raw.txt
 
       - name: Fetch the state of the run to continue
@@ -346,6 +370,11 @@ jobs:
                 cp "$from/$name" "run-out/$name"
               fi
             done
+            for file in "$from"/eval-*.tsv; do
+              if [ -f "$file" ]; then
+                cp "$file" run-out/
+              fi
+            done
             echo "train: continuing from $from" | tee -a ingest-raw.txt
           fi
           echo "runner: $(nproc) cores, $(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2 | xargs)" | tee -a ingest-raw.txt
@@ -353,6 +382,9 @@ jobs:
             --preset "$PRESET" --steps "$STEPS" --batch "$BATCH" --seq "$SEQ" --seed "$SEED" \
             --max-lr "$MAX_LR" --minutes "$MINUTES" \
             --log-every 10 --eval-every 250 --eval-batches "$EVAL_BATCHES" --save-every 250 --threads "$THREADS"
+          while read -r set; do
+            set -- "$@" --eval-set "$set=shards/held-$set"
+          done < held-sets.txt
           if [ -n "$RESUME_RUN_ID" ]; then
             set -- "$@" --resume
           fi
@@ -390,6 +422,7 @@ jobs:
             run-out/weights.safetensors
             run-out/train.tsv
             run-out/eval.tsv
+            run-out/eval-*.tsv
             run-out/summary.txt
             tokenizer.txt
             ingest-raw.txt
