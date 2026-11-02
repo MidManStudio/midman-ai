@@ -89,6 +89,10 @@ on:
         description: 'Batches of held-out data per evaluation (16 is 32,768 tokens at batch 8 x 256; more gives a steadier number)'
         type: string
         default: '16'
+      threads:
+        description: 'Threads for the matrix products, softmax and loss (0 = all the runner has; the results are the same bits for every number, only the speed changes)'
+        type: string
+        default: '1'
       quality_filter:
         description: 'Leave out generated files, minified files and files with very long lines from the sample'
         type: choice
@@ -142,6 +146,7 @@ jobs:
       HOLDOUT_PERCENT: ${{ inputs.holdout_percent }}
       RESUME_RUN_ID: ${{ inputs.resume_run_id }}
       EVAL_BATCHES: ${{ inputs.eval_batches }}
+      THREADS: ${{ inputs.threads }}
       QUALITY_FILTER: ${{ inputs.quality_filter }}
       NEAR_DUP: ${{ inputs.near_dup }}
       MIN_CODE_KB: ${{ inputs.min_code_kb }}
@@ -343,10 +348,11 @@ jobs:
             done
             echo "train: continuing from $from" | tee -a ingest-raw.txt
           fi
+          echo "runner: $(nproc) cores, $(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2 | xargs)" | tee -a ingest-raw.txt
           set -- --shards shards/train --eval-shards shards/held --out run-out \
             --preset "$PRESET" --steps "$STEPS" --batch "$BATCH" --seq "$SEQ" --seed "$SEED" \
             --max-lr "$MAX_LR" --minutes "$MINUTES" \
-            --log-every 10 --eval-every 250 --eval-batches "$EVAL_BATCHES" --save-every 250
+            --log-every 10 --eval-every 250 --eval-batches "$EVAL_BATCHES" --save-every 250 --threads "$THREADS"
           if [ -n "$RESUME_RUN_ID" ]; then
             set -- "$@" --resume
           fi
