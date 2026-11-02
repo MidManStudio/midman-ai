@@ -10,7 +10,7 @@
 //!     --shards DIR --out DIR --preset tiny --steps 20000 --batch 8 --seq 256 \
 //!     [--eval-shards DIR] [--minutes M] [--resume] [--seed N] [--max-lr X] [--min-lr X] \
 //!     [--warmup N] [--weight-decay X] [--clip X] [--save-every N] [--eval-every N] \
-//!     [--eval-batches N] [--log-every N] [--threads N]
+//!     [--eval-batches N] [--log-every N] [--threads N] [--eval-set NAME=DIR]...
 //! ```
 //!
 //! `--shards` holds the `*.mmtokens` files of the training data (see `build_shards` in
@@ -22,7 +22,9 @@
 //! - `weights.safetensors`: the weights alone, written at the end;
 //! - `train.tsv`: one line per `--log-every` steps (step, mean loss since the last line,
 //!   last gradient norm, learning rate, tokens seen, seconds);
-//! - `eval.tsv`: one line per evaluation (step, held-out loss, tokens).
+//! - `eval.tsv`: one line per evaluation (step, held-out loss, tokens);
+//! - `eval-NAME.tsv`: the same for each `--eval-set NAME=DIR`, a further set of held-out shards
+//!   (for example one kind of file) evaluated at the same steps.
 //!
 //! `--threads N` lets the matrix products, the softmax and the loss use N threads (0 means all
 //! the machine offers; the default is 1). The numbers that come out are the same for every N, so
@@ -44,7 +46,7 @@ use midman_model::MidManModel;
 use midman_model_config::Preset;
 use midman_training::{TrainConfig, Trainer};
 
-const USAGE: &str = "usage: train --shards DIR --out DIR --preset NAME --steps N --batch N --seq N [--eval-shards DIR] [--minutes M] [--resume] [--seed N] [--max-lr X] [--min-lr X] [--warmup N] [--weight-decay X] [--clip X] [--save-every N] [--eval-every N] [--eval-batches N] [--log-every N] [--threads N]";
+const USAGE: &str = "usage: train --shards DIR --out DIR --preset NAME --steps N --batch N --seq N [--eval-shards DIR] [--minutes M] [--resume] [--seed N] [--max-lr X] [--min-lr X] [--warmup N] [--weight-decay X] [--clip X] [--save-every N] [--eval-every N] [--eval-batches N] [--log-every N] [--threads N] [--eval-set NAME=DIR]...";
 
 struct Args {
     shards: PathBuf,
@@ -67,6 +69,7 @@ struct Args {
     eval_batches: usize,
     log_every: u64,
     threads: usize,
+    eval_sets: Vec<(String, PathBuf)>,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -97,6 +100,7 @@ fn parse_args() -> Result<Args, String> {
         eval_batches: 16,
         log_every: 10,
         threads: 1,
+        eval_sets: Vec::new(),
     };
     while let Some(arg) = args.next() {
         if arg == "--resume" {
@@ -127,6 +131,22 @@ fn parse_args() -> Result<Args, String> {
             "--eval-batches" => found.eval_batches = value.parse().map_err(|_| bad("a number"))?,
             "--log-every" => found.log_every = value.parse().map_err(|_| bad("a number"))?,
             "--threads" => found.threads = value.parse().map_err(|_| bad("a number"))?,
+            "--eval-set" => {
+                let (name, dir) = value.split_once('=').ok_or_else(|| bad("NAME=DIR"))?;
+                let valid = !name.is_empty()
+                    && name
+                        .bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+                if !valid {
+                    return Err(format!(
+                        "`{name}` is not a name for {arg}: use lower-case letters, digits and `-`"
+                    ));
+                }
+                if found.eval_sets.iter().any(|(n, _)| n == name) {
+                    return Err(format!("{arg} `{name}` is given twice"));
+                }
+                found.eval_sets.push((name.to_string(), PathBuf::from(dir)));
+            }
             other => return Err(format!("unknown argument `{other}`\n{USAGE}")),
         }
     }
@@ -171,6 +191,44 @@ fn append(path: &Path, line: &str) -> Result<(), String> {
     writeln!(file, "{line}").map_err(|e| format!("{}: {e}", path.display()))
 }
 
+/// A set of held-out sequences and the log its losses go to.
+struct EvalSet {
+    /// `None` for the set of `--eval-shards`, whose log is `eval.tsv`.
+    name: Option<String>,
+    log: PathBuf,
+    data: Sequences,
+}
+
+/// Evaluates every set at `step`, prints a line for each and adds a line to its log.
+fn evaluate_sets(
+    trainer: &Trainer,
+    sets: &[EvalSet],
+    batches: usize,
+    step: u64,
+    last: bool,
+) -> Result<(), String> {
+    for set in sets {
+        let label = set.name.as_deref().unwrap_or("all");
+        let result = trainer
+            .evaluate(&set.data, batches)
+            .map_err(|e| format!("held-out set {label}: {e}"))?;
+        let which = set.name.as_ref().map_or(String::new(), |n| format!(" [{n}]"));
+        if last {
+            eprintln!(
+                "train: final held-out loss{which} {:.4} over {} tokens",
+                result.loss, result.tokens
+            );
+        } else {
+            eprintln!(
+                "step {step}: held-out loss{which} {:.4} over {} tokens",
+                result.loss, result.tokens
+            );
+        }
+        append(&set.log, &format!("{step}\t{:.6}\t{}", result.loss, result.tokens))?;
+    }
+    Ok(())
+}
+
 fn run(args: &Args) -> Result<(), String> {
     fs::create_dir_all(&args.out).map_err(|e| format!("{}: {e}", args.out.display()))?;
     let available = midman_tensor::available_threads();
@@ -179,15 +237,33 @@ fn run(args: &Args) -> Result<(), String> {
     eprintln!("train: threads {} (the machine offers {available})", midman_tensor::threads());
     let train = load_sequences(&args.shards, args.seq)?;
     let vocab = train.vocab_size().ok_or("the training data has no tokens")? as usize;
-    let eval = match &args.eval_shards {
-        Some(dir) => Some(load_sequences(dir, args.seq)?),
-        None => None,
-    };
+    let mut sets = Vec::new();
+    if let Some(dir) = &args.eval_shards {
+        let data = load_sequences(dir, args.seq)?;
+        sets.push(EvalSet { name: None, log: args.out.join("eval.tsv"), data });
+    }
+    for (name, dir) in &args.eval_sets {
+        let data = load_sequences(dir, args.seq)?;
+        if data.is_empty() {
+            eprintln!(
+                "train: held-out set {name} has no whole window of {} tokens: left out",
+                args.seq
+            );
+            continue;
+        }
+        sets.push(EvalSet {
+            name: Some(name.clone()),
+            log: args.out.join(format!("eval-{name}.tsv")),
+            data,
+        });
+    }
     eprintln!(
         "train: {} sequences of {} tokens, vocabulary {vocab}{}",
         train.len(),
         args.seq,
-        eval.as_ref().map_or(String::new(), |e| format!(", {} held-out sequences", e.len()))
+        sets.first()
+            .filter(|set| set.name.is_none())
+            .map_or(String::new(), |set| format!(", {} held-out sequences", set.data.len()))
     );
 
     let mut config = TrainConfig::new(args.batch, args.seq, args.steps);
@@ -218,16 +294,15 @@ fn run(args: &Args) -> Result<(), String> {
     let state_path = args.out.join("state.safetensors");
     let weights_path = args.out.join("weights.safetensors");
     let train_log = args.out.join("train.tsv");
-    let eval_log = args.out.join("eval.tsv");
     if args.resume {
         trainer.resume(&state_path).map_err(|e| format!("cannot resume: {e}"))?;
         eprintln!("train: resumed at step {}", trainer.step_count());
-    } else {
-        if !train_log.exists() {
-            append(&train_log, "step\tloss\tgrad_norm\tlr\ttokens\tseconds")?;
-        }
-        if !eval_log.exists() && eval.is_some() {
-            append(&eval_log, "step\teval_loss\ttokens")?;
+    } else if !train_log.exists() {
+        append(&train_log, "step\tloss\tgrad_norm\tlr\ttokens\tseconds")?;
+    }
+    for set in &sets {
+        if !set.log.exists() {
+            append(&set.log, "step\teval_loss\ttokens")?;
         }
     }
 
@@ -266,17 +341,9 @@ fn run(args: &Args) -> Result<(), String> {
             window_loss = 0.0;
             window_steps = 0;
         }
-        if let Some(eval) = &eval {
-            if step % args.eval_every == 0 {
-                let result =
-                    trainer.evaluate(eval, args.eval_batches).map_err(|e| e.to_string())?;
-                eprintln!(
-                    "step {step}: held-out loss {:.4} over {} tokens",
-                    result.loss, result.tokens
-                );
-                append(&eval_log, &format!("{step}\t{:.6}\t{}", result.loss, result.tokens))?;
-                last_eval_step = Some(step);
-            }
+        if !sets.is_empty() && step % args.eval_every == 0 {
+            evaluate_sets(&trainer, &sets, args.eval_batches, step, false)?;
+            last_eval_step = Some(step);
         }
         if step % args.save_every == 0 {
             trainer.save_state(&state_path).map_err(|e| e.to_string())?;
@@ -289,13 +356,8 @@ fn run(args: &Args) -> Result<(), String> {
 
     trainer.save_state(&state_path).map_err(|e| e.to_string())?;
     trainer.export_weights(weights_path).map_err(|e| e.to_string())?;
-    if let Some(eval) = eval.as_ref().filter(|_| last_eval_step != Some(trainer.step_count())) {
-        let result = trainer.evaluate(eval, args.eval_batches).map_err(|e| e.to_string())?;
-        eprintln!("train: final held-out loss {:.4} over {} tokens", result.loss, result.tokens);
-        append(
-            &eval_log,
-            &format!("{}\t{:.6}\t{}", trainer.step_count(), result.loss, result.tokens),
-        )?;
+    if !sets.is_empty() && last_eval_step != Some(trainer.step_count()) {
+        evaluate_sets(&trainer, &sets, args.eval_batches, trainer.step_count(), true)?;
     }
     eprintln!(
         "train: {} at step {} of {}, {} tokens, {:.0}s; state in {}",

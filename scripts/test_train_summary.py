@@ -208,5 +208,106 @@ class CommandTests(unittest.TestCase):
             self.assertIn("total_steps", err)
 
 
+class KindTests(unittest.TestCase):
+    """The held-out sets of `--eval-set`, shown next to the main one."""
+
+    EVAL = "step\teval_loss\ttokens\n"
+
+    def log(self, *lines):
+        return self.EVAL + "".join("%d\t%.6f\t%d\n" % line for line in lines)
+
+    def real(self):
+        return (ts.parse_train(fixture("train-run-train.tsv")),
+                ts.parse_eval(fixture("train-run-eval.tsv")),
+                ts.parse_summary(fixture("train-run-summary.txt")))
+
+    def make_run(self, root, kinds):
+        for name, text in (("train.tsv", fixture("train-run-train.tsv")),
+                           ("eval.tsv", fixture("train-run-eval.tsv")),
+                           ("summary.txt", fixture("train-run-summary.txt"))):
+            with open(os.path.join(root, name), "w", encoding="utf-8") as handle:
+                handle.write(text)
+        for name, text in kinds.items():
+            with open(os.path.join(root, name), "w", encoding="utf-8") as handle:
+                handle.write(text)
+
+    def test_the_logs_are_read_in_the_order_of_their_names_and_other_files_are_not(self):
+        with tempfile.TemporaryDirectory() as root:
+            self.make_run(root, {
+                "eval-shell-code.tsv": self.log((10, 5.0, 100)),
+                "eval-rust-code.tsv": self.log((10, 4.0, 200), (20, 3.5, 200)),
+                "eval-.tsv": "not a log",
+                "eval-notes.txt": "not a log",
+                "evaluation.tsv": "not a log",
+            })
+            kinds = ts.read_kinds(root)
+        self.assertEqual([name for name, _ in kinds], ["rust-code", "shell-code"])
+        self.assertEqual([row["step"] for row in kinds[0][1]], [10.0, 20.0])
+        self.assertEqual(kinds[1][1][0]["eval_loss"], 5.0)
+
+    def test_the_table_puts_the_sets_side_by_side(self):
+        train, evals, summary = self.real()
+        kinds = [("rust-code", ts.parse_eval(self.log((50, 6.5, 300), (100, 6.25, 320)))),
+                 ("shell-code", ts.parse_eval(self.log((100, 7.125, 40))))]
+        text = ts.report(train, evals, summary, "", 4096, 12, kinds)
+        self.assertIn("### Held-out loss by kind\n", text)
+        self.assertIn("| Step | all | rust-code | shell-code |\n|---:|---:|---:|---:|\n", text)
+        # Step 50: the shell set was not evaluated; step 100: all three.
+        self.assertIn("| 50 | 6.", text.split("by kind")[1])
+        self.assertIn("| 50 | %s | 6.500 | - |" % ts.format_loss(evals[2]["eval_loss"]), text)
+        self.assertIn("| 100 | 6.785 | 6.250 | 7.125 |", text)
+        self.assertIn("| 16 | 7.195 | - | - |", text)
+        self.assertIn("Tokens in the last evaluation: all 16,384, rust-code 320, shell-code 40.\n", text)
+        # The main table is still there and comes first.
+        self.assertLess(text.index("### Held-out loss (sources"), text.index("### Held-out loss by kind"))
+        self.assertLess(text.index("### Held-out loss by kind"), text.index("### Training loss"))
+
+    def test_without_sets_the_report_has_no_table(self):
+        train, evals, summary = self.real()
+        plain = ts.report(train, evals, summary, "", 4096)
+        self.assertEqual(plain, ts.report(train, evals, summary, "", 4096, 12, []))
+        self.assertEqual(plain, ts.report(train, evals, summary, "", 4096, 12, None))
+        self.assertNotIn("by kind", plain)
+
+    def test_sets_without_a_main_set_have_no_all_column(self):
+        train, _evals, summary = self.real()
+        kinds = [("docs", ts.parse_eval(self.log((10, 5.5, 64))))]
+        text = ts.report(train, [], summary, "", None, 12, kinds)
+        self.assertIn("| Step | docs |\n|---:|---:|\n| 10 | 5.500 |\n", text)
+        self.assertIn("Tokens in the last evaluation: docs 64.\n", text)
+        self.assertNotIn("Held-out loss (sources", text)
+
+    def test_a_set_with_no_lines_is_all_dashes_and_has_no_token_count(self):
+        train, evals, summary = self.real()
+        text = ts.report(train, evals, summary, "", 4096, 12, [("empty", [])])
+        self.assertIn("| Step | all | empty |", text)
+        self.assertIn("| 100 | 6.785 | - |", text)
+        self.assertIn("Tokens in the last evaluation: all 16,384.\n", text)
+
+    def test_the_table_shows_at_most_the_rows_asked_for(self):
+        train, _evals, summary = self.real()
+        many = ts.parse_eval(self.log(*[(step, 6.0, 64) for step in range(1, 31)]))
+        text = ts.report(train, many, summary, "", None, 5, [("a", many)])
+        table = text.split("### Held-out loss by kind")[1].split("Tokens in")[0]
+        self.assertEqual(table.count("\n| ") - 1, 5)
+        self.assertIn("| 1 | 6.000 | 6.000 |", table)
+        self.assertIn("| 30 | 6.000 | 6.000 |", table)
+
+    def test_main_prints_the_table_and_names_a_broken_log(self):
+        with tempfile.TemporaryDirectory() as root:
+            self.make_run(root, {"eval-rust-code.tsv": self.log((100, 6.0, 128))})
+            out, err = io.StringIO(), io.StringIO()
+            with redirect_stdout(out), redirect_stderr(err):
+                code = ts.main(["--run-dir", root])
+            self.assertEqual((code, err.getvalue()), (0, ""))
+            self.assertIn("| Step | all | rust-code |", out.getvalue())
+            self.make_run(root, {"eval-bad.tsv": "step\tloss\ttokens\n1\t2\t3\n"})
+            out, err = io.StringIO(), io.StringIO()
+            with redirect_stdout(out), redirect_stderr(err):
+                code = ts.main(["--run-dir", root])
+            self.assertEqual(code, 1)
+            self.assertIn("eval-bad.tsv", err.getvalue())
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -7,8 +7,8 @@
 
     train_summary.py --run-dir DIR [--markdown FILE] [--note TEXT] [--vocab N] [--rows N]
 
-DIR holds what the `train` example writes: `train.tsv`, `eval.tsv` (optional) and
-`summary.txt`. The report is appended to FILE (the job summary), or printed. Standard
+DIR holds what the `train` example writes: `train.tsv`, `eval.tsv` (optional), `summary.txt`
+and one `eval-NAME.tsv` for each extra held-out set (optional, shown side by side). The report is appended to FILE (the job summary), or printed. Standard
 library only.
 """
 import argparse
@@ -47,10 +47,10 @@ def parse_train(text):
     return [dict(zip(TRAIN_HEADER, row)) for row in parse_tsv(text, TRAIN_HEADER, "train.tsv")]
 
 
-def parse_eval(text):
+def parse_eval(text, name="eval.tsv"):
     """Evaluation log rows as dicts; a step that appears twice keeps its last line."""
     last = {}
-    for row in parse_tsv(text, EVAL_HEADER, "eval.tsv"):
+    for row in parse_tsv(text, EVAL_HEADER, name):
         last[row[0]] = dict(zip(EVAL_HEADER, row))
     return [last[step] for step in sorted(last)]
 
@@ -110,7 +110,29 @@ def format_loss(value):
     return "%.3f" % value
 
 
-def report(train, evals, summary, note="", vocab=None, rows=12):
+def kind_table(evals, kinds, rows):
+    """Lines of a table with the held-out loss of every set side by side, one row per step.
+
+    `evals` is the main set (its column is called `all`), `kinds` a list of (name, rows).
+    A set that was not evaluated at a step shows `-`.
+    """
+    series = ([("all", evals)] if evals else []) + list(kinds)
+    by_step = [(name, {int(row["step"]): row for row in log}) for name, log in series]
+    steps = sorted({step for _name, found in by_step for step in found})
+    lines = ["### Held-out loss by kind", "",
+             "| Step | " + " | ".join(name for name, _ in by_step) + " |",
+             "|---:|" + "---:|" * len(by_step)]
+    for step in pick_rows(steps, rows):
+        cells = [format_loss(found[step]["eval_loss"]) if step in found else "-" for _name, found in by_step]
+        lines.append("| %d | %s |" % (step, " | ".join(cells)))
+    sizes = ["%s %s" % (name, format(int(log[-1]["tokens"]), ",")) for name, log in series if log]
+    if sizes:
+        lines += ["", "Tokens in the last evaluation: " + ", ".join(sizes) + "."]
+    lines.append("")
+    return lines
+
+
+def report(train, evals, summary, note="", vocab=None, rows=12, kinds=None):
     """The markdown report."""
     lines = ["## midman-ai train", ""]
     if note:
@@ -136,6 +158,8 @@ def report(train, evals, summary, note="", vocab=None, rows=12):
         if len(evals) > 1:
             lines += ["", "Held-out loss went from %s to %s." % (format_loss(first["eval_loss"]), format_loss(last["eval_loss"]))]
         lines.append("")
+    if kinds:
+        lines += kind_table(evals, kinds, rows)
     if train:
         lines += ["### Training loss (mean over the steps since the previous line)", "",
                   "| Step | Loss | Gradient norm | Learning rate | Tokens |", "|---:|---:|---:|---:|---:|"]
@@ -147,6 +171,16 @@ def report(train, evals, summary, note="", vocab=None, rows=12):
     else:
         lines += ["The training log has no lines yet.", ""]
     return "\n".join(lines) + "\n"
+
+
+def read_kinds(run_dir):
+    """The `eval-NAME.tsv` logs of a run directory as (NAME, rows), in the order of the names."""
+    kinds = []
+    for entry in sorted(os.listdir(run_dir)):
+        if entry.startswith("eval-") and entry.endswith(".tsv") and len(entry) > len("eval-.tsv"):
+            name = entry[len("eval-"):-len(".tsv")]
+            kinds.append((name, parse_eval(read(os.path.join(run_dir, entry)), entry)))
+    return kinds
 
 
 def read(path):
@@ -174,7 +208,8 @@ def main(argv=None):
         eval_path = os.path.join(args.run_dir, "eval.tsv")
         evals = parse_eval(read(eval_path)) if os.path.exists(eval_path) else []
         summary = parse_summary(read(os.path.join(args.run_dir, "summary.txt")))
-        text = report(train, evals, summary, args.note, args.vocab, args.rows)
+        kinds = read_kinds(args.run_dir)
+        text = report(train, evals, summary, args.note, args.vocab, args.rows, kinds)
     except SummaryError as err:
         sys.stderr.write("train_summary: " + str(err) + "\n")
         return 1
