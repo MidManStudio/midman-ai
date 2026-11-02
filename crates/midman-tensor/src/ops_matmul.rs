@@ -14,8 +14,36 @@ use midman_foundation::{Error, Result};
 
 use crate::autograd::make_op;
 use crate::kernels::{gemm_nn, gemm_nt, gemm_tn};
+use crate::parallel::{par_rows, threads};
 use crate::shape::numel;
 use crate::tensor::Tensor;
+
+/// Calls `each(i, matrix_i)` for every matrix `i` of `out` (each `len` floats), sharing the
+/// matrices out over the threads when there are at least as many matrices as threads. With
+/// fewer, the matrices are done one after another and the threads share the rows inside each
+/// product instead. `work` is the multiply-adds of one matrix. Either way every matrix is
+/// computed by the same kernel on the same inputs, so the bits do not depend on the threads.
+fn for_each_matrix(
+    out: &mut [f32],
+    len: usize,
+    work: usize,
+    each: impl Fn(usize, &mut [f32]) + Sync,
+) {
+    if len == 0 {
+        return;
+    }
+    if out.len() / len < threads() {
+        for (i, matrix) in out.chunks_exact_mut(len).enumerate() {
+            each(i, matrix);
+        }
+        return;
+    }
+    par_rows(out, len, work, |first, block| {
+        for (i, matrix) in block.chunks_exact_mut(len).enumerate() {
+            each(first + i, matrix);
+        }
+    });
+}
 
 impl Tensor {
     /// Matrix product over the last two axes.
@@ -86,39 +114,46 @@ impl Tensor {
         }
         let batch = numel(&self.shape()[..ra - 2]);
         let mut out = vec![0.0f32; batch * m * n];
-        for ((a_b, b_b), c_b) in self
-            .data()
-            .chunks_exact(m * k)
-            .zip(rhs.data().chunks_exact(k * n))
-            .zip(out.chunks_exact_mut(m * n))
-        {
-            gemm_nn(a_b, b_b, c_b, k, n);
-        }
+        let (a_data, b_data) = (self.data(), rhs.data());
+        for_each_matrix(&mut out, m * n, m * k * n, |i, c_b| {
+            gemm_nn(
+                &a_data[i * m * k..(i + 1) * m * k],
+                &b_data[i * k * n..(i + 1) * k * n],
+                c_b,
+                k,
+                n,
+            );
+        });
         let mut out_shape = self.shape()[..ra - 2].to_vec();
         out_shape.extend([m, n]);
         let (a, b) = (self.clone(), rhs.clone());
         Ok(make_op(out_shape, Arc::new(out), &[self, rhs], move |g, need| {
             let da = need[0].then(|| {
                 let mut d = vec![0.0f32; batch * m * k];
-                for ((g_b, b_b), d_b) in g
-                    .chunks_exact(m * n)
-                    .zip(b.data().chunks_exact(k * n))
-                    .zip(d.chunks_exact_mut(m * k))
-                {
-                    gemm_nt(g_b, b_b, d_b, n, k);
-                }
+                let b_data = b.data();
+                for_each_matrix(&mut d, m * k, m * n * k, |i, d_b| {
+                    gemm_nt(
+                        &g[i * m * n..(i + 1) * m * n],
+                        &b_data[i * k * n..(i + 1) * k * n],
+                        d_b,
+                        n,
+                        k,
+                    );
+                });
                 d
             });
             let db = need[1].then(|| {
                 let mut d = vec![0.0f32; batch * k * n];
-                for ((a_b, g_b), d_b) in a
-                    .data()
-                    .chunks_exact(m * k)
-                    .zip(g.chunks_exact(m * n))
-                    .zip(d.chunks_exact_mut(k * n))
-                {
-                    gemm_tn(a_b, g_b, d_b, k, n);
-                }
+                let a_data = a.data();
+                for_each_matrix(&mut d, k * n, m * k * n, |i, d_b| {
+                    gemm_tn(
+                        &a_data[i * m * k..(i + 1) * m * k],
+                        &g[i * m * n..(i + 1) * m * n],
+                        d_b,
+                        k,
+                        n,
+                    );
+                });
                 d
             });
             vec![da, db]

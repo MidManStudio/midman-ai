@@ -9,8 +9,12 @@ use std::sync::Arc;
 use midman_foundation::{Error, Result};
 
 use crate::autograd::make_op;
+use crate::parallel::par_rows;
 use crate::shape::{axis_split, normalize_axis};
 use crate::tensor::Tensor;
+
+/// What one exponential costs, as a number of multiply-adds, for deciding whether work is big enough to share.
+const EXP_COST: usize = 8;
 
 impl Tensor {
     /// Sum of all elements, as a rank-0 tensor. Accumulates in `f64`.
@@ -102,22 +106,28 @@ impl Tensor {
         if inner == 1 {
             // The axis is contiguous, so each softmax is over one slice. Same operations,
             // in the same order, as the strided loop below.
-            for (row, dst) in x.chunks_exact(len).zip(y.chunks_exact_mut(len)) {
-                // A fold and not a `for` loop with a running maximum: the compiler vectorizes
-                // this form of the reduction and not the other, and the difference was 75 of the
-                // 175 microseconds of a softmax over [256, 128]. The maximum is the same either way.
-                let max = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-                let mut sum = 0.0f32;
-                for (d, &v) in dst.iter_mut().zip(row) {
-                    let e = (v - max).exp();
-                    *d = e;
-                    sum += e;
+            // The rows are shared over the threads; each is computed alone, so the bits do not
+            // depend on how many threads there are.
+            par_rows(&mut y, len, EXP_COST * len, |first, y_block| {
+                let rows = y_block.len() / len;
+                let x_block = &x[first * len..(first + rows) * len];
+                for (row, dst) in x_block.chunks_exact(len).zip(y_block.chunks_exact_mut(len)) {
+                    // A fold and not a `for` loop with a running maximum: the compiler vectorizes
+                    // this form of the reduction and not the other, and the difference was 75 of the
+                    // 175 microseconds of a softmax over [256, 128]. The maximum is the same either way.
+                    let max = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                    let mut sum = 0.0f32;
+                    for (d, &v) in dst.iter_mut().zip(row) {
+                        let e = (v - max).exp();
+                        *d = e;
+                        sum += e;
+                    }
+                    let inv = 1.0 / sum;
+                    for d in dst.iter_mut() {
+                        *d *= inv;
+                    }
                 }
-                let inv = 1.0 / sum;
-                for d in dst.iter_mut() {
-                    *d *= inv;
-                }
-            }
+            });
         } else {
             for o in 0..outer {
                 for i in 0..inner {
@@ -145,17 +155,23 @@ impl Tensor {
             // dx = y * (g - sum(g * y)) along the axis
             let mut dx = vec![0.0f32; g.len()];
             if inner == 1 {
-                for ((g_row, y_row), dx_row) in
-                    g.chunks_exact(len).zip(y2.chunks_exact(len)).zip(dx.chunks_exact_mut(len))
-                {
-                    let mut dot = 0.0f32;
-                    for (&gi, &yi) in g_row.iter().zip(y_row) {
-                        dot += gi * yi;
+                par_rows(&mut dx, len, 2 * len, |first, dx_block| {
+                    let rows = dx_block.len() / len;
+                    let range = first * len..(first + rows) * len;
+                    for ((g_row, y_row), dx_row) in g[range.clone()]
+                        .chunks_exact(len)
+                        .zip(y2[range].chunks_exact(len))
+                        .zip(dx_block.chunks_exact_mut(len))
+                    {
+                        let mut dot = 0.0f32;
+                        for (&gi, &yi) in g_row.iter().zip(y_row) {
+                            dot += gi * yi;
+                        }
+                        for ((d, &gi), &yi) in dx_row.iter_mut().zip(g_row).zip(y_row) {
+                            *d = yi * (gi - dot);
+                        }
                     }
-                    for ((d, &gi), &yi) in dx_row.iter_mut().zip(g_row).zip(y_row) {
-                        *d = yi * (gi - dot);
-                    }
-                }
+                });
             } else {
                 for o in 0..outer {
                     for i in 0..inner {
@@ -250,27 +266,41 @@ impl Tensor {
         if let Some(&bad) = targets.iter().find(|&&t| t >= v) {
             return Err(Error::index("target class", bad, v));
         }
+        // The loss of each row, computed on the threads, then added up in row order on this
+        // one: the sum is the same sequence of additions whatever the number of threads.
+        let mut row_loss = vec![0.0f32; n];
+        let logits_data = self.data();
+        par_rows(&mut row_loss, 1, EXP_COST * v, |first, out| {
+            for (i, slot) in out.iter_mut().enumerate() {
+                let r = first + i;
+                let row = &logits_data[r * v..(r + 1) * v];
+                let max = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let sum: f32 = row.iter().map(|&z| (z - max).exp()).sum();
+                *slot = max + sum.ln() - row[targets[r]];
+            }
+        });
         let mut total = 0.0f64;
-        for (row, &t) in self.data().chunks_exact(v).zip(targets) {
-            let max = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-            let sum: f32 = row.iter().map(|&z| (z - max).exp()).sum();
-            total += f64::from(max + sum.ln() - row[t]);
+        for &loss in &row_loss {
+            total += f64::from(loss);
         }
         let loss = (total / n as f64) as f32;
         let (logits, targets) = (self.clone(), targets.to_vec());
         Ok(make_op(Vec::new(), Arc::new(vec![loss]), &[self], move |g, _| {
             let scale = g[0] / n as f32;
             let mut dx = vec![0.0f32; n * v];
-            for ((row, drow), &t) in
-                logits.data().chunks_exact(v).zip(dx.chunks_exact_mut(v)).zip(&targets)
-            {
-                let max = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-                let sum: f32 = row.iter().map(|&z| (z - max).exp()).sum();
-                for (d, &z) in drow.iter_mut().zip(row) {
-                    *d = (z - max).exp() / sum * scale;
+            let logits_data = logits.data();
+            par_rows(&mut dx, v, 2 * EXP_COST * v, |first, block| {
+                for (i, drow) in block.chunks_exact_mut(v).enumerate() {
+                    let r = first + i;
+                    let row = &logits_data[r * v..(r + 1) * v];
+                    let max = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                    let sum: f32 = row.iter().map(|&z| (z - max).exp()).sum();
+                    for (d, &z) in drow.iter_mut().zip(row) {
+                        *d = (z - max).exp() / sum * scale;
+                    }
+                    drow[targets[r]] -= scale;
                 }
-                drow[t] -= scale;
-            }
+            });
             vec![Some(dx)]
         }))
     }

@@ -10,7 +10,7 @@
 //!     --shards DIR --out DIR --preset tiny --steps 20000 --batch 8 --seq 256 \
 //!     [--eval-shards DIR] [--minutes M] [--resume] [--seed N] [--max-lr X] [--min-lr X] \
 //!     [--warmup N] [--weight-decay X] [--clip X] [--save-every N] [--eval-every N] \
-//!     [--eval-batches N] [--log-every N]
+//!     [--eval-batches N] [--log-every N] [--threads N]
 //! ```
 //!
 //! `--shards` holds the `*.mmtokens` files of the training data (see `build_shards` in
@@ -23,6 +23,10 @@
 //! - `train.tsv`: one line per `--log-every` steps (step, mean loss since the last line,
 //!   last gradient norm, learning rate, tokens seen, seconds);
 //! - `eval.tsv`: one line per evaluation (step, held-out loss, tokens).
+//!
+//! `--threads N` lets the matrix products, the softmax and the loss use N threads (0 means all
+//! the machine offers; the default is 1). The numbers that come out are the same for every N, so
+//! a run can be continued with another N; only the speed changes.
 //!
 //! `--minutes` stops the run when that much time has passed, after saving; the schedule is
 //! still the one for `--steps`, so a run that stopped early continues with `--resume` and
@@ -40,7 +44,7 @@ use midman_model::MidManModel;
 use midman_model_config::Preset;
 use midman_training::{TrainConfig, Trainer};
 
-const USAGE: &str = "usage: train --shards DIR --out DIR --preset NAME --steps N --batch N --seq N [--eval-shards DIR] [--minutes M] [--resume] [--seed N] [--max-lr X] [--min-lr X] [--warmup N] [--weight-decay X] [--clip X] [--save-every N] [--eval-every N] [--eval-batches N] [--log-every N]";
+const USAGE: &str = "usage: train --shards DIR --out DIR --preset NAME --steps N --batch N --seq N [--eval-shards DIR] [--minutes M] [--resume] [--seed N] [--max-lr X] [--min-lr X] [--warmup N] [--weight-decay X] [--clip X] [--save-every N] [--eval-every N] [--eval-batches N] [--log-every N] [--threads N]";
 
 struct Args {
     shards: PathBuf,
@@ -62,6 +66,7 @@ struct Args {
     eval_every: u64,
     eval_batches: usize,
     log_every: u64,
+    threads: usize,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -91,6 +96,7 @@ fn parse_args() -> Result<Args, String> {
         eval_every: 500,
         eval_batches: 16,
         log_every: 10,
+        threads: 1,
     };
     while let Some(arg) = args.next() {
         if arg == "--resume" {
@@ -120,6 +126,7 @@ fn parse_args() -> Result<Args, String> {
             "--eval-every" => found.eval_every = value.parse().map_err(|_| bad("a number"))?,
             "--eval-batches" => found.eval_batches = value.parse().map_err(|_| bad("a number"))?,
             "--log-every" => found.log_every = value.parse().map_err(|_| bad("a number"))?,
+            "--threads" => found.threads = value.parse().map_err(|_| bad("a number"))?,
             other => return Err(format!("unknown argument `{other}`\n{USAGE}")),
         }
     }
@@ -166,6 +173,10 @@ fn append(path: &Path, line: &str) -> Result<(), String> {
 
 fn run(args: &Args) -> Result<(), String> {
     fs::create_dir_all(&args.out).map_err(|e| format!("{}: {e}", args.out.display()))?;
+    let available = midman_tensor::available_threads();
+    let threads = if args.threads == 0 { available } else { args.threads };
+    midman_tensor::set_threads(threads);
+    eprintln!("train: threads {} (the machine offers {available})", midman_tensor::threads());
     let train = load_sequences(&args.shards, args.seq)?;
     let vocab = train.vocab_size().ok_or("the training data has no tokens")? as usize;
     let eval = match &args.eval_shards {

@@ -62,12 +62,20 @@ Test status when this was written: 21 unit tests, 6 integration tests and 1 doct
 - A saved state replaces the earlier one whole, and no temporary file is left.
 - The held-out loss falls with training.
 
+### `tests/threads.rs`
+**What it does:** One test: three training steps of a two-layer model (width 64, vocabulary 97, batch 4 by 32 tokens, big enough that its products and loss are shared over the threads) with 1, 2, 3, 4 and 7 threads give the same loss, the same gradient norm and every weight as the same bits.
+
+**Design notes:**
+- It reads the weights from the trained model after the last step, so a difference anywhere in three steps of forward, backward, clipping and update shows.
+- The model is small because the test runs in debug builds (about 4 seconds in all).
+
 ### `examples/train.rs`
 **What it does:** A command line that trains a model on token shards (`--shards`, the `.mmtokens` files of `midman-data`) for `--steps` steps or `--minutes` minutes, with the preset's model and the shards' vocabulary, a held-out set (`--eval-shards`), logging and evaluation intervals, and `--resume`. In `--out` it keeps `state.safetensors` (replaced every `--save-every` steps and at the end), `weights.safetensors` (at the end), `train.tsv` (step, mean loss since the last line, gradient norm, learning rate, tokens, seconds), `eval.tsv` and `summary.txt` (steps, total steps, tokens, finished). `--features avx` turns on the AVX kernels.
 
 **Decisions:**
 - The time budget stops the run, saves and exits normally; the schedule stays the one for `--steps`, so a run that stopped early continues with `--resume` and the same settings. The seconds in `train.tsv` start again at 0 at a resume, and `train_summary.py` allows for that.
 - The loss on a line of `train.tsv` is the mean over the steps since the previous line, not the last step's, which is too noisy to read. After a resume the first line covers only the steps since the resume, so it can differ from the line of a run that never stopped (7.403 against 7.398 at step 20 in the real run below) while every step is the same.
+- `--threads N` sets how many threads the matrix products, the softmax and the loss may use (see `docs/midman-tensor.md`, section `parallel.rs`): 1 by default, 0 for all the machine offers. The numbers are the same bits for every N, so it is not part of the settings a resume compares: a run can be stopped with one count and continued with another. The example prints the count and what the machine offers.
 - The example has the same name as the tokenizer's (`train`), so both binaries have one path; they are always started with `cargo run -p <crate> --example train`, never from `target/`.
 
 **Tests:** None of its own. It was run for real on the shards built from a corpus of 3,705 files (8.6 million tokens, vocabulary 4,096): the Tiny preset (1,315,968 parameters) for 100 steps of 8 by 256 tokens, stopped on a 0.6 minute budget at step 16 and resumed to step 100, and the loss on held-out sources went from 7.195 to 6.785 (ln 4096 is 8.318). A run that did not stop gave the same gradient norm, learning rate and, at step 25, loss as the resumed one at steps 5, 10, 15, 20 and 25. Step 20 has a gradient norm of 5.109, a spike that is in the run without a stop too and so is not a fault of the resume.

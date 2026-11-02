@@ -49,9 +49,11 @@ mod ops_elementwise;
 mod ops_matmul;
 mod ops_reduce;
 mod ops_shape;
+mod parallel;
 mod param;
 pub mod shape;
 mod tensor;
 
+pub use parallel::{available_threads, set_threads, threads, with_threads};
 pub use param::Parameter;
 pub use tensor::{Grads, Tensor};

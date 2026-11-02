@@ -12,6 +12,8 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use crate::parallel::{par_rows_with, threads, MIN_PARALLEL_WORK};
+
 /// When set, the dispatching kernels use the scalar implementation even where AVX
 /// is available. It exists so a benchmark can time both in one process.
 static FORCE_SCALAR: AtomicBool = AtomicBool::new(false);
@@ -45,8 +47,34 @@ pub fn set_force_scalar(force: bool) {
     FORCE_SCALAR.store(force, Ordering::Relaxed);
 }
 
-/// `C[m,n] += A[m,k] * B[k,n]`, with `m` implied by the slice lengths.
+/// `C[m,n] += A[m,k] * B[k,n]`, with `m` implied by the slice lengths. Uses the number of
+/// threads [`crate::threads`] says; see [`gemm_nn_with`].
 pub(crate) fn gemm_nn(a: &[f32], b: &[f32], c: &mut [f32], k: usize, n: usize) {
+    gemm_nn_with(threads(), a, b, c, k, n);
+}
+
+/// [`gemm_nn`] on up to `threads` threads. The rows of `C` are shared out in runs and each
+/// row is computed by the same kernel, in the same order, as on one thread, so the result is
+/// the same bits for every thread count.
+pub(crate) fn gemm_nn_with(
+    threads: usize,
+    a: &[f32],
+    b: &[f32],
+    c: &mut [f32],
+    k: usize,
+    n: usize,
+) {
+    if k == 0 || n == 0 {
+        return gemm_nn_serial(a, b, c, k, n);
+    }
+    par_rows_with(threads, MIN_PARALLEL_WORK, c, n, k * n, |first, block| {
+        let rows = block.len() / n;
+        gemm_nn_serial(&a[first * k..(first + rows) * k], b, block, k, n);
+    });
+}
+
+/// [`gemm_nn`] on the calling thread: AVX if available, else scalar.
+pub(crate) fn gemm_nn_serial(a: &[f32], b: &[f32], c: &mut [f32], k: usize, n: usize) {
     #[cfg(all(feature = "avx", target_arch = "x86_64"))]
     if !FORCE_SCALAR.load(Ordering::Relaxed) && crate::kernels_avx::gemm_nn(a, b, c, k, n) {
         return;
@@ -64,6 +92,19 @@ pub(crate) fn gemm_nn(a: &[f32], b: &[f32], c: &mut [f32], k: usize, n: usize) {
 /// still adds `A[i][p] * B[j][p]` for `p` in ascending order, starting from zero, so
 /// the result is bit-for-bit the dot-product form.
 pub(crate) fn gemm_nt(a: &[f32], b: &[f32], c: &mut [f32], k: usize, n: usize) {
+    gemm_nt_with(threads(), a, b, c, k, n);
+}
+
+/// [`gemm_nt`] on up to `threads` threads (the product is shared as in [`gemm_nn_with`]; the
+/// copy of `B` is made once, on the calling thread).
+pub(crate) fn gemm_nt_with(
+    threads: usize,
+    a: &[f32],
+    b: &[f32],
+    c: &mut [f32],
+    k: usize,
+    n: usize,
+) {
     debug_assert!(c.iter().all(|&v| v == 0.0), "gemm_nt needs a zeroed C");
     let mut b_t = vec![0.0f32; k * n];
     for (j, b_row) in b.chunks_exact(k).enumerate() {
@@ -71,11 +112,46 @@ pub(crate) fn gemm_nt(a: &[f32], b: &[f32], c: &mut [f32], k: usize, n: usize) {
             b_t[p * n + j] = v;
         }
     }
-    gemm_nn(a, &b_t, c, k, n);
+    gemm_nn_with(threads, a, &b_t, c, k, n);
 }
 
-/// `C[m,n] += A[k,m]^T * B[k,n]`, with `k` implied by the slice lengths.
+/// `C[m,n] += A[k,m]^T * B[k,n]`, with `k` implied by the slice lengths. Uses the number of
+/// threads [`crate::threads`] says; see [`gemm_tn_with`].
 pub(crate) fn gemm_tn(a: &[f32], b: &[f32], c: &mut [f32], m: usize, n: usize) {
+    gemm_tn_with(threads(), a, b, c, m, n);
+}
+
+/// [`gemm_tn`] on up to `threads` threads. The rows of `C` are shared out in runs; a run that
+/// is not the whole of `C` first copies its columns of `A` into a small matrix of its own
+/// (a fraction of the work of the product), and each element of `C` still adds
+/// `A[p][i] * B[p][j]` for `p` in ascending order, so the bits do not depend on the count.
+pub(crate) fn gemm_tn_with(
+    threads: usize,
+    a: &[f32],
+    b: &[f32],
+    c: &mut [f32],
+    m: usize,
+    n: usize,
+) {
+    if m == 0 || n == 0 {
+        return gemm_tn_serial(a, b, c, m, n);
+    }
+    let contraction = b.len() / n;
+    par_rows_with(threads, MIN_PARALLEL_WORK, c, n, contraction * n, |first, block| {
+        let rows = block.len() / n;
+        if rows == m {
+            return gemm_tn_serial(a, b, block, m, n);
+        }
+        let mut packed = Vec::with_capacity(contraction * rows);
+        for p in 0..contraction {
+            packed.extend_from_slice(&a[p * m + first..p * m + first + rows]);
+        }
+        gemm_tn_serial(&packed, b, block, rows, n);
+    });
+}
+
+/// [`gemm_tn`] on the calling thread: AVX if available, else scalar.
+pub(crate) fn gemm_tn_serial(a: &[f32], b: &[f32], c: &mut [f32], m: usize, n: usize) {
     #[cfg(all(feature = "avx", target_arch = "x86_64"))]
     if !FORCE_SCALAR.load(Ordering::Relaxed) && crate::kernels_avx::gemm_tn(a, b, c, m, n) {
         return;
@@ -143,6 +219,61 @@ mod tests {
             scalar::gemm_tn(&at, &b, &mut want, m, n);
             gemm_tn(&at, &b, &mut got, m, n);
             assert_eq!(bits(&want), bits(&got), "tn {m}x{k}x{n}");
+        }
+    }
+
+    #[test]
+    fn every_thread_count_gives_the_scalar_answer_bit_for_bit() {
+        // Shapes big enough to be shared (at least 2^18 multiply-adds), with a number of rows
+        // that is not a multiple of the thread count, fewer rows than threads, and one row.
+        for (m, k, n) in [(130, 70, 40), (97, 33, 129), (2, 600, 600), (1, 700, 400), (257, 16, 65)]
+        {
+            assert!(m * k * n >= MIN_PARALLEL_WORK, "{m}x{k}x{n} is too small to be shared");
+            let a = noise(m * k, 41);
+            let b = noise(k * n, 42);
+            let bt = noise(n * k, 43);
+            let at = noise(k * m, 44);
+            let mut want_nn = vec![0.0f32; m * n];
+            scalar::gemm_nn(&a, &b, &mut want_nn, k, n);
+            let mut want_tn = vec![0.0f32; m * n];
+            scalar::gemm_tn(&at, &b, &mut want_tn, m, n);
+            let mut b_t = vec![0.0f32; k * n];
+            for (j, row) in bt.chunks_exact(k).enumerate() {
+                for (p, &v) in row.iter().enumerate() {
+                    b_t[p * n + j] = v;
+                }
+            }
+            let mut want_nt = vec![0.0f32; m * n];
+            scalar::gemm_nn(&a, &b_t, &mut want_nt, k, n);
+            for threads in [1, 2, 3, 4, 7, 16] {
+                let mut got = vec![0.0f32; m * n];
+                gemm_nn_with(threads, &a, &b, &mut got, k, n);
+                assert_eq!(bits(&want_nn), bits(&got), "nn {m}x{k}x{n} on {threads}");
+                let mut got = vec![0.0f32; m * n];
+                gemm_tn_with(threads, &at, &b, &mut got, m, n);
+                assert_eq!(bits(&want_tn), bits(&got), "tn {m}x{k}x{n} on {threads}");
+                let mut got = vec![0.0f32; m * n];
+                gemm_nt_with(threads, &a, &bt, &mut got, k, n);
+                assert_eq!(bits(&want_nt), bits(&got), "nt {m}x{k}x{n} on {threads}");
+            }
+        }
+    }
+
+    #[test]
+    fn products_add_to_what_c_already_holds_on_every_thread_count() {
+        let (m, k, n) = (90, 70, 50);
+        let (a, b, at) = (noise(m * k, 51), noise(k * n, 52), noise(k * m, 53));
+        let start = noise(m * n, 54);
+        let (mut want_nn, mut want_tn) = (start.clone(), start.clone());
+        scalar::gemm_nn(&a, &b, &mut want_nn, k, n);
+        scalar::gemm_tn(&at, &b, &mut want_tn, m, n);
+        for threads in [2, 5] {
+            let mut got = start.clone();
+            gemm_nn_with(threads, &a, &b, &mut got, k, n);
+            assert_eq!(bits(&want_nn), bits(&got), "nn on {threads}");
+            let mut got = start.clone();
+            gemm_tn_with(threads, &at, &b, &mut got, m, n);
+            assert_eq!(bits(&want_tn), bits(&got), "tn on {threads}");
         }
     }
 
