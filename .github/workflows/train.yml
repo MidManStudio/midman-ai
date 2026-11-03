@@ -93,6 +93,10 @@ on:
         description: 'Threads for the matrix products, softmax and loss (0 = all the runner has; the results are the same bits for every number, only the speed changes)'
         type: string
         default: '1'
+      fim_rate:
+        description: 'Fraction of the code chunks the model trains on that are rearranged for fill-in-the-middle (0 = none; chunks are as many bytes as the sequence is tokens; the held-out files are never rearranged, but an extra held-out set of rearranged chunks is evaluated)'
+        type: string
+        default: '0'
       quality_filter:
         description: 'Leave out generated files, minified files and files with very long lines from the sample'
         type: choice
@@ -147,6 +151,7 @@ jobs:
       RESUME_RUN_ID: ${{ inputs.resume_run_id }}
       EVAL_BATCHES: ${{ inputs.eval_batches }}
       THREADS: ${{ inputs.threads }}
+      FIM_RATE: ${{ inputs.fim_rate }}
       QUALITY_FILTER: ${{ inputs.quality_filter }}
       NEAR_DUP: ${{ inputs.near_dup }}
       MIN_CODE_KB: ${{ inputs.min_code_kb }}
@@ -303,9 +308,13 @@ jobs:
           set -o pipefail
           echo "=== shards ===" | tee -a ingest-raw.txt
           mkdir -p shards/train shards/held
+          fim=()
+          if [ "$FIM_RATE" != 0 ]; then
+            fim=(--fim "$FIM_RATE" --fim-chunk-bytes "$SEQ")
+          fi
           cargo run -q --release --locked -p midman-data --example build_shards -- \
             --tokenizer tokenizer.txt --out shards/train --seq-len "$SEQ" --shard-tokens 4000000 \
-            < train-files.txt 2>&1 | tee -a ingest-raw.txt
+            "${fim[@]}" < train-files.txt 2>&1 | tee -a ingest-raw.txt
           cargo run -q --release --locked -p midman-data --example build_shards -- \
             --tokenizer tokenizer.txt --out shards/held --seq-len "$SEQ" --shard-tokens 4000000 \
             < held-files.txt 2>&1 | tee -a ingest-raw.txt
@@ -333,6 +342,20 @@ jobs:
               echo "shards: the held-out files of $set made no shard" | tee -a ingest-raw.txt
             fi
           done
+          # With fill-in-the-middle on, the held-out code chunks rearranged too (all of them), as a
+          # set of their own: the loss on text the model could only have learned to read by
+          # training on rearranged chunks.
+          if [ "$FIM_RATE" != 0 ]; then
+            cut -f4 held-code.tsv > held-fim.txt
+            mkdir -p shards/held-fim
+            cargo run -q --release --locked -p midman-data --example build_shards -- \
+              --tokenizer tokenizer.txt --out shards/held-fim --seq-len "$SEQ" --shard-tokens 4000000 \
+              --fim 1 --fim-seed 7 --fim-chunk-bytes "$SEQ" \
+              < held-fim.txt 2>&1 | tee -a ingest-raw.txt
+            if ls shards/held-fim/*.mmtokens > /dev/null 2>&1; then
+              echo fim >> held-sets.txt
+            fi
+          fi
           du -sh shards | tee -a ingest-raw.txt
 
       - name: Fetch the state of the run to continue
