@@ -176,8 +176,7 @@ impl QualityPolicy {
     /// [`QualityPolicy::code`] for every other path. These are the suffixes `scripts/ingest.py`
     /// treats as documentation.
     pub fn for_path(path: &str) -> Self {
-        let lower = path.to_ascii_lowercase();
-        if [".md", ".markdown", ".rst"].iter().any(|suffix| lower.ends_with(suffix)) {
+        if is_documentation_path(path) {
             Self::docs()
         } else {
             Self::code()
@@ -222,6 +221,13 @@ impl QualityPolicy {
             None => Ok(()),
         }
     }
+}
+
+/// Whether `path` ends in `.md`, `.markdown` or `.rst` (any case): the suffixes
+/// `scripts/ingest.py` treats as documentation.
+pub fn is_documentation_path(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    [".md", ".markdown", ".rst"].iter().any(|suffix| lower.ends_with(suffix))
 }
 
 /// The first of [`GENERATED_MARKERS`] found in the first `lines` lines of `text`.

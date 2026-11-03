@@ -23,6 +23,7 @@
 mod batch;
 mod dedup;
 mod filter;
+mod fim;
 mod hash;
 mod license;
 mod manifest;
@@ -35,11 +36,14 @@ mod shard;
 pub use batch::{Batch, Batcher, Sequences};
 pub use dedup::ExactDedup;
 pub use filter::{CorpusFilter, Decision, Origin, Tally};
+pub use fim::{chunks, FimConfig, FimMode, FimSplit};
 pub use hash::{sha256, to_hex, Sha256};
 pub use license::{LicenseExpr, LicensePolicy, Verdict, PERMISSIVE, WEAK_COPYLEFT};
 pub use manifest::{Manifest, Partition, Rejected, Source, MANIFEST_VERSION};
 pub use neardup::{NearDedup, NearDupConfig, NearVerdict};
 pub use pack::Packer;
-pub use quality::{QualityPolicy, Rejection, TextStats, COMMENT_LEADERS, GENERATED_MARKERS};
+pub use quality::{
+    is_documentation_path, QualityPolicy, Rejection, TextStats, COMMENT_LEADERS, GENERATED_MARKERS,
+};
 pub use scrub::{Finding, Scrubbed, Scrubber, REDACTION};
 pub use shard::{TokenShard, SHARD_VERSION};
