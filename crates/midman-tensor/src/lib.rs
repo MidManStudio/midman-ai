@@ -32,7 +32,9 @@
 //!
 //! Matrix products run on plain scalar loops by default. The optional `avx`
 //! feature adds AVX kernels for x86_64 that are chosen at run time when the CPU
-//! has AVX and give the same results bit for bit; see [`kernels`].
+//! has AVX and give the same results bit for bit; see [`kernels`]. A program can also ask
+//! for fused multiply-add kernels with [`kernels::set_fast_math`], which are faster where
+//! the CPU has FMA and round each step once, so their results differ in the last bits.
 
 // The `avx` feature compiles intrinsics, which are unsafe to call. This is the one
 // place the crate opts out of the workspace's `unsafe_code = "deny"`, and only when

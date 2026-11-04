@@ -17,10 +17,12 @@
 //!
 //! This package builds `midman-tensor` with its `avx` feature, so on a CPU with AVX the
 //! `midman-tensor` variants of the matrix-product groups run the AVX kernels. Each of
-//! them has a `midman-tensor-scalar` twin that forces the scalar kernels, so one run
-//! shows what AVX changes. Before timing, the setup checks that both give the same
-//! bits. Where AVX is not in use (another architecture, or a CPU without it) the twins
-//! are left out.
+//! them has a `midman-tensor-scalar` twin that forces the scalar kernels, so one run shows
+//! what AVX changes; before timing, the setup checks that both give the same bits. The
+//! matrix products also have a `midman-tensor-fma` twin with the fused multiply-add
+//! kernels, which do not give the same bits (each step is rounded once), so only its speed
+//! is compared. Where AVX is not in use (another architecture, or a CPU without it) the
+//! scalar twins are left out, and where FMA is not available the fused ones are.
 
 // `criterion_group!` expands to an undocumented `pub fn`, which `missing_docs` flags.
 #![allow(missing_docs)]
@@ -70,6 +72,33 @@ fn scalar_twin<R>(
         kernels::set_force_scalar(true);
         bench.iter(&mut routine);
         kernels::set_force_scalar(false);
+    });
+}
+
+/// Whether the fused multiply-add kernels can run here (the `avx` feature, and AVX and FMA on
+/// the CPU). The mode is switched off again before the next benchmark starts.
+fn fused_available() -> bool {
+    kernels::set_fast_math(true);
+    let active = kernels::fast_math_active();
+    kernels::set_fast_math(false);
+    active
+}
+
+/// Registers `id` as a copy of `routine` that runs with the fused multiply-add kernels, when
+/// they are available. Unlike the scalar twin its results are not the same bits (each step is
+/// rounded once), so only its speed is compared.
+fn fused_twin<R>(
+    group: &mut BenchmarkGroup<'_, WallTime>,
+    id: &str,
+    mut routine: impl FnMut() -> R,
+) {
+    if !fused_available() {
+        return;
+    }
+    group.bench_function(id, |bench| {
+        kernels::set_fast_math(true);
+        bench.iter(&mut routine);
+        kernels::set_fast_math(false);
     });
 }
 
@@ -156,6 +185,7 @@ fn matmul_square(c: &mut Criterion) {
             bench.iter(|| a.matmul(black_box(&b)).unwrap())
         });
         scalar_twin(&mut group, "midman-tensor-scalar", || a.matmul(black_box(&b)).unwrap());
+        fused_twin(&mut group, "midman-tensor-fma", || a.matmul(black_box(&b)).unwrap());
         group.finish();
     }
 }
@@ -173,6 +203,7 @@ fn matmul_linear(c: &mut Criterion) {
             bench.iter(|| x.matmul(black_box(&w)).unwrap())
         });
         scalar_twin(&mut group, "midman-tensor-scalar", || x.matmul(black_box(&w)).unwrap());
+        fused_twin(&mut group, "midman-tensor-fma", || x.matmul(black_box(&w)).unwrap());
         group.finish();
     }
 }
@@ -189,6 +220,7 @@ fn matmul_batched_scores(c: &mut Criterion) {
             bench.iter(|| q.matmul(black_box(&kt)).unwrap())
         });
         scalar_twin(&mut group, "midman-tensor-scalar", || q.matmul(black_box(&kt)).unwrap());
+        fused_twin(&mut group, "midman-tensor-fma", || q.matmul(black_box(&kt)).unwrap());
         group.finish();
     }
 }

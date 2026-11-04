@@ -8,7 +8,9 @@
 //! implementation every other backend must match bit for bit, and they are always
 //! compiled and always tested. With the `avx` feature on x86_64, the dispatching
 //! functions in this module try the AVX kernels first and fall back to the scalar
-//! ones when the CPU lacks AVX, so one binary runs everywhere.
+//! ones when the CPU lacks AVX, so one binary runs everywhere. A program can also ask for the
+//! fused multiply-add flavor of the AVX kernels ([`set_fast_math`]): faster where the CPU has
+//! FMA, with results that are not the scalar kernel's but are as repeatable.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -17,6 +19,9 @@ use crate::parallel::{par_rows_with, threads, MIN_PARALLEL_WORK};
 /// When set, the dispatching kernels use the scalar implementation even where AVX
 /// is available. It exists so a benchmark can time both in one process.
 static FORCE_SCALAR: AtomicBool = AtomicBool::new(false);
+
+/// When set, the dispatching kernels use the fused multiply-add kernels where the CPU has them.
+static FAST_MATH: AtomicBool = AtomicBool::new(false);
 
 /// The implementation the dispatching kernels use right now.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -45,6 +50,39 @@ pub fn backend() -> Backend {
 /// while other threads multiply matrices changes how fast they run and nothing else.
 pub fn set_force_scalar(force: bool) {
     FORCE_SCALAR.store(force, Ordering::Relaxed);
+}
+
+/// Asks for (`true`) or stops asking for (`false`) the fused multiply-add kernels.
+///
+/// With it on, matrix products use the AVX kernels with a fused multiply-add where the CPU has
+/// AVX and FMA (see [`fast_math_active`]) and are otherwise computed as before. Each product
+/// step is then rounded once instead of twice, so the results differ in the last bits from the
+/// scalar kernels' and from a run with it off; they are the same for every number of threads,
+/// every run and every machine that has FMA. The default is off, and the setting is
+/// process-wide.
+pub fn set_fast_math(on: bool) {
+    FAST_MATH.store(on, Ordering::Relaxed);
+}
+
+/// Whether [`set_fast_math`] has been asked for (not whether this CPU can do it).
+pub fn fast_math() -> bool {
+    FAST_MATH.load(Ordering::Relaxed)
+}
+
+/// Whether matrix products are using the fused kernels right now: they were asked for, the
+/// crate has the `avx` feature on x86_64, the CPU has AVX and FMA, and the scalar kernels
+/// have not been forced.
+pub fn fast_math_active() -> bool {
+    #[cfg(all(feature = "avx", target_arch = "x86_64"))]
+    {
+        FAST_MATH.load(Ordering::Relaxed)
+            && !FORCE_SCALAR.load(Ordering::Relaxed)
+            && crate::kernels_avx::fused::available()
+    }
+    #[cfg(not(all(feature = "avx", target_arch = "x86_64")))]
+    {
+        false
+    }
 }
 
 /// `C[m,n] += A[m,k] * B[k,n]`, with `m` implied by the slice lengths. Uses the number of
@@ -76,8 +114,13 @@ pub(crate) fn gemm_nn_with(
 /// [`gemm_nn`] on the calling thread: AVX if available, else scalar.
 pub(crate) fn gemm_nn_serial(a: &[f32], b: &[f32], c: &mut [f32], k: usize, n: usize) {
     #[cfg(all(feature = "avx", target_arch = "x86_64"))]
-    if !FORCE_SCALAR.load(Ordering::Relaxed) && crate::kernels_avx::gemm_nn(a, b, c, k, n) {
-        return;
+    if !FORCE_SCALAR.load(Ordering::Relaxed) {
+        if FAST_MATH.load(Ordering::Relaxed) && crate::kernels_avx::fused::gemm_nn(a, b, c, k, n) {
+            return;
+        }
+        if crate::kernels_avx::gemm_nn(a, b, c, k, n) {
+            return;
+        }
     }
     scalar::gemm_nn(a, b, c, k, n);
 }
@@ -153,8 +196,13 @@ pub(crate) fn gemm_tn_with(
 /// [`gemm_tn`] on the calling thread: AVX if available, else scalar.
 pub(crate) fn gemm_tn_serial(a: &[f32], b: &[f32], c: &mut [f32], m: usize, n: usize) {
     #[cfg(all(feature = "avx", target_arch = "x86_64"))]
-    if !FORCE_SCALAR.load(Ordering::Relaxed) && crate::kernels_avx::gemm_tn(a, b, c, m, n) {
-        return;
+    if !FORCE_SCALAR.load(Ordering::Relaxed) {
+        if FAST_MATH.load(Ordering::Relaxed) && crate::kernels_avx::fused::gemm_tn(a, b, c, m, n) {
+            return;
+        }
+        if crate::kernels_avx::gemm_tn(a, b, c, m, n) {
+            return;
+        }
     }
     scalar::gemm_tn(a, b, c, m, n);
 }

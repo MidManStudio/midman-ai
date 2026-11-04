@@ -11,7 +11,9 @@
 //! cost denominator (a plain multiple).
 //!
 //! This package builds `midman-tensor` with its `avx` feature, so on a CPU with AVX the
-//! step benchmarks run the AVX matrix kernels. `full-step-scalar` repeats the full step
+//! step benchmarks run the AVX matrix kernels. `full-step-fma` repeats the full step with the
+//! fused multiply-add kernels (not the same bits, so no check against it; left out where the
+//! CPU has no FMA) and `full-step-scalar` repeats the full step
 //! with the scalar kernels forced, so one run shows what AVX changes for a whole step;
 //! its multiple is still against `unit-forward`, which runs on AVX. The setup checks
 //! first that both backends give the same loss bits. Where AVX is not in use, the
@@ -82,6 +84,16 @@ fn step_group(c: &mut Criterion, name: &str, preset: Preset, batch: usize, seq: 
     group.bench_function("full-step", |bench| {
         bench.iter(|| train_step(&mut model, &mut optimizer, &inputs, &targets, batch, seq))
     });
+    kernels::set_fast_math(true);
+    let fused = kernels::fast_math_active();
+    kernels::set_fast_math(false);
+    if fused {
+        group.bench_function("full-step-fma", |bench| {
+            kernels::set_fast_math(true);
+            bench.iter(|| train_step(&mut model, &mut optimizer, &inputs, &targets, batch, seq));
+            kernels::set_fast_math(false);
+        });
+    }
     if avx {
         group.bench_function("full-step-scalar", |bench| {
             kernels::set_force_scalar(true);

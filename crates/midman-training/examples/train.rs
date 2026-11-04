@@ -10,7 +10,7 @@
 //!     --shards DIR --out DIR --preset tiny --steps 20000 --batch 8 --seq 256 \
 //!     [--eval-shards DIR] [--minutes M] [--resume] [--seed N] [--max-lr X] [--min-lr X] \
 //!     [--warmup N] [--weight-decay X] [--clip X] [--save-every N] [--eval-every N] \
-//!     [--eval-batches N] [--log-every N] [--threads N] [--eval-set NAME=DIR]...
+//!     [--eval-batches N] [--log-every N] [--threads N] [--fast-math] [--eval-set NAME=DIR]...
 //! ```
 //!
 //! `--shards` holds the `*.mmtokens` files of the training data (see `build_shards` in
@@ -25,6 +25,10 @@
 //! - `eval.tsv`: one line per evaluation (step, held-out loss, tokens);
 //! - `eval-NAME.tsv`: the same for each `--eval-set NAME=DIR`, a further set of held-out shards
 //!   (for example one kind of file) evaluated at the same steps.
+//!
+//! `--fast-math` uses fused multiply-add kernels for the matrix products where the CPU has them
+//! (see `docs/midman-tensor.md`): faster, with results that are not the same bits as without it.
+//! Continue a run with the same setting it started with, or the continuation is a different run.
 //!
 //! `--threads N` lets the matrix products, the softmax and the loss use N threads (0 means all
 //! the machine offers; the default is 1). The numbers that come out are the same for every N, so
@@ -46,7 +50,7 @@ use midman_model::MidManModel;
 use midman_model_config::Preset;
 use midman_training::{TrainConfig, Trainer};
 
-const USAGE: &str = "usage: train --shards DIR --out DIR --preset NAME --steps N --batch N --seq N [--eval-shards DIR] [--minutes M] [--resume] [--seed N] [--max-lr X] [--min-lr X] [--warmup N] [--weight-decay X] [--clip X] [--save-every N] [--eval-every N] [--eval-batches N] [--log-every N] [--threads N] [--eval-set NAME=DIR]...";
+const USAGE: &str = "usage: train --shards DIR --out DIR --preset NAME --steps N --batch N --seq N [--eval-shards DIR] [--minutes M] [--resume] [--seed N] [--max-lr X] [--min-lr X] [--warmup N] [--weight-decay X] [--clip X] [--save-every N] [--eval-every N] [--eval-batches N] [--log-every N] [--threads N] [--fast-math] [--eval-set NAME=DIR]...";
 
 struct Args {
     shards: PathBuf,
@@ -69,6 +73,7 @@ struct Args {
     eval_batches: usize,
     log_every: u64,
     threads: usize,
+    fast_math: bool,
     eval_sets: Vec<(String, PathBuf)>,
 }
 
@@ -100,11 +105,16 @@ fn parse_args() -> Result<Args, String> {
         eval_batches: 16,
         log_every: 10,
         threads: 1,
+        fast_math: false,
         eval_sets: Vec::new(),
     };
     while let Some(arg) = args.next() {
         if arg == "--resume" {
             found.resume = true;
+            continue;
+        }
+        if arg == "--fast-math" {
+            found.fast_math = true;
             continue;
         }
         let value = args.next().ok_or_else(|| format!("{arg} needs a value\n{USAGE}"))?;
@@ -235,6 +245,12 @@ fn run(args: &Args) -> Result<(), String> {
     let threads = if args.threads == 0 { available } else { args.threads };
     midman_tensor::set_threads(threads);
     eprintln!("train: threads {} (the machine offers {available})", midman_tensor::threads());
+    midman_tensor::kernels::set_fast_math(args.fast_math);
+    eprintln!(
+        "train: fast math {} (fused kernels in use: {})",
+        if args.fast_math { "on" } else { "off" },
+        if midman_tensor::kernels::fast_math_active() { "yes" } else { "no" }
+    );
     let train = load_sequences(&args.shards, args.seq)?;
     let vocab = train.vocab_size().ok_or("the training data has no tokens")? as usize;
     let mut sets = Vec::new();
