@@ -93,6 +93,13 @@ on:
         description: 'Threads for the matrix products, softmax and loss (0 = all the runner has; the results are the same bits for every number, only the speed changes)'
         type: string
         default: '1'
+      fast_math:
+        description: 'Use fused multiply-add kernels for the matrix products where the runner has them: faster, but the results are not the same bits as without. Continue a run with the setting it started with'
+        type: choice
+        default: 'false'
+        options:
+          - 'false'
+          - 'true'
       fim_rate:
         description: 'Fraction of the code chunks the model trains on that are rearranged for fill-in-the-middle (0 = none; chunks are as many bytes as the sequence is tokens; the held-out files are never rearranged, but an extra held-out set of rearranged chunks is evaluated)'
         type: string
@@ -152,6 +159,7 @@ jobs:
       EVAL_BATCHES: ${{ inputs.eval_batches }}
       THREADS: ${{ inputs.threads }}
       FIM_RATE: ${{ inputs.fim_rate }}
+      FAST_MATH: ${{ inputs.fast_math }}
       QUALITY_FILTER: ${{ inputs.quality_filter }}
       NEAR_DUP: ${{ inputs.near_dup }}
       MIN_CODE_KB: ${{ inputs.min_code_kb }}
@@ -405,6 +413,9 @@ jobs:
             --preset "$PRESET" --steps "$STEPS" --batch "$BATCH" --seq "$SEQ" --seed "$SEED" \
             --max-lr "$MAX_LR" --minutes "$MINUTES" \
             --log-every 10 --eval-every 250 --eval-batches "$EVAL_BATCHES" --save-every 250 --threads "$THREADS"
+          if [ "$FAST_MATH" = true ]; then
+            set -- "$@" --fast-math
+          fi
           while read -r set; do
             set -- "$@" --eval-set "$set=shards/held-$set"
           done < held-sets.txt
