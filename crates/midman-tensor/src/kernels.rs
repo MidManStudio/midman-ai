@@ -55,7 +55,9 @@ pub fn set_force_scalar(force: bool) {
 /// Asks for (`true`) or stops asking for (`false`) the fused multiply-add kernels.
 ///
 /// With it on, matrix products use the AVX kernels with a fused multiply-add where the CPU has
-/// AVX and FMA (see [`fast_math_active`]) and are otherwise computed as before. Each product
+/// AVX and FMA (see [`fast_math_active`]), the softmax and the cross-entropy use a vectorized
+/// exponential where the CPU has AVX2 and FMA (see [`fast_exp_active`]), and everything else
+/// is computed as before. Each product
 /// step is then rounded once instead of twice, so the results differ in the last bits from the
 /// scalar kernels' and from a run with it off; they are the same for every number of threads,
 /// every run and every machine that has FMA. The default is off, and the setting is
@@ -78,6 +80,24 @@ pub fn fast_math_active() -> bool {
         FAST_MATH.load(Ordering::Relaxed)
             && !FORCE_SCALAR.load(Ordering::Relaxed)
             && crate::kernels_avx::fused::available()
+    }
+    #[cfg(not(all(feature = "avx", target_arch = "x86_64")))]
+    {
+        false
+    }
+}
+
+/// Whether the vectorized exponential is in use right now: fast math was asked for, the crate
+/// has the `avx` feature on x86_64, the CPU has AVX2 and FMA, and the scalar kernels have not
+/// been forced. It takes the place of the library's `expf` in the softmax and the
+/// cross-entropy, with results within about 2 units in the last place of the true value,
+/// that are the same bits for every number of threads and every run.
+pub fn fast_exp_active() -> bool {
+    #[cfg(all(feature = "avx", target_arch = "x86_64"))]
+    {
+        FAST_MATH.load(Ordering::Relaxed)
+            && !FORCE_SCALAR.load(Ordering::Relaxed)
+            && crate::fastexp::available()
     }
     #[cfg(not(all(feature = "avx", target_arch = "x86_64")))]
     {

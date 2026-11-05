@@ -44,6 +44,8 @@
 
 mod autograd;
 pub mod check;
+#[cfg(all(feature = "avx", target_arch = "x86_64"))]
+mod fastexp;
 pub mod kernels;
 #[cfg(all(feature = "avx", target_arch = "x86_64"))]
 mod kernels_avx;

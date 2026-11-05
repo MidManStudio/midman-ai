@@ -9,9 +9,27 @@ use std::sync::Arc;
 use midman_foundation::{Error, Result};
 
 use crate::autograd::make_op;
+use crate::kernels::fast_exp_active;
 use crate::parallel::par_rows;
 use crate::shape::{axis_split, normalize_axis};
 use crate::tensor::Tensor;
+
+// The vectorized exponential's row operations, where they exist. Where they do not, `fast_exp_active`
+// is false and these are never called.
+#[cfg(all(feature = "avx", target_arch = "x86_64"))]
+use crate::fastexp::{div_mul, exp_sum, exp_sum_into};
+#[cfg(not(all(feature = "avx", target_arch = "x86_64")))]
+fn exp_sum_into(_: &[f32], _: f32, _: &mut [f32]) -> f32 {
+    unreachable!("the vectorized exp is only used where it exists")
+}
+#[cfg(not(all(feature = "avx", target_arch = "x86_64")))]
+fn exp_sum(_: &[f32], _: f32) -> f32 {
+    unreachable!("the vectorized exp is only used where it exists")
+}
+#[cfg(not(all(feature = "avx", target_arch = "x86_64")))]
+fn div_mul(_: &mut [f32], _: f32, _: f32) {
+    unreachable!("the vectorized exp is only used where it exists")
+}
 
 /// What one exponential costs, as a number of multiply-adds, for deciding whether work is big enough to share.
 const EXP_COST: usize = 8;
@@ -108,6 +126,7 @@ impl Tensor {
             // in the same order, as the strided loop below.
             // The rows are shared over the threads; each is computed alone, so the bits do not
             // depend on how many threads there are.
+            let fast = fast_exp_active();
             par_rows(&mut y, len, EXP_COST * len, |first, y_block| {
                 let rows = y_block.len() / len;
                 let x_block = &x[first * len..(first + rows) * len];
@@ -116,12 +135,17 @@ impl Tensor {
                     // this form of the reduction and not the other, and the difference was 75 of the
                     // 175 microseconds of a softmax over [256, 128]. The maximum is the same either way.
                     let max = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-                    let mut sum = 0.0f32;
-                    for (d, &v) in dst.iter_mut().zip(row) {
-                        let e = (v - max).exp();
-                        *d = e;
-                        sum += e;
-                    }
+                    let sum = if fast {
+                        exp_sum_into(row, max, dst)
+                    } else {
+                        let mut sum = 0.0f32;
+                        for (d, &v) in dst.iter_mut().zip(row) {
+                            let e = (v - max).exp();
+                            *d = e;
+                            sum += e;
+                        }
+                        sum
+                    };
                     let inv = 1.0 / sum;
                     for d in dst.iter_mut() {
                         *d *= inv;
@@ -270,12 +294,17 @@ impl Tensor {
         // one: the sum is the same sequence of additions whatever the number of threads.
         let mut row_loss = vec![0.0f32; n];
         let logits_data = self.data();
+        let fast = fast_exp_active();
         par_rows(&mut row_loss, 1, EXP_COST * v, |first, out| {
             for (i, slot) in out.iter_mut().enumerate() {
                 let r = first + i;
                 let row = &logits_data[r * v..(r + 1) * v];
                 let max = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-                let sum: f32 = row.iter().map(|&z| (z - max).exp()).sum();
+                let sum: f32 = if fast {
+                    exp_sum(row, max)
+                } else {
+                    row.iter().map(|&z| (z - max).exp()).sum()
+                };
                 *slot = max + sum.ln() - row[targets[r]];
             }
         });
@@ -289,14 +318,22 @@ impl Tensor {
             let scale = g[0] / n as f32;
             let mut dx = vec![0.0f32; n * v];
             let logits_data = logits.data();
+            let fast = fast_exp_active();
             par_rows(&mut dx, v, 2 * EXP_COST * v, |first, block| {
                 for (i, drow) in block.chunks_exact_mut(v).enumerate() {
                     let r = first + i;
                     let row = &logits_data[r * v..(r + 1) * v];
                     let max = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-                    let sum: f32 = row.iter().map(|&z| (z - max).exp()).sum();
-                    for (d, &z) in drow.iter_mut().zip(row) {
-                        *d = (z - max).exp() / sum * scale;
+                    if fast {
+                        // The exponentials are made once, kept in the row, and turned into
+                        // the gradient in place.
+                        let sum = exp_sum_into(row, max, drow);
+                        div_mul(drow, sum, scale);
+                    } else {
+                        let sum: f32 = row.iter().map(|&z| (z - max).exp()).sum();
+                        for (d, &z) in drow.iter_mut().zip(row) {
+                            *d = (z - max).exp() / sum * scale;
+                        }
                     }
                     drow[targets[r]] -= scale;
                 }
