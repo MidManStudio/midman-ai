@@ -94,7 +94,7 @@ on:
         type: string
         default: '1'
       fast_math:
-        description: 'Use fused multiply-add kernels for the matrix products where the runner has them: faster, but the results are not the same bits as without. Continue a run with the setting it started with'
+        description: 'Use fused multiply-add kernels for the matrix products and a vectorized exponential for the softmax and loss where the runner has them: about a third faster, but the results are not the same bits as without. Continue a run with the setting it started with'
         type: choice
         default: 'false'
         options:
