@@ -1791,5 +1791,314 @@ class MeasureCommandTests(unittest.TestCase):
             self.assertIn("has not been fetched", err)
 
 
+class ReserveSampleTests(unittest.TestCase):
+    """`sample_rows` with a reserve: a category that gets its share first."""
+
+    @staticmethod
+    def reference(rows, budget_bytes, seed, max_share=1.0):
+        # The sampler as it was before the reserve existed, kept here as the definition of what
+        # a call without a reserve must still give.
+        import hashlib
+
+        ordered = sorted(
+            rows,
+            key=lambda row: hashlib.sha256((str(seed) + "\0" + row[0]).encode("utf-8")).digest(),
+        )
+        cap = budget_bytes * max_share
+        per_source = {}
+        taken = []
+        total = 0
+        for key, source, size, row in ordered:
+            if total >= budget_bytes:
+                break
+            if max_share < 1.0 and per_source.get(source, 0) >= cap:
+                continue
+            per_source[source] = per_source.get(source, 0) + size
+            total += size
+            taken.append(row)
+        return taken
+
+    def rows(self, rust=200, shell=20, size=100, shell_sources=("s/one", "s/two")):
+        out = []
+        for i in range(rust):
+            source = "r/%d" % (i % 7)
+            out.append(("%s\0f%d.rs" % (source, i), source, size, ("rust", "r%d" % i)))
+        for i in range(shell):
+            source = shell_sources[i % len(shell_sources)]
+            out.append(("%s\0f%d.sh" % (source, i), source, size, ("shell", "s%d" % i)))
+        return out
+
+    def counts(self, taken):
+        return (sum(1 for r in taken if r[0] == "shell"), sum(1 for r in taken if r[0] == "rust"))
+
+    def test_without_a_reserve_the_sample_is_what_it_always_was(self):
+        import random
+
+        rng = random.Random(5)
+        for case in range(60):
+            rows = []
+            for i in range(rng.randint(0, 80)):
+                source = "src%d" % rng.randint(0, 6)
+                category = rng.choice(("rust", "shell"))
+                rows.append(("%s\0f%d" % (source, i), source, rng.randint(1, 300), (category, i)))
+            budget = rng.choice((0, 50, 700, 3000, 10**7))
+            share = rng.choice((1.0, 0.5, 0.2, 0.05))
+            seed = rng.randint(1, 9)
+            want = self.reference(rows, budget, seed, share)
+            self.assertEqual(ingest.sample_rows(rows, budget, seed, share), want, case)
+            self.assertEqual(ingest.sample_rows(rows, budget, seed, share, None), want, case)
+            self.assertEqual(ingest.sample_rows(rows, budget, seed, share, {}), want, case)
+            self.assertEqual(ingest.sample_rows(rows, budget, seed, share, {"shell": 0}), want, case)
+            self.assertEqual(ingest.sample_rows(rows, budget, seed, share, {"shell": -1}), want, case)
+
+    def test_a_category_gets_its_share_and_no_more(self):
+        # 2000 bytes, a quarter for shell: 500 bytes is five of the twenty shell files, and the
+        # fifteen others are Rust; shell takes no part in the filling of the rest.
+        taken = ingest.sample_rows(self.rows(), 2000, 3, reserve={"shell": 0.25})
+        self.assertEqual(self.counts(taken), (5, 15))
+        # Without the reserve the shell files are about a tenth of the pool.
+        self.assertLess(self.counts(ingest.sample_rows(self.rows(), 2000, 3))[0], 5)
+
+    def test_the_share_is_reached_by_the_file_that_crosses_it(self):
+        rows = self.rows(size=100)
+        for budget in (1000, 1050, 1100, 1200, 1399):
+            taken = ingest.sample_rows(rows, budget, 2, reserve={"shell": 0.25})
+            # int(budget * 0.25) bytes, taken in files of 100 bytes: the file that reaches it is in.
+            quota = int(budget * 0.25)
+            self.assertEqual(self.counts(taken)[0], -(-quota // 100), budget)
+            self.assertGreaterEqual(100 * len(taken), budget)
+        # A share that is not reached by a whole file takes one more.
+        self.assertEqual(self.counts(ingest.sample_rows(rows, 1000, 2, reserve={"shell": 0.201}))[0], 3)
+        self.assertEqual(self.counts(ingest.sample_rows(rows, 1000, 2, reserve={"shell": 0.2}))[0], 2)
+
+    def test_a_category_with_less_than_its_share_gives_everything_it_has(self):
+        rows = self.rows(shell=3)
+        taken = ingest.sample_rows(rows, 2000, 3, reserve={"shell": 0.5})
+        # All three shell files, and the Rust files fill the rest of the budget.
+        self.assertEqual(self.counts(taken), (3, 17))
+        self.assertEqual(100 * len(taken), 2000)
+
+    def test_the_sample_stays_in_the_one_hash_order(self):
+        rows = self.rows()
+        everything = ingest.sample_rows(rows, 10**9, 4)
+        position = {row: i for i, row in enumerate(everything)}
+        taken = ingest.sample_rows(rows, 3000, 4, reserve={"shell": 0.3})
+        places = [position[row] for row in taken]
+        self.assertEqual(places, sorted(places))
+        self.assertEqual(self.counts(taken)[0], 9)
+        # The shell files are spread through the sample, not all at the start.
+        shell_places = [i for i, row in enumerate(taken) if row[0] == "shell"]
+        self.assertGreater(shell_places[-1], len(taken) // 2)
+
+    def test_it_is_reproducible_and_depends_on_the_seed(self):
+        one = ingest.sample_rows(self.rows(), 2000, 3, reserve={"shell": 0.25})
+        self.assertEqual(one, ingest.sample_rows(list(reversed(self.rows())), 2000, 3, reserve={"shell": 0.25}))
+        self.assertNotEqual(one, ingest.sample_rows(self.rows(), 2000, 4, reserve={"shell": 0.25}))
+        self.assertEqual(len(set(one)), len(one))
+
+    def test_the_source_cap_counts_both_parts_and_can_leave_a_reserve_short(self):
+        # One big shell source and a small one; each source may give 20 percent of 3000: 600 bytes.
+        rows = self.rows(rust=100, shell=55, shell_sources=("s/big",) * 50 + ("s/small",) * 5)
+        taken = ingest.sample_rows(rows, 3000, 3, max_share=0.2, reserve={"shell": 0.5})
+        by_source = {}
+        for key, source, size, row in rows:
+            by_source[row] = source
+        gave = {}
+        for row in taken:
+            gave[by_source[row]] = gave.get(by_source[row], 0) + 100
+        self.assertEqual(gave["s/big"], 600)
+        self.assertEqual(gave["s/small"], 500)
+        self.assertEqual(self.counts(taken)[0], 11)
+        for source, size in gave.items():
+            self.assertLessEqual(size, 600, source)
+
+    def test_two_categories_can_each_have_a_share(self):
+        taken = ingest.sample_rows(self.rows(), 2000, 3, reserve={"shell": 0.25, "rust": 0.5})
+        self.assertEqual(self.counts(taken), (5, 10))
+        # Both reserved and nothing to fill the rest: the budget is not reached.
+        self.assertLess(100 * len(taken), 2000)
+
+    def test_a_reserve_with_no_rows_or_no_budget(self):
+        self.assertEqual(ingest.sample_rows([], 1000, 1, reserve={"shell": 0.5}), [])
+        self.assertEqual(ingest.sample_rows(self.rows(), 0, 1, reserve={"shell": 0.5}), [])
+        # A budget so small that the share is under a byte gives the category nothing first,
+        # and since it takes no part in the filling either, nothing of it.
+        taken = ingest.sample_rows(self.rows(), 150, 1, reserve={"shell": 0.001})
+        self.assertEqual(self.counts(taken)[0], 0)
+
+
+class ParseReserveTests(unittest.TestCase):
+    def test_what_is_accepted(self):
+        self.assertEqual(ingest.parse_reserve([]), {})
+        self.assertEqual(ingest.parse_reserve(["code:shell=10"]), {"code": {"shell": 10.0}})
+        self.assertEqual(
+            ingest.parse_reserve(["code:shell=10", "docs:shell=2.5", "code:rust=90"]),
+            {"code": {"shell": 10.0, "rust": 90.0}, "docs": {"shell": 2.5}},
+        )
+        # Zero means none, and it is left out, so a workflow can always pass the option.
+        self.assertEqual(ingest.parse_reserve(["code:shell=0"]), {})
+        self.assertEqual(ingest.parse_reserve(["code:shell=0.0"]), {})
+        self.assertEqual(ingest.parse_reserve(["code:shell=100"]), {"code": {"shell": 100.0}})
+
+    def test_what_is_refused(self):
+        for bad in ("shell=10", "code:shell", "code:shell=", "code:shell=-1", "code:shell=1e1",
+                    "code:shell=10.", "code:shell= 10", " code:shell=10", "code:shell=10 ",
+                    "code:shell=ten", "all:shell=10", "Code:shell=10", "code:Shell=10",
+                    "code:=10", "code:perl=10", "code:shell=100.5", "code:shell=101", ""):
+            with self.assertRaises(ingest.IngestError, msg=bad):
+                ingest.parse_reserve([bad])
+
+    def test_each_refusal_says_which_rule_it_is(self):
+        cases = (("code:shell=101", "the percent is above 100"),
+                 ("code:=10", "is not KIND:CATEGORY=PERCENT"),
+                 ("code:perl=10", "no category `perl`"),
+                 ("shell=10", "is not KIND:CATEGORY=PERCENT"))
+        for bad, words in cases:
+            with self.assertRaises(ingest.IngestError, msg=bad) as caught:
+                ingest.parse_reserve([bad])
+            self.assertIn(words, str(caught.exception), bad)
+        with self.assertRaises(ingest.IngestError) as caught:
+            ingest.parse_reserve(["code:shell=10", "code:shell=20"])
+        self.assertIn("code:shell twice", str(caught.exception))
+        with self.assertRaises(ingest.IngestError) as caught:
+            ingest.parse_reserve(["code:shell=60", "code:rust=60"])
+        self.assertIn("code add up to more than 100", str(caught.exception))
+
+    def test_a_kind_and_category_once_and_the_sum_of_a_kind(self):
+        with self.assertRaises(ingest.IngestError):
+            ingest.parse_reserve(["code:shell=10", "code:shell=20"])
+        with self.assertRaises(ingest.IngestError):
+            ingest.parse_reserve(["code:shell=0", "code:shell=0"])
+        with self.assertRaises(ingest.IngestError):
+            ingest.parse_reserve(["code:shell=60", "code:rust=40.5"])
+        # 100 in all is fine, and the sum is per kind.
+        ingest.parse_reserve(["code:shell=60", "code:rust=40"])
+        ingest.parse_reserve(["code:shell=60", "docs:shell=60"])
+
+
+class ReserveFilesCommandTests(unittest.TestCase):
+    """`files --reserve` on sources made on the spot: one of Rust, one of shell."""
+
+    def make(self, root, rust=40, shell=8, docs=False):
+        records = []
+        files = {}
+        for ident, category, count, suffix in (("t/rusty", "rust", rust, "rs"), ("t/shelly", "shell", shell, "sh")):
+            records.append({"id": ident, "url": "https://github.com/" + ident, "revision": "a" * 40,
+                            "license": "MIT", "fetched": "2026-11-05", "category": category})
+            # A file no rule takes, so that a source with no code still exists on disk.
+            files["src/%s/NOTES.txt" % ident.replace("/", "__")] = "notes"
+            for i in range(count):
+                name = ident.replace("/", "__")
+                files["src/%s/f%02d.%s" % (name, i, suffix)] = "x" * 100_000
+                if docs:
+                    files["src/%s/d%02d.md" % (name, i)] = "y" * 100_000
+        write_files(root, files)
+        with open(os.path.join(root, "m.txt"), "w", encoding="utf-8") as handle:
+            handle.write(ingest.manifest_text(records))
+        with open(os.path.join(root, "a.txt"), "w", encoding="utf-8") as handle:
+            handle.write("t/rusty\nt/shelly\n")
+
+    def run_files(self, root, extra):
+        out = os.path.join(root, "f.tsv")
+        err = io.StringIO()
+        with redirect_stdout(io.StringIO()), redirect_stderr(err):
+            code = ingest.main(["files", "--manifest", os.path.join(root, "m.txt"),
+                                "--accepted", os.path.join(root, "a.txt"),
+                                "--dest", os.path.join(root, "src"), "--out", out] + extra)
+        rows = []
+        if os.path.exists(out):
+            with open(out, encoding="utf-8") as handle:
+                rows = [line.rstrip("\n").split("\t") for line in handle]
+        return code, rows, err.getvalue()
+
+    def test_the_reserve_gives_shell_its_share_of_the_code(self):
+        with tempfile.TemporaryDirectory() as root:
+            self.make(root)
+            args = ["--kind", "code", "--sample-mb", "2", "--sample-seed", "3"]
+            code, plain, err = self.run_files(root, args)
+            self.assertEqual(code, 0, err)
+            self.assertEqual(len(plain), 20)
+            self.assertNotIn("reserve", err)
+            code, rows, err = self.run_files(root, args + ["--reserve", "code:shell=30"])
+            self.assertEqual(code, 0, err)
+            self.assertEqual(len(rows), 20)
+            self.assertEqual(sum(1 for r in rows if r[0] == "shell"), 6)
+            self.assertIn("files: shell code: 6 (0.6 MB)", err)
+            self.assertIn("files: rust code: 14 (1.4 MB)", err)
+            self.assertIn("files: reserve shell code: wanted 0.6 MB, took 0.6 MB\n", err)
+            # Reproducible, and a percent of 0 is no reserve at all.
+            self.assertEqual(rows, self.run_files(root, args + ["--reserve", "code:shell=30"])[1])
+            self.assertEqual(plain, self.run_files(root, args + ["--reserve", "code:shell=0"])[1])
+
+    def test_a_reserve_larger_than_the_category_says_so(self):
+        with tempfile.TemporaryDirectory() as root:
+            self.make(root)
+            code, rows, err = self.run_files(
+                root, ["--kind", "code", "--sample-mb", "2", "--reserve", "code:shell=50"])
+            self.assertEqual(code, 0, err)
+            # Shell has 0.8 MB of the 1.0 MB wanted; all of it is taken, and Rust fills the rest.
+            self.assertEqual(sum(1 for r in rows if r[0] == "shell"), 8)
+            self.assertEqual(len(rows), 20)
+            self.assertIn("files: reserve shell code: wanted 1.0 MB, took 0.8 MB", err)
+
+    def test_a_category_with_no_files_takes_nothing_and_says_so(self):
+        with tempfile.TemporaryDirectory() as root:
+            self.make(root, shell=0)
+            code, rows, err = self.run_files(
+                root, ["--kind", "code", "--sample-mb", "2", "--reserve", "code:shell=20"])
+            self.assertEqual(code, 0, err)
+            # Nothing of shell exists, so Rust fills the whole budget.
+            self.assertEqual((len(rows), {r[0] for r in rows}), (20, {"rust"}))
+            self.assertIn("files: reserve shell code: wanted 0.4 MB, took 0.0 MB\n", err)
+
+    def test_the_held_out_part_has_a_reserve_too_and_the_option_is_for_a_kind(self):
+        with tempfile.TemporaryDirectory() as root:
+            self.make(root, docs=True)
+            held = os.path.join(root, "h.tsv")
+            code, rows, err = self.run_files(root, [
+                "--kind", "code", "--sample-mb", "2", "--holdout-percent", "50",
+                "--holdout-out", held, "--reserve", "code:shell=25", "--sample-seed", "2"])
+            self.assertEqual(code, 0, err)
+            self.assertIn("files: reserve held-out shell code: wanted 0.2 MB,", err)
+            self.assertIn("files: reserve shell code: wanted 0.2 MB,", err)
+            # The training part first, then the held-out part, after the counts of what was taken.
+            self.assertLess(err.index("files: reserve shell code"), err.index("files: reserve held-out shell code"))
+            self.assertLess(err.index("files: rust code"), err.index("files: reserve shell code"))
+            # A reserve for the code kind does not touch the docs.
+            code, plain, _e = self.run_files(root, ["--kind", "docs", "--sample-mb", "1", "--sample-seed", "2"])
+            code, rows, err = self.run_files(root, [
+                "--kind", "docs", "--sample-mb", "1", "--sample-seed", "2", "--reserve", "code:shell=25"])
+            self.assertEqual(rows, plain)
+            self.assertNotIn("reserve", err)
+            # And one for docs does.
+            code, rows, err = self.run_files(root, [
+                "--kind", "docs", "--sample-mb", "1", "--sample-seed", "2", "--reserve", "docs:shell=40"])
+            self.assertEqual(sum(1 for r in rows if r[0] == "shell"), 4)
+            self.assertIn("files: reserve shell docs: wanted 0.4 MB, took 0.4 MB", err)
+
+    def test_the_checks(self):
+        with tempfile.TemporaryDirectory() as root:
+            self.make(root)
+            base = ["--kind", "code"]
+            code, _rows, err = self.run_files(root, base + ["--reserve", "code:shell=10"])
+            self.assertEqual(code, 1)
+            self.assertIn("--reserve needs --sample-mb", err)
+            # With both kinds listed, a reserve for either one needs the sample.
+            for spec in ("code:shell=10", "docs:shell=10"):
+                code, _rows, err = self.run_files(root, ["--reserve", spec])
+                self.assertEqual(code, 1, spec)
+                self.assertIn("--reserve needs --sample-mb", err)
+            # A reserve of 0 needs no sample, and a reserve for the other kind does not either.
+            self.assertEqual(self.run_files(root, base + ["--reserve", "code:shell=0"])[0], 0)
+            self.assertEqual(self.run_files(root, ["--kind", "docs", "--reserve", "code:shell=10"])[0], 0)
+            for bad in ("code:shell", "code:perl=5", "code:shell=101", "code:shell=60,code:rust=50"):
+                code, _rows, err = self.run_files(root, base + ["--sample-mb", "1", "--reserve", bad])
+                self.assertEqual(code, 1, bad)
+            code, _rows, err = self.run_files(root, base + [
+                "--sample-mb", "1", "--reserve", "code:shell=60", "--reserve", "code:rust=50"])
+            self.assertEqual(code, 1)
+            self.assertIn("add up to more than 100", err)
+
+
 if __name__ == "__main__":
     unittest.main()

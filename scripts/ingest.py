@@ -434,7 +434,7 @@ def source_code_bytes(root, category, max_bytes):
     return total
 
 
-def sample_rows(rows, budget_bytes, seed, max_share=1.0):
+def sample_rows(rows, budget_bytes, seed, max_share=1.0, reserve=None):
     """A reproducible sample of file rows: about `budget_bytes` of them, in a shuffled order.
 
     `rows` is a list of `(key, source, size, row)` where `key` is a stable name for the file
@@ -444,6 +444,15 @@ def sample_rows(rows, budget_bytes, seed, max_share=1.0):
     reached. With `max_share` below 1 a source that already holds that share of the budget
     gives no more files, so that a few large repositories cannot make up the sample (it can
     be exceeded by at most the last file taken).
+
+    `reserve` maps a category to a share of the budget (0 to 1), and `row` is then a tuple
+    whose first item is the category. Such a category is sampled first, in the same hash
+    order, until it holds its share (or has nothing more to give), and takes no part in what
+    follows, so it ends with that share and no more; the rest of the budget is filled from
+    the other categories. The share limit of a source still counts what the source gave in
+    both parts. The sample comes out in the one hash order whether or not there is a reserve,
+    so the categories stay mixed, and without a reserve it is exactly the sample of a call
+    that never heard of one.
     """
     ordered = sorted(
         rows,
@@ -451,17 +460,33 @@ def sample_rows(rows, budget_bytes, seed, max_share=1.0):
     )
     cap = budget_bytes * max_share
     per_source = {}
-    taken = []
+    picked = []
     total = 0
-    for key, source, size, row in ordered:
+    reserve = {category: share for category, share in (reserve or {}).items() if share > 0}
+    if reserve:
+        quota = {category: int(budget_bytes * share) for category, share in reserve.items()}
+        given = {category: 0 for category in quota}
+        for position, (_key, source, size, row) in enumerate(ordered):
+            category = row[0]
+            if category not in quota or given[category] >= quota[category]:
+                continue
+            if max_share < 1.0 and per_source.get(source, 0) >= cap:
+                continue
+            per_source[source] = per_source.get(source, 0) + size
+            given[category] += size
+            total += size
+            picked.append(position)
+    for position, (_key, source, size, row) in enumerate(ordered):
         if total >= budget_bytes:
             break
+        if reserve and row[0] in reserve:
+            continue
         if max_share < 1.0 and per_source.get(source, 0) >= cap:
             continue
         per_source[source] = per_source.get(source, 0) + size
         total += size
-        taken.append(row)
-    return taken
+        picked.append(position)
+    return [ordered[position][3] for position in sorted(picked)]
 
 
 def is_holdout(ident, percent, seed):
@@ -1261,6 +1286,42 @@ def cmd_list(args):
         sys.stdout.write(path + "\n")
 
 
+RESERVE_SPEC = re.compile(r"^(code|docs):([a-z]+)=([0-9]+(?:\.[0-9]+)?)$")
+
+
+def parse_reserve(specs):
+    """The `--reserve KIND:CATEGORY=PERCENT` options as `{kind: {category: percent}}`.
+
+    A percent of 0 is valid and means no reserve (the entry is left out of the result), so a
+    workflow can pass the option whether or not it is wanted. The percents of one kind add
+    up to at most 100, and one kind and category cannot be given twice.
+    """
+    out = {}
+    seen = set()
+    for spec in specs:
+        found = RESERVE_SPEC.match(spec)
+        if found is None:
+            raise IngestError(
+                "--reserve `" + spec + "` is not KIND:CATEGORY=PERCENT (kind code or docs, "
+                "a category, a number)"
+            )
+        kind, category, text = found.groups()
+        if category not in CATEGORY_FILES:
+            raise IngestError("--reserve `" + spec + "`: no category `" + category + "`")
+        percent = float(text)
+        if percent > 100:
+            raise IngestError("--reserve `" + spec + "`: the percent is above 100")
+        if (kind, category) in seen:
+            raise IngestError("--reserve names " + kind + ":" + category + " twice")
+        seen.add((kind, category))
+        if percent > 0:
+            out.setdefault(kind, {})[category] = percent
+    for kind, shares in out.items():
+        if sum(shares.values()) > 100:
+            raise IngestError("--reserve: the percents for " + kind + " add up to more than 100")
+    return out
+
+
 def cmd_files(args):
     """Writes `category<TAB>kind<TAB>source<TAB>path` for every usable file of the sources."""
     if args.sample_mb < 0:
@@ -1273,12 +1334,15 @@ def cmd_files(args):
         raise IngestError("--holdout-percent needs --holdout-out")
     if args.min_code_kb < 0:
         raise IngestError("--min-code-kb cannot be negative")
+    reserves = parse_reserve(args.reserve)
     min_code_bytes = round(args.min_code_kb * 1000)
     with open(args.manifest, encoding="utf-8") as handle:
         records = {r["id"]: r for r in read_manifest(handle.read())}
     with open(args.accepted, encoding="utf-8") as handle:
         wanted = [line.strip() for line in handle if line.strip()]
     kinds = ("code", "docs") if args.kind == "all" else (args.kind,)
+    if args.sample_mb == 0 and any(kind in reserves for kind in kinds):
+        raise IngestError("--reserve needs --sample-mb (a reserve is a share of a sample)")
     by_kind = {kind: [] for kind in kinds}
     small = []
     for ident in wanted:
@@ -1309,6 +1373,7 @@ def cmd_files(args):
             by_kind[kind].extend(rows[kind])
     counts = {}
     sizes = {}
+    wanted_reserve = {}
     outputs = [("", args.out, 100 - args.holdout_percent)]
     if args.holdout_percent > 0:
         outputs.append(("held-out ", args.holdout_out, args.holdout_percent))
@@ -1323,10 +1388,13 @@ def cmd_files(args):
                 if args.sample_mb > 0:
                     # The held-out part gets its share of the budget, the rest what is left.
                     share = args.holdout_percent / 100 if label else 1 - args.holdout_percent / 100
+                    budget = int(args.sample_mb * 1_000_000 * share)
+                    reserve = {c: p / 100 for c, p in reserves.get(kind, {}).items()}
                     chosen = sample_rows(
-                        rows, int(args.sample_mb * 1_000_000 * share), args.sample_seed,
-                        args.max_source_share,
+                        rows, budget, args.sample_seed, args.max_source_share, reserve,
                     )
+                    for category, fraction in reserve.items():
+                        wanted_reserve[(label, category, kind)] = int(budget * fraction)
                 else:
                     chosen = [row[3] for row in rows]
                 for category, line, size in chosen:
@@ -1339,6 +1407,11 @@ def cmd_files(args):
         sys.stderr.write(
             "files: %s%s %s: %d (%s MB)\n"
             % (label, category, kind, count, megabytes(sizes[(label, category, kind)]))
+        )
+    for (label, category, kind), wanted_bytes in sorted(wanted_reserve.items()):
+        sys.stderr.write(
+            "files: reserve %s%s %s: wanted %s MB, took %s MB\n"
+            % (label, category, kind, megabytes(wanted_bytes), megabytes(sizes.get((label, category, kind), 0)))
         )
     if small:
         shown = ", ".join(small[:10]) + (", ..." if len(small) > 10 else "")
@@ -1449,6 +1522,11 @@ def build_parser():
         "--min-code-kb", type=float, default=0,
         help="leave out a source (code and docs) whose usable code files add up to less than "
         "this many KB (0 keeps all): drops repositories that are not projects of their category",
+    )
+    files.add_argument(
+        "--reserve", action="append", default=[], metavar="KIND:CATEGORY=PERCENT",
+        help="with a sample: give a category this percent of the kind's budget first (when it "
+        "has that much), as in code:shell=10; may be repeated, 0 means none",
     )
     files.set_defaults(run=cmd_files)
     return parser
