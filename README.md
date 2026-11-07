@@ -22,7 +22,7 @@ Status as of 2026-10-31. Working means it has code, tests and a document in `doc
 | `midman-optim` | AdamW (its state can be saved and restored), warmup-and-cosine schedule, gradient clipping | 🟢 Working |
 | `midman-checkpoint` | Weights in the standard safetensors format; the state of a training run is stored in the same format | 🟢 Working |
 | `midman-tokenizer` | Byte-level BPE with a trainer, special tokens and a code-and-shell pre-tokenizer | 🟢 Working |
-| `midman-data` | License policy, source manifest, secret scrubber, exact and near-duplicate removal, quality filters, token shards, batcher | 🟡 In progress (ingestion works on 480 sources; quality filters and near-duplicate detection exist and are off by default) |
+| `midman-data` | License policy, source manifest, secret scrubber, exact and near-duplicate removal, quality filters, token shards, batcher | 🟡 In progress (ingestion works on 494 sources; quality filters and near-duplicate detection exist and are off by default) |
 | `midman-api` | Safe Rust API and a C ABI, also compiled to WebAssembly for the website | 🟢 Working |
 | `benches/midman-bench` | Benchmarks with plain C twins as baselines | 🟢 Working |
 | `midman-training` | The training loop: steps, held-out loss, a state that can be saved and resumed | 🟡 In progress (one thread; no gradient accumulation) |
@@ -100,7 +100,7 @@ The corpus is built from public repositories listed in [`data/manifest.txt`](dat
 - A source whose license exists but could not be identified is refused.
 - Secrets are replaced before anything is tokenized, and documents that are identical are kept once.
 
-Documentation (Markdown and reStructuredText) is a separate kind from code and is sampled on its own. The manifest has 545 sources, of which 480 pass the policy (377 Rust and 103 shell).
+Documentation (Markdown and reStructuredText) is a separate kind from code and is sampled on its own. The manifest has 558 sources, of which 494 pass the policy (387 Rust and 107 shell), among them 13 documentation and exercise sources added by hand on 2026-11-06.
 
 No license has been chosen for this repository itself yet.
 
