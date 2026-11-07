@@ -207,7 +207,8 @@ jobs:
           set -o pipefail
           echo "=== files ===" | tee -a ingest-raw.txt
           python3 scripts/ingest.py files --manifest "$MANIFEST" --accepted usable.txt \
-            --dest data-src --out files.tsv 2>&1 | tee -a ingest-raw.txt
+            --dest data-src --docs-only data/docs-sources.txt \
+            --skip-paths data/skip-paths.txt --out files.tsv 2>&1 | tee -a ingest-raw.txt
 
       # What the quality filters and the near-duplicate check would leave out of the whole
       # corpus, with 5 percent of the sources held out the way Train does it. Nothing is changed.
@@ -219,8 +220,9 @@ jobs:
           set -o pipefail
           echo "=== filters ===" | tee -a ingest-raw.txt
           python3 scripts/ingest.py files --manifest "$MANIFEST" --accepted usable.txt \
-            --dest data-src --holdout-percent 5 --holdout-out held.tsv --out train.tsv \
-            2>&1 | tee -a ingest-raw.txt
+            --dest data-src --docs-only data/docs-sources.txt \
+            --skip-paths data/skip-paths.txt --holdout-percent 5 \
+            --holdout-out held.tsv --out train.tsv 2>&1 | tee -a ingest-raw.txt
           cargo run -q --release --locked -p midman-data --example filter_files -- \
             --held held.tsv --out kept.txt --rejects filter-rejects.tsv \
             < train.tsv 2> filter-report.txt || {
@@ -375,7 +377,9 @@ jobs:
           if [ -f candidates-rust-stars.json ]; then
             set -- "$@" candidates-rust-stars.json
           fi
-          set -- "$@" candidates-shell.json --out proposed-manifest.txt
+          # The curated documentation sources are part of every discovery, so a new manifest
+          # keeps them (a source found by the search as well is kept once).
+          set -- "$@" candidates-shell.json data/docs-candidates.json --out proposed-manifest.txt
           for id in $EXCLUDE; do
             set -- "$@" --exclude "$id"
           done
