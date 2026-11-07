@@ -21,6 +21,8 @@ pub enum Preset {
     Smoke,
     /// About 1.3M parameters.
     Tiny,
+    /// About 3.4M parameters. Sized to what one six-hour CPU run can train.
+    Mini,
     /// About 23M parameters.
     Small,
     /// About 110M parameters.
@@ -33,14 +35,22 @@ pub enum Preset {
 
 impl Preset {
     /// Every preset, smallest first.
-    pub const ALL: [Preset; 6] =
-        [Preset::Smoke, Preset::Tiny, Preset::Small, Preset::Base, Preset::Medium, Preset::Large];
+    pub const ALL: [Preset; 7] = [
+        Preset::Smoke,
+        Preset::Tiny,
+        Preset::Mini,
+        Preset::Small,
+        Preset::Base,
+        Preset::Medium,
+        Preset::Large,
+    ];
 
     /// Lower-case name, as used in file names and on command lines.
     pub fn name(self) -> &'static str {
         match self {
             Preset::Smoke => "smoke",
             Preset::Tiny => "tiny",
+            Preset::Mini => "mini",
             Preset::Small => "small",
             Preset::Base => "base",
             Preset::Medium => "medium",
@@ -52,7 +62,7 @@ impl Preset {
     pub fn default_vocab_size(self) -> usize {
         match self {
             Preset::Smoke => 256,
-            Preset::Tiny => 4_096,
+            Preset::Tiny | Preset::Mini => 4_096,
             Preset::Small | Preset::Base | Preset::Medium | Preset::Large => 32_000,
         }
     }
@@ -63,6 +73,7 @@ impl Preset {
         let (d_model, n_layers, n_heads, n_kv_heads, d_ff, max_seq_len) = match self {
             Preset::Smoke => (64, 2, 4, 4, 176, 128),
             Preset::Tiny => (128, 4, 4, 4, 344, 256),
+            Preset::Mini => (192, 6, 6, 6, 512, 256),
             Preset::Small => (384, 6, 6, 6, 1024, 512),
             Preset::Base => (768, 12, 12, 12, 2048, 1024),
             Preset::Medium => (1024, 24, 16, 8, 2816, 2048),
@@ -124,9 +135,10 @@ mod tests {
     #[test]
     fn parameter_counts_match_an_independent_calculation() {
         // Totals computed separately in Python from the same formula.
-        let expected: [(Preset, u64); 6] = [
+        let expected: [(Preset, u64); 7] = [
             (Preset::Smoke, 117_056),
             (Preset::Tiny, 1_315_968),
+            (Preset::Mini, 3_443_136),
             (Preset::Small, 22_909_824),
             (Preset::Base, 109_529_856),
             (Preset::Medium, 315_933_696),
@@ -156,7 +168,29 @@ mod tests {
     #[test]
     fn unknown_names_list_the_valid_ones() {
         let err = "huge".parse::<Preset>().unwrap_err().to_string();
-        assert!(err.contains("huge") && err.contains("smoke") && err.contains("large"), "{err}");
+        assert!(
+            err.contains("huge")
+                && err.contains("smoke")
+                && err.contains("mini")
+                && err.contains("large"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn mini_takes_the_same_tokens_and_windows_as_tiny() {
+        // A Tiny vocabulary, the shards built for it and a sequence of 256 tokens all work
+        // for Mini, so the two can be compared on one corpus.
+        let (tiny, mini) = (Preset::Tiny.default_config(), Preset::Mini.default_config());
+        assert_eq!(mini.vocab_size, tiny.vocab_size);
+        assert_eq!(mini.max_seq_len, tiny.max_seq_len);
+        assert_eq!(mini.head_dim(), tiny.head_dim());
+        assert_eq!(Preset::Mini.default_vocab_size(), 4_096);
+        // The width is between Tiny's and Small's, and the MLP width is 8/3 of it exactly.
+        assert!(
+            tiny.d_model < mini.d_model && mini.d_model < Preset::Small.default_config().d_model
+        );
+        assert_eq!(mini.d_ff * 3, mini.d_model * 8);
     }
 
     #[test]

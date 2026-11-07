@@ -59,7 +59,7 @@ Real code exists in seven crates and one benchmark package. The rest are stubs.
 | Crate | State |
 | --- | --- |
 | `midman-foundation` | Errors, format-version check, deterministic RNG. |
-| `midman-model-config` | Architecture config, exact parameter counts, text format, six presets. |
+| `midman-model-config` | Architecture config, exact parameter counts, text format, seven presets. |
 | `midman-tensor` | CPU tensors, reverse-mode autodiff, every operation a decoder block needs, gradient checker. |
 | `midman-nn` | Linear, embedding, RMSNorm, rotary embeddings, causal grouped-query attention, SwiGLU MLP, decoder block. |
 | `midman-model` | `MidManModel`: the decoder-only transformer built from a `ModelConfig`, with the parameter total checked against the config. |

@@ -82,7 +82,7 @@ fn describe_lists_the_abi_the_field_orders_and_every_preset() {
     assert!(json.contains("\"config_fields\":[\"vocab_size\",\"d_model\""), "{json}");
     assert!(json.contains("\"hyper_fields\":[\"max_lr\""), "{json}");
     assert!(json.contains("\"max_params\":8000000"), "{json}");
-    for name in ["smoke", "tiny", "small", "base", "medium", "large"] {
+    for name in ["smoke", "tiny", "mini", "small", "base", "medium", "large"] {
         assert!(json.contains(&format!("\"name\":\"{name}\"")), "{name} missing: {json}");
     }
     assert!(json.contains("\"params\":117056"), "the smoke preset's exact count: {json}");
