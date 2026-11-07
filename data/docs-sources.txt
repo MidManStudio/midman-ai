@@ -1,0 +1,15 @@
+# Sources that give documentation, not code (ingest.py files --docs-only).
+# A source listed here contributes only its documentation files, and the
+# --min-code-kb rule does not apply to it. One id per line.
+rust-lang/book
+rust-lang/reference
+rust-lang/rust-by-example
+rust-lang/nomicon
+rust-lang/rustc-dev-guide
+rust-lang/api-guidelines
+rust-lang/edition-guide
+rust-lang/async-book
+rust-unofficial/patterns
+tldr-pages/tldr
+dylanaraps/pure-bash-bible
+dylanaraps/pure-sh-bible

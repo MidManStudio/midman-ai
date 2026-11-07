@@ -1,0 +1,7 @@
+# Files that `ingest.py files --skip-paths` leaves out: one regular expression per line,
+# matched anywhere in `<source id>/<path inside the source>`.
+#
+# tldr-pages keeps the English pages in pages/ and the translations in pages.<language>/
+# (pages.en is a second name for pages/). The translations are about four times the English
+# text, and the model's vocabulary and tests are English.
+^tldr-pages/tldr/pages\.

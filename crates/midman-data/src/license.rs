@@ -63,6 +63,16 @@ pub const WEAK_COPYLEFT: &[&str] = &[
     "MPL-2.0-no-copyleft-exception",
 ];
 
+/// Licenses of the documentation kind, accepted by [`LicensePolicy::with_documentation_licenses`].
+///
+/// Creative Commons Attribution asks only for credit, as the MIT license asks for a notice, so
+/// the project counts it as permissive for documentation (the user's decision for web and
+/// documentation sources was "permissive"). It is not on the code list: Creative Commons
+/// itself advises against its licenses for software, so a source under one of these is used
+/// for its documentation only. Share-alike (`CC-BY-SA-*`), non-commercial (`-NC-`) and
+/// no-derivatives (`-ND-`) variants are not on any list.
+pub const DOCUMENTATION: &[&str] = &["CC-BY-3.0", "CC-BY-4.0"];
+
 /// A parsed SPDX license expression.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LicenseExpr {
@@ -402,6 +412,27 @@ impl LicensePolicy {
         policy
     }
 
+    /// This policy plus [`DOCUMENTATION`]: the licenses accepted for a source whose documentation
+    /// is wanted. The files of such a source count as documentation only (`ingest.py files`).
+    ///
+    /// ```
+    /// use midman_data::LicensePolicy;
+    ///
+    /// let code = LicensePolicy::permissive_and_weak_copyleft();
+    /// let docs = code.clone().with_documentation_licenses();
+    /// assert!(!code.check("CC-BY-4.0").unwrap().is_accepted());
+    /// assert!(docs.check("CC-BY-4.0").unwrap().is_accepted());
+    /// // Share-alike is not attribution only.
+    /// assert!(!docs.check("CC-BY-SA-4.0").unwrap().is_accepted());
+    /// ```
+    #[must_use]
+    pub fn with_documentation_licenses(mut self) -> Self {
+        for id in DOCUMENTATION {
+            self = self.allow(id);
+        }
+        self
+    }
+
     /// Allows one more license, for example `LicenseRef-in-house` for the project's own
     /// data. A trailing `+` allows "this version or later", as in an expression.
     #[must_use]
@@ -732,6 +763,43 @@ mod tests {
             assert!(policy.check(id).unwrap().is_accepted(), "{id}");
         }
         assert_eq!(policy.allowed_ids().count(), PERMISSIVE.len() + WEAK_COPYLEFT.len());
+    }
+
+    #[test]
+    fn documentation_licenses_are_a_separate_choice() {
+        let code = policy();
+        let docs = policy().with_documentation_licenses();
+        assert_eq!(DOCUMENTATION, ["CC-BY-3.0", "CC-BY-4.0"]);
+        for id in DOCUMENTATION {
+            assert!(!code.check(id).unwrap().is_accepted(), "{id} is not a code license");
+            assert!(docs.check(id).unwrap().is_accepted(), "{id}");
+            assert!(
+                !PERMISSIVE.contains(id) && !WEAK_COPYLEFT.contains(id),
+                "{id} is on a code list"
+            );
+        }
+        // An AND needs every part accepted, an OR any one.
+        assert!(!code.check("MIT AND CC-BY-4.0").unwrap().is_accepted());
+        assert!(docs.check("MIT AND CC-BY-4.0").unwrap().is_accepted());
+        assert!(!code.check("CC-BY-4.0 OR GPL-3.0-only").unwrap().is_accepted());
+        assert!(docs.check("CC-BY-4.0 OR GPL-3.0-only").unwrap().is_accepted());
+        assert!(!docs.check("CC-BY-4.0 AND GPL-3.0-only").unwrap().is_accepted());
+        // Share-alike, non-commercial, no-derivatives and other versions are still out.
+        for id in [
+            "CC-BY-SA-3.0",
+            "CC-BY-SA-4.0",
+            "CC-BY-NC-4.0",
+            "CC-BY-ND-4.0",
+            "CC-BY-NC-SA-4.0",
+            "CC-BY-2.0",
+            "CC-BY-2.5",
+            "GFDL-1.3-only",
+        ] {
+            assert!(!docs.check(id).unwrap().is_accepted(), "{id}");
+        }
+        assert_eq!(docs.allowed_ids().count(), code.allowed_ids().count() + DOCUMENTATION.len());
+        // Identifiers match without regard to case, as for the other lists.
+        assert!(docs.check("cc-by-4.0").unwrap().is_accepted());
     }
 
     #[test]

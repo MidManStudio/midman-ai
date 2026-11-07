@@ -38,7 +38,7 @@ pub use dedup::ExactDedup;
 pub use filter::{CorpusFilter, Decision, Origin, Tally};
 pub use fim::{chunks, FimConfig, FimMode, FimSplit};
 pub use hash::{sha256, to_hex, Sha256};
-pub use license::{LicenseExpr, LicensePolicy, Verdict, PERMISSIVE, WEAK_COPYLEFT};
+pub use license::{LicenseExpr, LicensePolicy, Verdict, DOCUMENTATION, PERMISSIVE, WEAK_COPYLEFT};
 pub use manifest::{Manifest, Partition, Rejected, Source, MANIFEST_VERSION};
 pub use neardup::{NearDedup, NearDupConfig, NearVerdict};
 pub use pack::Packer;

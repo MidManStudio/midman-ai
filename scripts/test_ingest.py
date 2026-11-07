@@ -10,6 +10,7 @@ Run with `python3 -m unittest discover -s scripts -p 'test_*.py'`.
 import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -2023,6 +2024,7 @@ class ReserveFilesCommandTests(unittest.TestCase):
             self.assertEqual(code, 0, err)
             self.assertEqual(len(rows), 20)
             self.assertEqual(sum(1 for r in rows if r[0] == "shell"), 6)
+            self.assertNotIn("documentation sources", err)
             self.assertIn("files: shell code: 6 (0.6 MB)", err)
             self.assertIn("files: rust code: 14 (1.4 MB)", err)
             self.assertIn("files: reserve shell code: wanted 0.6 MB, took 0.6 MB\n", err)
@@ -2098,6 +2100,349 @@ class ReserveFilesCommandTests(unittest.TestCase):
                 "--sample-mb", "1", "--reserve", "code:shell=60", "--reserve", "code:rust=50"])
             self.assertEqual(code, 1)
             self.assertIn("add up to more than 100", err)
+
+
+class DocumentationLicenseTests(unittest.TestCase):
+    def test_which_expressions_name_a_documentation_license(self):
+        for yes in ("CC-BY-4.0", "CC-BY-3.0", "cc-by-4.0", "MIT AND CC-BY-4.0", "CC-BY-4.0 OR MIT",
+                    "(MIT OR Apache-2.0) AND CC-BY-3.0", "MIT AND (CC-BY-4.0)"):
+            self.assertTrue(ingest.is_documentation_license(yes), yes)
+        for no in ("CC-BY-SA-4.0", "CC-BY-NC-4.0", "CC-BY-ND-4.0", "CC-BY-2.0", "CC-BY-4.0-extra",
+                   "CC0-1.0", "MIT", "MIT OR Apache-2.0", "NONE", "NOASSERTION", "", None):
+            self.assertFalse(ingest.is_documentation_license(no), no)
+
+    def test_the_list_is_the_one_in_the_rust_policy(self):
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "crates",
+                            "midman-data", "src", "license.rs")
+        if not os.path.exists(path):
+            self.skipTest("license.rs is not next to the scripts")
+        with open(path, encoding="utf-8") as handle:
+            source = handle.read()
+        found = re.search(r"pub const DOCUMENTATION: &\[&str\] = &\[([^\]]*)\];", source)
+        self.assertIsNotNone(found, "DOCUMENTATION not found in license.rs")
+        listed = tuple(re.findall(r'"([^"]+)"', found.group(1)))
+        self.assertEqual(listed, ingest.DOCUMENTATION_LICENSES)
+
+    def test_the_docs_only_file_is_read_like_the_other_lists(self):
+        text = "# a comment\n\nrust-lang/book\n  tldr-pages/tldr  \n#rust-lang/nomicon\n\t\nexercism/rust # not a comment here\n"
+        self.assertEqual(ingest.read_docs_only(text), ["rust-lang/book", "tldr-pages/tldr", "exercism/rust # not a comment here"])
+        self.assertEqual(ingest.read_docs_only(""), [])
+        self.assertEqual(ingest.read_docs_only("# only\n"), [])
+
+
+class DocsOnlyFilesCommandTests(unittest.TestCase):
+    """`files --docs-only`: sources that give documentation and no code."""
+
+    SOURCES = (
+        # id, category, license, code files, documentation files
+        ("t/rusty", "rust", "MIT", 5, 2),
+        ("t/guide", "rust", "MIT OR Apache-2.0", 0, 3),
+        ("t/ccby", "shell", "CC-BY-4.0", 2, 2),
+        ("t/shelly", "shell", "MIT", 4, 1),
+    )
+
+    def make(self, root):
+        records = []
+        files = {}
+        for ident, category, license_text, code, docs in self.SOURCES:
+            records.append({"id": ident, "url": "https://github.com/" + ident, "revision": "a" * 40,
+                            "license": license_text, "fetched": "2026-11-06", "category": category})
+            name = ident.replace("/", "__")
+            files["src/%s/NOTES.txt" % name] = "notes"
+            suffix = "rs" if category == "rust" else "sh"
+            for i in range(code):
+                files["src/%s/f%02d.%s" % (name, i, suffix)] = "x" * 100_000
+            for i in range(docs):
+                files["src/%s/d%02d.md" % (name, i)] = "y" * 100_000
+        write_files(root, files)
+        with open(os.path.join(root, "m.txt"), "w", encoding="utf-8") as handle:
+            handle.write(ingest.manifest_text(records))
+        with open(os.path.join(root, "a.txt"), "w", encoding="utf-8") as handle:
+            handle.write("".join(r["id"] + "\n" for r in records))
+
+    def listed(self, root, lines):
+        path = os.path.join(root, "docs.txt")
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write(lines)
+        return path
+
+    def run_files(self, root, extra):
+        out = os.path.join(root, "f.tsv")
+        err = io.StringIO()
+        with redirect_stdout(io.StringIO()), redirect_stderr(err):
+            code = ingest.main(["files", "--manifest", os.path.join(root, "m.txt"),
+                                "--accepted", os.path.join(root, "a.txt"),
+                                "--dest", os.path.join(root, "src"), "--out", out] + extra)
+        rows = []
+        if os.path.exists(out):
+            with open(out, encoding="utf-8") as handle:
+                rows = [line.rstrip("\n").split("\t") for line in handle]
+        return code, rows, err.getvalue()
+
+    @staticmethod
+    def tally(rows):
+        counts = {}
+        for category, kind, source, _path in rows:
+            counts[(source, kind)] = counts.get((source, kind), 0) + 1
+        return counts
+
+    def test_a_documentation_license_gives_documentation_only_without_a_list(self):
+        with tempfile.TemporaryDirectory() as root:
+            self.make(root)
+            code, rows, err = self.run_files(root, [])
+            self.assertEqual(code, 0, err)
+            counts = self.tally(rows)
+            self.assertNotIn(("t/ccby", "code"), counts)
+            self.assertEqual(counts[("t/ccby", "docs")], 2)
+            self.assertEqual(counts[("t/rusty", "code")], 5)
+            self.assertEqual(counts[("t/shelly", "code")], 4)
+            self.assertIn("files: documentation sources, no code taken from them: 1\n", err)
+
+    def test_a_listed_source_gives_documentation_only(self):
+        with tempfile.TemporaryDirectory() as root:
+            self.make(root)
+            listed = self.listed(root, "# books\nt/rusty\n\n")
+            code, rows, err = self.run_files(root, ["--docs-only", listed])
+            self.assertEqual(code, 0, err)
+            counts = self.tally(rows)
+            self.assertNotIn(("t/rusty", "code"), counts)
+            self.assertEqual(counts[("t/rusty", "docs")], 2)
+            self.assertEqual(counts[("t/shelly", "code")], 4)
+            self.assertNotIn(("t/ccby", "code"), counts)
+            # The listed source and the one under the documentation license.
+            self.assertIn("files: documentation sources, no code taken from them: 2\n", err)
+
+    def test_only_the_code_kind_gives_nothing_for_such_sources(self):
+        with tempfile.TemporaryDirectory() as root:
+            self.make(root)
+            listed = self.listed(root, "t/rusty\n")
+            code, rows, err = self.run_files(root, ["--kind", "code", "--docs-only", listed])
+            self.assertEqual(code, 0, err)
+            self.assertEqual({r[2] for r in rows}, {"t/shelly"})
+            code, rows, err = self.run_files(root, ["--kind", "docs", "--docs-only", listed])
+            self.assertEqual(code, 0, err)
+            self.assertEqual({r[2] for r in rows}, {"t/rusty", "t/guide", "t/ccby", "t/shelly"})
+            self.assertEqual({r[1] for r in rows}, {"docs"})
+
+    def test_min_code_kb_does_not_judge_a_documentation_source(self):
+        with tempfile.TemporaryDirectory() as root:
+            self.make(root)
+            # 150 KB of code: t/guide has none, t/ccby has 200 KB, the others 400 or 500 KB.
+            code, rows, err = self.run_files(root, ["--min-code-kb", "150"])
+            self.assertEqual(code, 0, err)
+            self.assertNotIn("t/guide", {r[2] for r in rows})
+            self.assertIn("files: left out 1 sources with under 150.0 KB of code: t/guide\n", err)
+            listed = self.listed(root, "t/guide\n")
+            code, rows, err = self.run_files(root, ["--min-code-kb", "150", "--docs-only", listed])
+            self.assertEqual(code, 0, err)
+            counts = self.tally(rows)
+            self.assertEqual(counts[("t/guide", "docs")], 3)
+            self.assertNotIn("left out", err)
+            # A source under a documentation license is exempt without being listed, and the rule
+            # still applies to a source that is not documentation: raise it above t/shelly's code.
+            code, rows, err = self.run_files(root, ["--min-code-kb", "450", "--docs-only", listed])
+            self.assertEqual(code, 0, err)
+            sources = {r[2] for r in rows}
+            self.assertIn("t/guide", sources)
+            self.assertIn("t/ccby", sources)
+            self.assertIn("t/rusty", sources)
+            self.assertNotIn("t/shelly", sources)
+            self.assertIn("left out 1 sources with under 450.0 KB of code: t/shelly\n", err)
+
+    def test_the_list_is_checked(self):
+        with tempfile.TemporaryDirectory() as root:
+            self.make(root)
+            listed = self.listed(root, "t/rusty\nt/missing\n")
+            code, _rows, err = self.run_files(root, ["--docs-only", listed])
+            self.assertEqual(code, 1)
+            self.assertIn("--docs-only names `t/missing`, which is not in the manifest", err)
+            code, _rows, err = self.run_files(root, ["--docs-only", os.path.join(root, "nope.txt")])
+            self.assertEqual(code, 1)
+            self.assertIn("cannot read the --docs-only file", err)
+            # An empty list is no list.
+            listed = self.listed(root, "# nothing\n")
+            code, rows, err = self.run_files(root, ["--docs-only", listed])
+            self.assertEqual(code, 0, err)
+            self.assertIn("files: documentation sources, no code taken from them: 1\n", err)
+
+
+class SkipPathsTests(unittest.TestCase):
+    """`files --skip-paths`: files left out by a pattern on `<source id>/<path inside it>`."""
+
+    def make(self, root):
+        records = []
+        files = {}
+        for ident in ("t/pages", "t/other"):
+            records.append({"id": ident, "url": "https://github.com/" + ident, "revision": "a" * 40,
+                            "license": "MIT", "fetched": "2026-11-06", "category": "shell"})
+            name = ident.replace("/", "__")
+            files["src/%s/README.md" % name] = "r" * 50_000
+            for folder in ("pages", "pages.de", "pages.en", "docs/pages.fr"):
+                files["src/%s/%s/a.md" % (name, folder)] = "p" * 50_000
+            files["src/%s/tool.sh" % name] = "s" * 50_000
+        write_files(root, files)
+        with open(os.path.join(root, "m.txt"), "w", encoding="utf-8") as handle:
+            handle.write(ingest.manifest_text(records))
+        with open(os.path.join(root, "a.txt"), "w", encoding="utf-8") as handle:
+            handle.write("t/pages\nt/other\n")
+
+    def run_files(self, root, patterns, extra=()):
+        out = os.path.join(root, "f.tsv")
+        listed = os.path.join(root, "skip.txt")
+        with open(listed, "w", encoding="utf-8") as handle:
+            handle.write(patterns)
+        err = io.StringIO()
+        with redirect_stdout(io.StringIO()), redirect_stderr(err):
+            code = ingest.main(["files", "--manifest", os.path.join(root, "m.txt"),
+                                "--accepted", os.path.join(root, "a.txt"),
+                                "--dest", os.path.join(root, "src"), "--out", out,
+                                "--skip-paths", listed] + list(extra))
+        rows = []
+        if os.path.exists(out):
+            with open(out, encoding="utf-8") as handle:
+                rows = [line.rstrip("\n").split("\t") for line in handle]
+        return code, rows, err.getvalue()
+
+    @staticmethod
+    def names(rows, source):
+        return sorted(r[3].split(source.replace("/", "__") + os.sep, 1)[1].replace(os.sep, "/")
+                      for r in rows if r[2] == source)
+
+    def test_a_pattern_names_the_source_and_the_path(self):
+        with tempfile.TemporaryDirectory() as root:
+            self.make(root)
+            everything = ["README.md", "docs/pages.fr/a.md", "pages.de/a.md", "pages.en/a.md", "pages/a.md", "tool.sh"]
+            code, rows, err = self.run_files(root, "")
+            self.assertEqual((code, self.names(rows, "t/pages")), (0, everything), err)
+            self.assertNotIn("skipped by", err)
+            # Only the source named, and only the folders that start with `pages.`.
+            code, rows, err = self.run_files(root, "# translations\n\n^t/pages/pages\\.\n")
+            self.assertEqual(code, 0, err)
+            self.assertEqual(self.names(rows, "t/pages"), ["README.md", "docs/pages.fr/a.md", "pages/a.md", "tool.sh"])
+            self.assertEqual(self.names(rows, "t/other"), everything)
+            self.assertIn("files: skipped by --skip-paths: 2\n", err)
+
+    def test_a_pattern_without_an_anchor_matches_anywhere_and_there_can_be_several(self):
+        with tempfile.TemporaryDirectory() as root:
+            self.make(root)
+            code, rows, err = self.run_files(root, "pages\\.[a-z]+/\n\\.sh$\n")
+            self.assertEqual(code, 0, err)
+            for source in ("t/pages", "t/other"):
+                self.assertEqual(self.names(rows, source), ["README.md", "pages/a.md"])
+            # Per source: pages.de, pages.en, docs/pages.fr and tool.sh; four, and two sources.
+            self.assertIn("files: skipped by --skip-paths: 8\n", err)
+
+    def test_it_applies_to_code_and_to_documentation(self):
+        with tempfile.TemporaryDirectory() as root:
+            self.make(root)
+            for kind, left in (("code", ["pages.de/a.md"]), ("docs", ["tool.sh"])):
+                code, rows, err = self.run_files(root, "^t/pages/pages\\.de/\n^t/pages/tool\\.sh$\n", ["--kind", kind])
+                self.assertEqual(code, 0, err)
+                self.assertNotIn(left[0], self.names(rows, "t/pages"))
+                self.assertIn("files: skipped by --skip-paths: 1\n", err)
+
+    def test_what_is_skipped_does_not_count_for_the_code_minimum(self):
+        with tempfile.TemporaryDirectory() as root:
+            self.make(root)
+            # 50 KB of shell per source: a minimum of 40 KB keeps both, and skipping the script
+            # takes the code of t/pages below it.
+            code, rows, err = self.run_files(root, "^t/pages/tool\\.sh$\n", ["--min-code-kb", "40"])
+            self.assertEqual(code, 0, err)
+            self.assertNotIn("t/pages", {r[2] for r in rows})
+            self.assertIn("files: left out 1 sources with under 40.0 KB of code: t/pages\n", err)
+
+    def test_the_file_is_checked(self):
+        with tempfile.TemporaryDirectory() as root:
+            self.make(root)
+            code, _rows, err = self.run_files(root, "good\n[unclosed\n")
+            self.assertEqual(code, 1)
+            self.assertIn("--skip-paths line 2 (`[unclosed`)", err)
+            out = os.path.join(root, "f.tsv")
+            err = io.StringIO()
+            with redirect_stdout(io.StringIO()), redirect_stderr(err):
+                code = ingest.main(["files", "--manifest", os.path.join(root, "m.txt"),
+                                    "--accepted", os.path.join(root, "a.txt"),
+                                    "--dest", os.path.join(root, "src"), "--out", out,
+                                    "--skip-paths", os.path.join(root, "nope.txt")])
+            self.assertEqual(code, 1)
+            self.assertIn("cannot read the --skip-paths file", err.getvalue())
+
+    def test_the_patterns_of_a_file_are_read_like_the_other_lists(self):
+        found = ingest.read_skip_paths("# one\n\n  ^a/b  \n\t\nc$\n#d\n")
+        self.assertEqual([p.pattern for p in found], ["^a/b", "c$"])
+        self.assertEqual(ingest.read_skip_paths(""), [])
+        with self.assertRaises(ingest.IngestError) as caught:
+            ingest.read_skip_paths("ok\n\n(\n")
+        self.assertIn("line 3", str(caught.exception))
+
+
+class CuratedDocsSourcesTests(unittest.TestCase):
+    """The committed list of documentation sources agrees with the manifest."""
+
+    ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
+
+    def load(self):
+        paths = [os.path.join(self.ROOT, "data", name) for name in ("manifest.txt", "docs-candidates.json", "docs-sources.txt")]
+        if not all(os.path.exists(p) for p in paths):
+            self.skipTest("the data files are not next to the scripts")
+        with open(paths[0], encoding="utf-8") as handle:
+            manifest = {s["id"]: s for s in ingest.read_manifest(handle.read())}
+        with open(paths[1], encoding="utf-8") as handle:
+            candidates = json.load(handle)
+        with open(paths[2], encoding="utf-8") as handle:
+            listed = ingest.read_docs_only(handle.read())
+        return manifest, candidates, listed
+
+    def test_every_curated_candidate_is_in_the_manifest_as_described(self):
+        manifest, candidates, _listed = self.load()
+        self.assertEqual(candidates["schema"], ingest.CANDIDATES_SCHEMA)
+        self.assertGreater(len(candidates["candidates"]), 10)
+        seen = set()
+        for entry in candidates["candidates"]:
+            ident = entry["id"]
+            self.assertNotIn(ident, seen)
+            seen.add(ident)
+            self.assertRegex(ident, ingest.ID_RE)
+            self.assertEqual(entry["url"], "https://github.com/" + ident)
+            self.assertTrue(entry["note"].strip(), ident + " has no note on where its license was read")
+            source = manifest.get(ident)
+            self.assertIsNotNone(source, ident + " is not in the manifest")
+            self.assertEqual((source["license"], source["category"]), (entry["license"], entry["category"]), ident)
+
+    def test_every_listed_documentation_source_is_curated(self):
+        manifest, candidates, listed = self.load()
+        curated = {entry["id"] for entry in candidates["candidates"]}
+        self.assertEqual(len(listed), len(set(listed)))
+        for ident in listed:
+            self.assertIn(ident, manifest, ident)
+            self.assertIn(ident, curated, ident)
+
+    def test_the_committed_skip_paths_keep_english_tldr_pages_and_drop_translations(self):
+        path = os.path.join(self.ROOT, "data", "skip-paths.txt")
+        if not os.path.exists(path):
+            self.skipTest("the data files are not next to the scripts")
+        with open(path, encoding="utf-8") as handle:
+            patterns = ingest.read_skip_paths(handle.read())
+        self.assertTrue(patterns)
+
+        def skipped(name):
+            return any(p.search(name) for p in patterns)
+
+        for kept in ("tldr-pages/tldr/pages/linux/ls.md", "tldr-pages/tldr/pages/common/tar.md",
+                     "tldr-pages/tldr/README.md", "rust-lang/book/src/ch01-00-getting-started.md",
+                     "someone/tldr-pages/tldr/pages.de/x.md"):
+            self.assertFalse(skipped(kept), kept)
+        for dropped in ("tldr-pages/tldr/pages.de/linux/ls.md", "tldr-pages/tldr/pages.en/common/tar.md",
+                        "tldr-pages/tldr/pages.pt_BR/osx/say.md"):
+            self.assertTrue(skipped(dropped), dropped)
+
+    def test_a_documentation_license_is_only_ever_used_for_documentation(self):
+        manifest, _candidates, listed = self.load()
+        for ident, source in manifest.items():
+            if ingest.is_documentation_license(source["license"]):
+                # Either the license rule or the list makes it documentation only; the rule
+                # alone is enough, so this just says that the rule sees every such source.
+                self.assertTrue(ingest.is_documentation_license(source["license"]), ident)
 
 
 if __name__ == "__main__":

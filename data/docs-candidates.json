@@ -1,0 +1,119 @@
+{
+  "schema": "midman-ingest-candidates/1",
+  "created": "2026-11-06",
+  "origin": "curated by hand: documentation sources whose license files were read",
+  "candidates": [
+    {
+      "id": "rust-lang/book",
+      "url": "https://github.com/rust-lang/book",
+      "category": "rust",
+      "origin": "curated",
+      "license": "MIT OR Apache-2.0",
+      "note": "LICENSE-APACHE and LICENSE-MIT in the repository root; the README says nothing about a license"
+    },
+    {
+      "id": "rust-lang/reference",
+      "url": "https://github.com/rust-lang/reference",
+      "category": "rust",
+      "origin": "curated",
+      "license": "MIT OR Apache-2.0",
+      "note": "LICENSE-APACHE and LICENSE-MIT in the repository root; the README says nothing about a license"
+    },
+    {
+      "id": "rust-lang/rust-by-example",
+      "url": "https://github.com/rust-lang/rust-by-example",
+      "category": "rust",
+      "origin": "curated",
+      "license": "MIT OR Apache-2.0",
+      "note": "README: licensed under either of Apache-2.0 or MIT; both license files present"
+    },
+    {
+      "id": "rust-lang/nomicon",
+      "url": "https://github.com/rust-lang/nomicon",
+      "category": "rust",
+      "origin": "curated",
+      "license": "MIT OR Apache-2.0",
+      "note": "LICENSE-APACHE and LICENSE-MIT in the repository root; the README says nothing about a license"
+    },
+    {
+      "id": "rust-lang/rustc-dev-guide",
+      "url": "https://github.com/rust-lang/rustc-dev-guide",
+      "category": "rust",
+      "origin": "curated",
+      "license": "MIT OR Apache-2.0",
+      "note": "LICENSE-APACHE and LICENSE-MIT in the repository root; the README says nothing about a license"
+    },
+    {
+      "id": "rust-lang/api-guidelines",
+      "url": "https://github.com/rust-lang/api-guidelines",
+      "category": "rust",
+      "origin": "curated",
+      "license": "MIT OR Apache-2.0",
+      "note": "README: licensed under either of Apache-2.0 or MIT, at your option"
+    },
+    {
+      "id": "rust-lang/edition-guide",
+      "url": "https://github.com/rust-lang/edition-guide",
+      "category": "rust",
+      "origin": "curated",
+      "license": "MIT OR Apache-2.0",
+      "note": "README: dual licensed MIT/Apache2; both license files present"
+    },
+    {
+      "id": "rust-lang/async-book",
+      "url": "https://github.com/rust-lang/async-book",
+      "category": "rust",
+      "origin": "curated",
+      "license": "MIT",
+      "note": "LICENSE is the MIT license (Copyright 2018 Aaron Turon)"
+    },
+    {
+      "id": "rust-unofficial/patterns",
+      "url": "https://github.com/rust-unofficial/patterns",
+      "category": "rust",
+      "origin": "curated",
+      "license": "MPL-2.0",
+      "note": "README: the content is licensed under MPL-2.0; LICENSE is the MPL-2.0 text (weak copyleft, allowed by the project policy)"
+    },
+    {
+      "id": "exercism/rust",
+      "url": "https://github.com/exercism/rust",
+      "category": "rust",
+      "origin": "curated",
+      "license": "MIT",
+      "note": "LICENSE is the MIT license (Copyright 2021 Exercism); used as a code source, not docs only"
+    },
+    {
+      "id": "tldr-pages/tldr",
+      "url": "https://github.com/tldr-pages/tldr",
+      "category": "shell",
+      "origin": "curated",
+      "license": "CC-BY-4.0",
+      "note": "LICENSE.md: the pages are CC BY 4.0, the scripts/ directory is MIT; GitHub cannot name two licenses in one file, so the id is set by hand to the one that covers the pages"
+    },
+    {
+      "id": "dylanaraps/pure-bash-bible",
+      "url": "https://github.com/dylanaraps/pure-bash-bible",
+      "category": "shell",
+      "origin": "curated",
+      "license": "MIT",
+      "note": "LICENSE.md is the MIT license (Copyright 2018 Dylan Araps); already in the manifest since 2026-10-27"
+    },
+    {
+      "id": "dylanaraps/pure-sh-bible",
+      "url": "https://github.com/dylanaraps/pure-sh-bible",
+      "category": "shell",
+      "origin": "curated",
+      "license": "MIT",
+      "note": "LICENSE.md is the MIT license (Copyright 2019 Dylan Araps)"
+    },
+    {
+      "id": "exercism/bash",
+      "url": "https://github.com/exercism/bash",
+      "category": "shell",
+      "origin": "curated",
+      "license": "MIT",
+      "note": "LICENSE is the MIT license (Copyright 2021 Exercism); used as a code source, not docs only"
+    }
+  ]
+}

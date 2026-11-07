@@ -1286,6 +1286,47 @@ def cmd_list(args):
         sys.stdout.write(path + "\n")
 
 
+# Licenses of the documentation kind: the same list as `DOCUMENTATION` in
+# crates/midman-data/src/license.rs (a test compares them). A source under one of them is used
+# for its documentation only.
+DOCUMENTATION_LICENSES = ("CC-BY-3.0", "CC-BY-4.0")
+
+
+def is_documentation_license(text):
+    """Whether a license expression names one of the documentation licenses.
+
+    Any mention counts, in an `AND` or an `OR` as well: a source that offers its files under a
+    documentation license is not used for code, which is the careful reading.
+    """
+    words = {word.upper() for word in re.findall(r"[A-Za-z0-9.+-]+", text or "")}
+    return any(name.upper() in words for name in DOCUMENTATION_LICENSES)
+
+
+def read_docs_only(text):
+    """The source ids of a `--docs-only` file: one per line, `#` comments and blank lines ignored."""
+    ids = []
+    for line in text.splitlines():
+        line = line.strip()
+        if line and not line.startswith("#"):
+            ids.append(line)
+    return ids
+
+
+def read_skip_paths(text):
+    """The patterns of a `--skip-paths` file: one regular expression per line, `#` comments and
+    blank lines ignored. Raises IngestError naming the line of a pattern that does not compile."""
+    patterns = []
+    for number, line in enumerate(text.splitlines(), 1):
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        try:
+            patterns.append(re.compile(line))
+        except re.error as err:
+            raise IngestError("--skip-paths line %d (`%s`): %s" % (number, line, err))
+    return patterns
+
+
 RESERVE_SPEC = re.compile(r"^(code|docs):([a-z]+)=([0-9]+(?:\.[0-9]+)?)$")
 
 
@@ -1338,6 +1379,24 @@ def cmd_files(args):
     min_code_bytes = round(args.min_code_kb * 1000)
     with open(args.manifest, encoding="utf-8") as handle:
         records = {r["id"]: r for r in read_manifest(handle.read())}
+    skip_patterns = []
+    if args.skip_paths:
+        try:
+            with open(args.skip_paths, encoding="utf-8") as handle:
+                skip_patterns = read_skip_paths(handle.read())
+        except OSError as err:
+            raise IngestError("cannot read the --skip-paths file: " + str(err))
+    skipped = 0
+    docs_only_ids = set()
+    if args.docs_only:
+        try:
+            with open(args.docs_only, encoding="utf-8") as handle:
+                docs_only_ids = set(read_docs_only(handle.read()))
+        except OSError as err:
+            raise IngestError("cannot read the --docs-only file: " + str(err))
+        for ident in sorted(docs_only_ids):
+            if ident not in records:
+                raise IngestError("--docs-only names `" + ident + "`, which is not in the manifest")
     with open(args.accepted, encoding="utf-8") as handle:
         wanted = [line.strip() for line in handle if line.strip()]
     kinds = ("code", "docs") if args.kind == "all" else (args.kind,)
@@ -1345,6 +1404,7 @@ def cmd_files(args):
         raise IngestError("--reserve needs --sample-mb (a reserve is a share of a sample)")
     by_kind = {kind: [] for kind in kinds}
     small = []
+    documentation = []
     for ident in wanted:
         record = records.get(ident)
         if record is None:
@@ -1353,15 +1413,27 @@ def cmd_files(args):
         if not os.path.isdir(root):
             raise IngestError("`" + ident + "` has not been fetched into " + args.dest)
         rows = {kind: [] for kind in kinds}
+        # A source that gives documentation (listed, or under a documentation license) gives no
+        # code, and is not judged by how much code it has.
+        docs_only = ident in docs_only_ids or is_documentation_license(record["license"])
+        if docs_only:
+            documentation.append(ident)
         for kind in kinds:
+            if kind == "code" and docs_only:
+                continue
             for path in select_files(root, record["category"], args.max_bytes, kind):
+                if skip_patterns:
+                    named = ident + "/" + os.path.relpath(path, root).replace(os.sep, "/")
+                    if any(pattern.search(named) for pattern in skip_patterns):
+                        skipped += 1
+                        continue
                 stats = file_stats(path)
                 if stats is None or not stats[1]:
                     continue
                 line = "\t".join([record["category"], kind, ident, path]) + "\n"
                 key = ident + "\0" + os.path.relpath(path, root)
                 rows[kind].append((key, ident, stats[0], (record["category"], line, stats[0])))
-        if min_code_bytes > 0:
+        if min_code_bytes > 0 and not docs_only:
             if "code" in kinds:
                 code_bytes = sum(row[2] for row in rows["code"])
             else:
@@ -1408,6 +1480,10 @@ def cmd_files(args):
             "files: %s%s %s: %d (%s MB)\n"
             % (label, category, kind, count, megabytes(sizes[(label, category, kind)]))
         )
+    if skipped:
+        sys.stderr.write("files: skipped by --skip-paths: %d\n" % skipped)
+    if documentation:
+        sys.stderr.write("files: documentation sources, no code taken from them: %d\n" % len(documentation))
     for (label, category, kind), wanted_bytes in sorted(wanted_reserve.items()):
         sys.stderr.write(
             "files: reserve %s%s %s: wanted %s MB, took %s MB\n"
@@ -1522,6 +1598,17 @@ def build_parser():
         "--min-code-kb", type=float, default=0,
         help="leave out a source (code and docs) whose usable code files add up to less than "
         "this many KB (0 keeps all): drops repositories that are not projects of their category",
+    )
+    files.add_argument(
+        "--skip-paths", metavar="FILE",
+        help="a file of regular expressions (one per line, # comments); a file is left out when "
+        "one of them matches `<source id>/<path inside the source>` anywhere in it",
+    )
+    files.add_argument(
+        "--docs-only", metavar="FILE",
+        help="a file of source ids (one per line, # comments) that give documentation only: no "
+        "code is taken from them and --min-code-kb does not apply; a source under a "
+        "documentation license (CC-BY) is treated the same without being listed",
     )
     files.add_argument(
         "--reserve", action="append", default=[], metavar="KIND:CATEGORY=PERCENT",

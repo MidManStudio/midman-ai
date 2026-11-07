@@ -3814,3 +3814,94 @@ revision: 59e36db17c5433a31867332b16f48e6b35d9d412
 license: BSD-3-Clause
 fetched: 2026-10-27
 category: shell
+
+id: rust-lang/book
+url: https://github.com/rust-lang/book
+revision: 2771df165f092a4fbb9f46b5b2e7450f19010adb
+license: MIT OR Apache-2.0
+fetched: 2026-11-06
+category: rust
+
+id: rust-lang/reference
+url: https://github.com/rust-lang/reference
+revision: a2ae66d7037cbedac68746b9510b24cc34b96d69
+license: MIT OR Apache-2.0
+fetched: 2026-11-06
+category: rust
+
+id: rust-lang/rust-by-example
+url: https://github.com/rust-lang/rust-by-example
+revision: dcc14f912bf8790792a2df082eddc82ab2539229
+license: MIT OR Apache-2.0
+fetched: 2026-11-06
+category: rust
+
+id: rust-lang/nomicon
+url: https://github.com/rust-lang/nomicon
+revision: b0bb569883a3e65ab19d4f1adf1b8dbc1629d0a6
+license: MIT OR Apache-2.0
+fetched: 2026-11-06
+category: rust
+
+id: rust-lang/rustc-dev-guide
+url: https://github.com/rust-lang/rustc-dev-guide
+revision: 7851c8aac00d4ff9668b7decd0e6ca111d99f938
+license: MIT OR Apache-2.0
+fetched: 2026-11-06
+category: rust
+
+id: rust-lang/api-guidelines
+url: https://github.com/rust-lang/api-guidelines
+revision: 97a0969cb07fe4cabb0eed8a56234053f47d83dc
+license: MIT OR Apache-2.0
+fetched: 2026-11-06
+category: rust
+
+id: rust-lang/edition-guide
+url: https://github.com/rust-lang/edition-guide
+revision: ab8544aeed7b792984366aa122ac19bd47ad9a2f
+license: MIT OR Apache-2.0
+fetched: 2026-11-06
+category: rust
+
+id: rust-lang/async-book
+url: https://github.com/rust-lang/async-book
+revision: 840327a2e8ea30644b2a6c8940d467183a17c43d
+license: MIT
+fetched: 2026-11-06
+category: rust
+
+id: rust-unofficial/patterns
+url: https://github.com/rust-unofficial/patterns
+revision: 36fdd17cdebfffd7af94479a4caa9375e40bde80
+license: MPL-2.0
+fetched: 2026-11-06
+category: rust
+
+id: exercism/rust
+url: https://github.com/exercism/rust
+revision: d636d3ec62f65ad57bc36536cf2e82ce926e17fc
+license: MIT
+fetched: 2026-11-06
+category: rust
+
+id: tldr-pages/tldr
+url: https://github.com/tldr-pages/tldr
+revision: ba91a20ed1b7907b9ae814260a9431321fa719dc
+license: CC-BY-4.0
+fetched: 2026-11-06
+category: shell
+
+id: dylanaraps/pure-sh-bible
+url: https://github.com/dylanaraps/pure-sh-bible
+revision: 26bc7e8d6cfb8716e9ccb97f31c2da80468c5737
+license: MIT
+fetched: 2026-11-06
+category: shell
+
+id: exercism/bash
+url: https://github.com/exercism/bash
+revision: 5f62865939c3edf58a94fb7674d172bafb5aafb2
+license: MIT
+fetched: 2026-11-06
+category: shell

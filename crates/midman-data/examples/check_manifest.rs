@@ -62,7 +62,7 @@ fn parse_args() -> Result<Args, String> {
 
 fn run(args: &Args) -> Result<(), String> {
     let manifest = Manifest::load(&args.manifest).map_err(|e| e.to_string())?;
-    let mut policy = LicensePolicy::permissive_and_weak_copyleft();
+    let mut policy = LicensePolicy::permissive_and_weak_copyleft().with_documentation_licenses();
     if !args.require_license {
         policy = policy.allow_unlicensed();
     }
