@@ -40,7 +40,7 @@ on:
         type: string
         default: data/manifest.txt
       preset:
-        description: 'Model size: smoke, tiny, small, base, medium or large (only the first three can be trained on a CPU)'
+        description: 'Model size: smoke, tiny, mini, small, base, medium or large (only the first four can be trained on a CPU)'
         type: string
         default: tiny
       vocab:
