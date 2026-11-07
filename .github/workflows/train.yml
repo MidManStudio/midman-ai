@@ -284,6 +284,7 @@ jobs:
               --dest data-src --kind "$kind" --sample-mb "$mb" --sample-seed "$SEED" \
               --max-source-share "$MAX_SOURCE_SHARE" --min-code-kb "$MIN_CODE_KB" \
               --reserve "code:shell=$SHELL_RESERVE_PERCENT" \
+              --docs-only data/docs-sources.txt --skip-paths data/skip-paths.txt \
               --holdout-percent "$HOLDOUT_PERCENT" --holdout-out "held-$kind.tsv" \
               --out "train-$kind.tsv" 2>&1 | tee -a ingest-raw.txt corpus-report.txt
           done
