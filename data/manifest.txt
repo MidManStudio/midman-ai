@@ -3905,3 +3905,52 @@ revision: 5f62865939c3edf58a94fb7674d172bafb5aafb2
 license: MIT
 fetched: 2026-11-06
 category: shell
+
+id: Mid-D-Man/DixScript-Rust
+url: https://github.com/Mid-D-Man/DixScript-Rust
+revision: 5c57b15034e60e815dd4ddc9029bf09462ef0e76
+license: MIT
+fetched: 2026-11-07
+category: rust
+
+id: Mid-D-Man/mid-engine
+url: https://github.com/Mid-D-Man/mid-engine
+revision: 77b975bf20e17ac1976b1b5ef5fa6af86b415b69
+license: NONE
+fetched: 2026-11-07
+category: rust
+
+id: MidManStudio/ubel_stratum
+url: https://github.com/MidManStudio/ubel_stratum
+revision: 9c4bc0d4fe66f49062b9894c58699abb0f5976aa
+license: NONE
+fetched: 2026-11-07
+category: rust
+
+id: Mid-D-Man/msx
+url: https://github.com/Mid-D-Man/msx
+revision: 607f3c56a2159cf913a35fa725dff0e8787441a5
+license: NONE
+fetched: 2026-11-07
+category: rust
+
+id: rust-lang-nursery/rust-cookbook
+url: https://github.com/rust-lang-nursery/rust-cookbook
+revision: 555abf48f78cc8a388bf917cb2a755ecaf3109ea
+license: CC0-1.0
+fetched: 2026-11-07
+category: rust
+
+id: rust-unofficial/too-many-lists
+url: https://github.com/rust-unofficial/too-many-lists
+revision: 1b0b264d9a64d436aaed361a360cb738be88c4c6
+license: MIT
+fetched: 2026-11-07
+category: rust
+
+id: sotrh/learn-wgpu
+url: https://github.com/sotrh/learn-wgpu
+revision: 3725238dc1fa53003f9210e545480a49161df483
+license: MIT
+fetched: 2026-11-07
+category: rust

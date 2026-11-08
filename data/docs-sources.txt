@@ -13,3 +13,5 @@ rust-unofficial/patterns
 tldr-pages/tldr
 dylanaraps/pure-bash-bible
 dylanaraps/pure-sh-bible
+rust-lang-nursery/rust-cookbook
+rust-unofficial/too-many-lists

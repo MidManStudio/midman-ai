@@ -2382,21 +2382,31 @@ class CuratedDocsSourcesTests(unittest.TestCase):
     ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 
     def load(self):
-        paths = [os.path.join(self.ROOT, "data", name) for name in ("manifest.txt", "docs-candidates.json", "docs-sources.txt")]
+        names = ("manifest.txt", "docs-candidates.json", "own-candidates.json", "docs-sources.txt")
+        paths = [os.path.join(self.ROOT, "data", name) for name in names]
         if not all(os.path.exists(p) for p in paths):
             self.skipTest("the data files are not next to the scripts")
         with open(paths[0], encoding="utf-8") as handle:
             manifest = {s["id"]: s for s in ingest.read_manifest(handle.read())}
-        with open(paths[1], encoding="utf-8") as handle:
-            candidates = json.load(handle)
-        with open(paths[2], encoding="utf-8") as handle:
+        # The curated documentation sources and the user's own repositories are two files of
+        # one schema; the tests treat them as one list.
+        candidates = None
+        for path in paths[1:3]:
+            with open(path, encoding="utf-8") as handle:
+                part = json.load(handle)
+            if candidates is None:
+                candidates = part
+            else:
+                self.assertEqual(part["schema"], candidates["schema"])
+                candidates["candidates"] = candidates["candidates"] + part["candidates"]
+        with open(paths[3], encoding="utf-8") as handle:
             listed = ingest.read_docs_only(handle.read())
         return manifest, candidates, listed
 
     def test_every_curated_candidate_is_in_the_manifest_as_described(self):
         manifest, candidates, _listed = self.load()
         self.assertEqual(candidates["schema"], ingest.CANDIDATES_SCHEMA)
-        self.assertGreater(len(candidates["candidates"]), 10)
+        self.assertGreater(len(candidates["candidates"]), 20)
         seen = set()
         for entry in candidates["candidates"]:
             ident = entry["id"]

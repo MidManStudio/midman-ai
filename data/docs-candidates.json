@@ -1,6 +1,6 @@
 {
   "schema": "midman-ingest-candidates/1",
-  "created": "2026-11-06",
+  "created": "2026-11-07",
   "origin": "curated by hand: documentation sources whose license files were read",
   "candidates": [
     {
@@ -114,6 +114,30 @@
       "origin": "curated",
       "license": "MIT",
       "note": "LICENSE is the MIT license (Copyright 2021 Exercism); used as a code source, not docs only"
+    },
+    {
+      "id": "rust-lang-nursery/rust-cookbook",
+      "url": "https://github.com/rust-lang-nursery/rust-cookbook",
+      "category": "rust",
+      "origin": "curated",
+      "license": "CC0-1.0",
+      "note": "README: licensed under Creative Commons Zero v1.0 Universal; LICENSE-CC0 present"
+    },
+    {
+      "id": "rust-unofficial/too-many-lists",
+      "url": "https://github.com/rust-unofficial/too-many-lists",
+      "category": "rust",
+      "origin": "curated",
+      "license": "MIT",
+      "note": "license-MIT is the MIT license (Copyright 2015 Aria Desires); the README names no other license"
+    },
+    {
+      "id": "sotrh/learn-wgpu",
+      "url": "https://github.com/sotrh/learn-wgpu",
+      "category": "rust",
+      "origin": "curated",
+      "license": "MIT",
+      "note": "LICENSE.md is the MIT license (Copyright 2020 Benjamin Hansen)"
     }
   ]
 }

@@ -1,0 +1,39 @@
+{
+  "schema": "midman-ingest-candidates/1",
+  "created": "2026-11-07",
+  "origin": "curated by hand: the user's own repositories, whose docs also feed the user's documentation sites",
+  "candidates": [
+    {
+      "id": "Mid-D-Man/DixScript-Rust",
+      "url": "https://github.com/Mid-D-Man/DixScript-Rust",
+      "category": "rust",
+      "origin": "curated",
+      "license": "MIT",
+      "note": "LICENSE is the MIT license (Copyright 2026 AbdulHamid Mamman Suleiman, MidManStudio); the user's own repository"
+    },
+    {
+      "id": "Mid-D-Man/mid-engine",
+      "url": "https://github.com/Mid-D-Man/mid-engine",
+      "category": "rust",
+      "origin": "curated",
+      "license": "NONE",
+      "note": "no license file; the user's own repository, so the project's rule for unlicensed sources applies and the user decides anything beyond it"
+    },
+    {
+      "id": "MidManStudio/ubel_stratum",
+      "url": "https://github.com/MidManStudio/ubel_stratum",
+      "category": "rust",
+      "origin": "curated",
+      "license": "NONE",
+      "note": "no license file; the user's own repository (the Ubel Stratum language), so the project's rule for unlicensed sources applies and the user decides anything beyond it"
+    },
+    {
+      "id": "Mid-D-Man/msx",
+      "url": "https://github.com/Mid-D-Man/msx",
+      "category": "rust",
+      "origin": "curated",
+      "license": "NONE",
+      "note": "the LICENSE file holds the error text of a failed download of an MIT template and no license, so GitHub cannot name one; the user's own repository; the file should be fixed"
+    }
+  ]
+}
