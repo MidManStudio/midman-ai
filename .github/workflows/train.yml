@@ -124,10 +124,10 @@ on:
         description: 'Leave out a source with less than this many KB of code of its category (0 keeps all)'
         type: string
         default: '0'
-      shell_reserve_percent:
-        description: 'Percent of the code sample that is shell code, taken first from the shell sources (all of it if they have less; 0 = no reserve, shell is then about 2 percent). Changes the sample and the held-out files'
+      reserve:
+        description: "Shares of the sample that are given first, space separated KIND:NAME=PERCENT, for example 'code:shell=10 code:own=5 docs:own=5' (shell is a category, own is the user's own repositories; a share is taken from that name if it has that much and the rest of the sample is filled from the others; empty = none). Changes the sample and the held-out files"
         type: string
-        default: '0'
+        default: ''
       auto_continue:
         description: 'Runs to start by themselves, one after the other, each continuing the one before, when a run stops on its time budget (0 = none, at most 20). Set minutes to 300 or less: the rest of the job (corpus, vocabulary, shards, evaluations, saving) takes a quarter of an hour or more'
         type: string
@@ -175,7 +175,7 @@ jobs:
       QUALITY_FILTER: ${{ inputs.quality_filter }}
       NEAR_DUP: ${{ inputs.near_dup }}
       MIN_CODE_KB: ${{ inputs.min_code_kb }}
-      SHELL_RESERVE_PERCENT: ${{ inputs.shell_reserve_percent }}
+      RESERVE: ${{ inputs.reserve }}
       AUTO_CONTINUE: ${{ inputs.auto_continue }}
 
     steps:
@@ -278,12 +278,16 @@ jobs:
         run: |
           set -o pipefail
           echo "=== corpus ===" | tee -a ingest-raw.txt
+          # The reserve input is a list of KIND:NAME=PERCENT words, each one option.
+          read -r -a reserve_words <<< "$RESERVE"
+          reserve_args=()
+          for word in "${reserve_words[@]}"; do reserve_args+=(--reserve "$word"); done
           for kind in code docs; do
             if [ "$kind" = code ]; then mb="$CODE_MB"; else mb="$DOCS_MB"; fi
             python3 scripts/ingest.py files --manifest "$MANIFEST" --accepted usable.txt \
               --dest data-src --kind "$kind" --sample-mb "$mb" --sample-seed "$SEED" \
               --max-source-share "$MAX_SOURCE_SHARE" --min-code-kb "$MIN_CODE_KB" \
-              --reserve "code:shell=$SHELL_RESERVE_PERCENT" \
+              "${reserve_args[@]}" --group own=data/own-sources.txt \
               --docs-only data/docs-sources.txt --skip-paths data/skip-paths.txt \
               --holdout-percent "$HOLDOUT_PERCENT" --holdout-out "held-$kind.tsv" \
               --out "train-$kind.tsv" 2>&1 | tee -a ingest-raw.txt corpus-report.txt
@@ -472,7 +476,7 @@ jobs:
         run: |
           set -o pipefail
           cpu=$(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2 | xargs || true)
-          settings="Settings: threads ${THREADS}, fast math ${FAST_MATH}, FIM rate ${FIM_RATE}, quality filter ${QUALITY_FILTER}, near-duplicate filter ${NEAR_DUP}, minimum code per source ${MIN_CODE_KB} KB, shell reserve ${SHELL_RESERVE_PERCENT} percent, time budget ${MINUTES} minutes, held-out batches ${EVAL_BATCHES}, automatic continuations ${AUTO_CONTINUE}. Runner: $(nproc) cores, ${cpu}."
+          settings="Settings: threads ${THREADS}, fast math ${FAST_MATH}, FIM rate ${FIM_RATE}, quality filter ${QUALITY_FILTER}, near-duplicate filter ${NEAR_DUP}, minimum code per source ${MIN_CODE_KB} KB, reserve ${RESERVE:-none}, time budget ${MINUTES} minutes, held-out batches ${EVAL_BATCHES}, automatic continuations ${AUTO_CONTINUE}. Runner: $(nproc) cores, ${cpu}."
           note="Preset ${PRESET}, vocabulary ${VOCAB}, batch ${BATCH} x ${SEQ} tokens, learning rate ${MAX_LR}, seed ${SEED}; sample of ${CODE_MB} MB code and ${DOCS_MB} MB docs, ${HOLDOUT_PERCENT} percent of the sources held out. ${settings} To continue a run that stopped on its time budget, start this workflow again with the same settings and resume_run_id ${{ github.run_id }}."
           python3 scripts/train_summary.py --run-dir run-out --vocab "$VOCAB" \
             --markdown "$GITHUB_STEP_SUMMARY" --note "$note" 2>&1 | tee -a ingest-raw.txt
