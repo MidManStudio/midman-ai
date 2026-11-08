@@ -31,7 +31,7 @@ INPUTS = (
     "baseline_note", "manifest", "preset", "vocab", "minutes", "steps", "batch", "seq",
     "max_lr", "seed", "code_mb", "docs_mb", "max_source_share", "holdout_percent",
     "eval_batches", "threads", "fast_math", "fim_rate", "quality_filter", "near_dup",
-    "min_code_kb", "shell_reserve_percent", "auto_continue", "resume_run_id",
+    "min_code_kb", "reserve", "auto_continue", "resume_run_id",
 )
 
 # The most links a chain may have: a mistyped 500 would otherwise be 500 runs of six hours.

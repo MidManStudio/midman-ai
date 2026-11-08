@@ -40,7 +40,7 @@ Read and not added:
 
 - `mid-engine` and `ubel_stratum` have no license file, so they are listed as `NONE`, which the project accepts for sources whose own files say nothing against use (the notices scan read all three unlicensed ones on 2026-11-07 and found nothing).
 - `msx` has a `LICENSE` file, but it holds the error text of a failed download of an MIT template, not a license, so GitHub cannot name one and it is listed as `NONE` as well. The file should be replaced with a real license.
-- Measured on clones (2026-11-07): 17.0 MB of Rust code and 2.6 MB of documentation. That is about 1 percent of the 1.5 GB of Rust code, and a sample draws about a seventh of everything, so these repositories are a thin part of what a run reads. Weighting them up is a separate decision and is not built.
+- Measured on clones (2026-11-07): 17.0 MB of Rust code and 2.6 MB of documentation. That is about 1 percent of the 1.5 GB of Rust code, and a sample draws about a seventh of everything, so these repositories are a thin part of what a run reads. `data/own-sources.txt` lists them as a group, and `ingest.py files --group own=data/own-sources.txt --reserve code:own=5` (the `reserve` input of the Train workflow) gives them a guaranteed share of the sample.
 
 Sites the user named on 2026-11-07, and what was found:
 

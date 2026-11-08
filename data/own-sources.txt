@@ -1,0 +1,6 @@
+# The user's own repositories (ingest.py files --group own=data/own-sources.txt), so that a
+# --reserve such as code:own=5 can give them a share of the sample. One id per line.
+Mid-D-Man/DixScript-Rust
+Mid-D-Man/mid-engine
+MidManStudio/ubel_stratum
+Mid-D-Man/msx

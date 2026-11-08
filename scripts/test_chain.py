@@ -39,7 +39,7 @@ def settings(**changes):
         "MAX_LR": "2e-3", "SEED": "1", "CODE_MB": "200", "DOCS_MB": "30",
         "MAX_SOURCE_SHARE": "0.05", "HOLDOUT_PERCENT": "5", "EVAL_BATCHES": "64", "THREADS": "0",
         "FAST_MATH": "true", "FIM_RATE": "0", "QUALITY_FILTER": "true", "NEAR_DUP": "true",
-        "MIN_CODE_KB": "100", "SHELL_RESERVE_PERCENT": "10", "AUTO_CONTINUE": "3",
+        "MIN_CODE_KB": "100", "RESERVE": "code:shell=10 code:own=5 docs:own=5", "AUTO_CONTINUE": "3",
         "RESUME_RUN_ID": "41179163062",
         # Not settings; the job has them and the script must not read them as inputs.
         "GITHUB_REPOSITORY": "MidManStudio/midman-ai", "GITHUB_REF_NAME": "main",

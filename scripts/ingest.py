@@ -434,7 +434,7 @@ def source_code_bytes(root, category, max_bytes):
     return total
 
 
-def sample_rows(rows, budget_bytes, seed, max_share=1.0, reserve=None):
+def sample_rows(rows, budget_bytes, seed, max_share=1.0, reserve=None, groups=None):
     """A reproducible sample of file rows: about `budget_bytes` of them, in a shuffled order.
 
     `rows` is a list of `(key, source, size, row)` where `key` is a stable name for the file
@@ -445,11 +445,13 @@ def sample_rows(rows, budget_bytes, seed, max_share=1.0, reserve=None):
     gives no more files, so that a few large repositories cannot make up the sample (it can
     be exceeded by at most the last file taken).
 
-    `reserve` maps a category to a share of the budget (0 to 1), and `row` is then a tuple
-    whose first item is the category. Such a category is sampled first, in the same hash
+    `reserve` maps a name to a share of the budget (0 to 1), and `row` is then a tuple whose
+    first item is the category. A row's name is its category, or, when `groups` (a dict from
+    source to group name) has its source, that group: a source belongs to its group and not to
+    its category as far as the reserve goes. Such a name is sampled first, in the same hash
     order, until it holds its share (or has nothing more to give), and takes no part in what
     follows, so it ends with that share and no more; the rest of the budget is filled from
-    the other categories. The share limit of a source still counts what the source gave in
+    the other names. The share limit of a source still counts what the source gave in
     both parts. The sample comes out in the one hash order whether or not there is a reserve,
     so the categories stay mixed, and without a reserve it is exactly the sample of a call
     that never heard of one.
@@ -462,12 +464,13 @@ def sample_rows(rows, budget_bytes, seed, max_share=1.0, reserve=None):
     per_source = {}
     picked = []
     total = 0
-    reserve = {category: share for category, share in (reserve or {}).items() if share > 0}
+    reserve = {name: share for name, share in (reserve or {}).items() if share > 0}
+    groups = groups or {}
     if reserve:
-        quota = {category: int(budget_bytes * share) for category, share in reserve.items()}
-        given = {category: 0 for category in quota}
+        quota = {name: int(budget_bytes * share) for name, share in reserve.items()}
+        given = {name: 0 for name in quota}
         for position, (_key, source, size, row) in enumerate(ordered):
-            category = row[0]
+            category = groups.get(source, row[0])
             if category not in quota or given[category] >= quota[category]:
                 continue
             if max_share < 1.0 and per_source.get(source, 0) >= cap:
@@ -479,7 +482,7 @@ def sample_rows(rows, budget_bytes, seed, max_share=1.0, reserve=None):
     for position, (_key, source, size, row) in enumerate(ordered):
         if total >= budget_bytes:
             break
-        if reserve and row[0] in reserve:
+        if reserve and groups.get(source, row[0]) in reserve:
             continue
         if max_share < 1.0 and per_source.get(source, 0) >= cap:
             continue
@@ -1302,14 +1305,53 @@ def is_documentation_license(text):
     return any(name.upper() in words for name in DOCUMENTATION_LICENSES)
 
 
-def read_docs_only(text):
-    """The source ids of a `--docs-only` file: one per line, `#` comments and blank lines ignored."""
+def read_id_list(text):
+    """The source ids of a list file (`--docs-only`, `--group`): one per line, `#` comments and
+    blank lines ignored."""
     ids = []
     for line in text.splitlines():
         line = line.strip()
         if line and not line.startswith("#"):
             ids.append(line)
     return ids
+
+
+read_docs_only = read_id_list
+
+GROUP_SPEC = re.compile(r"^([a-z]+)=(.+)$")
+
+
+def read_groups(specs, records):
+    """The `--group NAME=FILE` options as `{source id: group name}`.
+
+    A group is a list of source ids that a `--reserve` can name as it names a category. A name
+    is lower case letters, is not a category, and is given once; every id is in the manifest
+    (`records`) and belongs to one group only. A file that cannot be read is an error.
+    """
+    by_source = {}
+    names = []
+    for spec in specs:
+        found = GROUP_SPEC.match(spec)
+        if found is None:
+            raise IngestError("--group `" + spec + "` is not NAME=FILE (a name in lower case letters)")
+        name, path = found.groups()
+        if name in CATEGORY_FILES:
+            raise IngestError("--group `" + name + "` is the name of a category")
+        if name in names:
+            raise IngestError("--group names `" + name + "` twice")
+        names.append(name)
+        try:
+            with open(path, encoding="utf-8") as handle:
+                ids = read_id_list(handle.read())
+        except OSError as err:
+            raise IngestError("cannot read the --group file: " + str(err))
+        for ident in ids:
+            if ident not in records:
+                raise IngestError("--group " + name + " names `" + ident + "`, which is not in the manifest")
+            if ident in by_source and by_source[ident] != name:
+                raise IngestError("`" + ident + "` is in the groups " + by_source[ident] + " and " + name)
+            by_source[ident] = name
+    return by_source, names
 
 
 def read_skip_paths(text):
@@ -1330,8 +1372,10 @@ def read_skip_paths(text):
 RESERVE_SPEC = re.compile(r"^(code|docs):([a-z]+)=([0-9]+(?:\.[0-9]+)?)$")
 
 
-def parse_reserve(specs):
-    """The `--reserve KIND:CATEGORY=PERCENT` options as `{kind: {category: percent}}`.
+def parse_reserve(specs, groups=()):
+    """The `--reserve KIND:NAME=PERCENT` options as `{kind: {name: percent}}`.
+
+    A name is a category (`rust`, `shell`) or one of the group names given in `groups`.
 
     A percent of 0 is valid and means no reserve (the entry is left out of the result), so a
     workflow can pass the option whether or not it is wanted. The percents of one kind add
@@ -1347,8 +1391,8 @@ def parse_reserve(specs):
                 "a category, a number)"
             )
         kind, category, text = found.groups()
-        if category not in CATEGORY_FILES:
-            raise IngestError("--reserve `" + spec + "`: no category `" + category + "`")
+        if category not in CATEGORY_FILES and category not in groups:
+            raise IngestError("--reserve `" + spec + "`: no category or group `" + category + "`")
         percent = float(text)
         if percent > 100:
             raise IngestError("--reserve `" + spec + "`: the percent is above 100")
@@ -1375,10 +1419,11 @@ def cmd_files(args):
         raise IngestError("--holdout-percent needs --holdout-out")
     if args.min_code_kb < 0:
         raise IngestError("--min-code-kb cannot be negative")
-    reserves = parse_reserve(args.reserve)
     min_code_bytes = round(args.min_code_kb * 1000)
     with open(args.manifest, encoding="utf-8") as handle:
         records = {r["id"]: r for r in read_manifest(handle.read())}
+    group_of, group_names = read_groups(args.group, records)
+    reserves = parse_reserve(args.reserve, group_names)
     skip_patterns = []
     if args.skip_paths:
         try:
@@ -1432,7 +1477,7 @@ def cmd_files(args):
                     continue
                 line = "\t".join([record["category"], kind, ident, path]) + "\n"
                 key = ident + "\0" + os.path.relpath(path, root)
-                rows[kind].append((key, ident, stats[0], (record["category"], line, stats[0])))
+                rows[kind].append((key, ident, stats[0], (record["category"], line, stats[0], ident)))
         if min_code_bytes > 0 and not docs_only:
             if "code" in kinds:
                 code_bytes = sum(row[2] for row in rows["code"])
@@ -1446,6 +1491,7 @@ def cmd_files(args):
     counts = {}
     sizes = {}
     wanted_reserve = {}
+    taken_reserve = {}
     outputs = [("", args.out, 100 - args.holdout_percent)]
     if args.holdout_percent > 0:
         outputs.append(("held-out ", args.holdout_out, args.holdout_percent))
@@ -1463,17 +1509,19 @@ def cmd_files(args):
                     budget = int(args.sample_mb * 1_000_000 * share)
                     reserve = {c: p / 100 for c, p in reserves.get(kind, {}).items()}
                     chosen = sample_rows(
-                        rows, budget, args.sample_seed, args.max_source_share, reserve,
+                        rows, budget, args.sample_seed, args.max_source_share, reserve, group_of,
                     )
-                    for category, fraction in reserve.items():
-                        wanted_reserve[(label, category, kind)] = int(budget * fraction)
+                    for name, fraction in reserve.items():
+                        wanted_reserve[(label, name, kind)] = int(budget * fraction)
                 else:
                     chosen = [row[3] for row in rows]
-                for category, line, size in chosen:
+                for category, line, size, ident in chosen:
                     out.write(line)
                     key = (label, category, kind)
                     counts[key] = counts.get(key, 0) + 1
                     sizes[key] = sizes.get(key, 0) + size
+                    named = (label, group_of.get(ident, category), kind)
+                    taken_reserve[named] = taken_reserve.get(named, 0) + size
         os.replace(tmp, path)
     for (label, category, kind), count in sorted(counts.items()):
         sys.stderr.write(
@@ -1484,10 +1532,10 @@ def cmd_files(args):
         sys.stderr.write("files: skipped by --skip-paths: %d\n" % skipped)
     if documentation:
         sys.stderr.write("files: documentation sources, no code taken from them: %d\n" % len(documentation))
-    for (label, category, kind), wanted_bytes in sorted(wanted_reserve.items()):
+    for (label, name, kind), wanted_bytes in sorted(wanted_reserve.items()):
         sys.stderr.write(
             "files: reserve %s%s %s: wanted %s MB, took %s MB\n"
-            % (label, category, kind, megabytes(wanted_bytes), megabytes(sizes.get((label, category, kind), 0)))
+            % (label, name, kind, megabytes(wanted_bytes), megabytes(taken_reserve.get((label, name, kind), 0)))
         )
     if small:
         shown = ", ".join(small[:10]) + (", ..." if len(small) > 10 else "")
@@ -1611,9 +1659,15 @@ def build_parser():
         "documentation license (CC-BY) is treated the same without being listed",
     )
     files.add_argument(
-        "--reserve", action="append", default=[], metavar="KIND:CATEGORY=PERCENT",
-        help="with a sample: give a category this percent of the kind's budget first (when it "
-        "has that much), as in code:shell=10; may be repeated, 0 means none",
+        "--group", action="append", default=[], metavar="NAME=FILE",
+        help="name a group of sources (the ids in FILE, one per line, # comments) so that "
+        "--reserve can give it a share as it can a category; may be repeated",
+    )
+    files.add_argument(
+        "--reserve", action="append", default=[], metavar="KIND:NAME=PERCENT",
+        help="with a sample: give a category or a --group this percent of the kind's budget "
+        "first (when it has that much), as in code:shell=10 or docs:own=5; may be repeated, "
+        "0 means none",
     )
     files.set_defaults(run=cmd_files)
     return parser

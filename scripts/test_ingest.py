@@ -1851,6 +1851,9 @@ class ReserveSampleTests(unittest.TestCase):
             self.assertEqual(ingest.sample_rows(rows, budget, seed, share, {}), want, case)
             self.assertEqual(ingest.sample_rows(rows, budget, seed, share, {"shell": 0}), want, case)
             self.assertEqual(ingest.sample_rows(rows, budget, seed, share, {"shell": -1}), want, case)
+            # Groups with no reserve change nothing.
+            self.assertEqual(ingest.sample_rows(rows, budget, seed, share, None, {"src1": "own", "src2": "own"}), want, case)
+            self.assertEqual(ingest.sample_rows(rows, budget, seed, share, {}, {"src1": "own"}), want, case)
 
     def test_a_category_gets_its_share_and_no_more(self):
         # 2000 bytes, a quarter for shell: 500 bytes is five of the twenty shell files, and the
@@ -1913,6 +1916,56 @@ class ReserveSampleTests(unittest.TestCase):
         for source, size in gave.items():
             self.assertLessEqual(size, 600, source)
 
+    def test_a_group_of_sources_gets_its_share_and_no_more(self):
+        rows = self.rows()
+        own = {"r/0": "own", "r/1": "own"}
+        source_of = {row[3]: row[1] for row in rows}
+        # 2000 bytes, a quarter for the group: five of its files, the rest from the others,
+        # and the group takes no part in the filling.
+        taken = ingest.sample_rows(rows, 2000, 3, reserve={"own": 0.25}, groups=own)
+        self.assertEqual(sum(1 for r in taken if source_of[r] in own), 5)
+        self.assertEqual(len(taken), 20)
+        # Without the reserve those two of the seven Rust sources are about 2/7 of the pool.
+        plain = ingest.sample_rows(rows, 2000, 3)
+        self.assertGreater(sum(1 for r in plain if source_of[r] in own), 5)
+
+    def test_a_grouped_source_counts_for_its_group_and_not_for_its_category(self):
+        rows = self.rows()
+        own = {"r/0": "own", "r/1": "own"}
+        source_of = {row[3]: row[1] for row in rows}
+        taken = ingest.sample_rows(rows, 3000, 4, reserve={"rust": 0.5, "own": 0.1}, groups=own)
+        in_group = sum(1 for r in taken if source_of[r] in own)
+        in_rust = sum(1 for r in taken if r[0] == "rust" and source_of[r] not in own)
+        # 10 percent of 3000 is 300 bytes, 50 percent 1500: three and fifteen files; the 12
+        # shell files that are left fill the rest.
+        self.assertEqual((in_group, in_rust), (3, 15))
+        self.assertEqual(self.counts(taken)[0], 12)
+
+    def test_a_group_and_a_category_can_both_be_reserved(self):
+        rows = self.rows()
+        own = {"r/2": "own"}
+        source_of = {row[3]: row[1] for row in rows}
+        taken = ingest.sample_rows(rows, 2000, 5, reserve={"shell": 0.2, "own": 0.3}, groups=own)
+        self.assertEqual(self.counts(taken)[0], 4)
+        self.assertEqual(sum(1 for r in taken if source_of[r] in own), 6)
+        self.assertEqual(len(taken), 20)
+
+    def test_a_group_with_no_rows_or_not_named_by_the_reserve_changes_nothing(self):
+        rows = self.rows()
+        plain = ingest.sample_rows(rows, 2000, 3, reserve={"shell": 0.25})
+        self.assertEqual(ingest.sample_rows(rows, 2000, 3, reserve={"shell": 0.25}, groups={"nowhere/x": "own"}), plain)
+        # A source in a group that the reserve does not name stays in the ordinary filling.
+        self.assertEqual(ingest.sample_rows(rows, 2000, 3, reserve={"shell": 0.25}, groups={"r/0": "own"}), plain)
+
+    def test_the_group_name_is_what_the_reserve_looks_up_before_the_category(self):
+        # A group called like nothing else: a reserve of the category "rust" does not see it.
+        rows = self.rows()
+        everything = {row[1]: "own" for row in rows if row[3][0] == "rust"}
+        taken = ingest.sample_rows(rows, 2000, 3, reserve={"rust": 0.5}, groups=everything)
+        # No row has the key "rust" any more, so the reserve finds nothing, excludes nothing,
+        # and the sample is the ordinary one.
+        self.assertEqual(taken, ingest.sample_rows(rows, 2000, 3))
+
     def test_two_categories_can_each_have_a_share(self):
         taken = ingest.sample_rows(self.rows(), 2000, 3, reserve={"shell": 0.25, "rust": 0.5})
         self.assertEqual(self.counts(taken), (5, 10))
@@ -1952,7 +2005,7 @@ class ParseReserveTests(unittest.TestCase):
     def test_each_refusal_says_which_rule_it_is(self):
         cases = (("code:shell=101", "the percent is above 100"),
                  ("code:=10", "is not KIND:CATEGORY=PERCENT"),
-                 ("code:perl=10", "no category `perl`"),
+                 ("code:perl=10", "no category or group `perl`"),
                  ("shell=10", "is not KIND:CATEGORY=PERCENT"))
         for bad, words in cases:
             with self.assertRaises(ingest.IngestError, msg=bad) as caught:
@@ -1964,6 +2017,20 @@ class ParseReserveTests(unittest.TestCase):
         with self.assertRaises(ingest.IngestError) as caught:
             ingest.parse_reserve(["code:shell=60", "code:rust=60"])
         self.assertIn("code add up to more than 100", str(caught.exception))
+
+    def test_group_names_are_accepted_when_given(self):
+        self.assertEqual(ingest.parse_reserve(["code:own=5"], ["own"]), {"code": {"own": 5.0}})
+        self.assertEqual(ingest.parse_reserve(["docs:own=5", "code:shell=10", "code:own=2"], ["own", "extra"]),
+                         {"docs": {"own": 5.0}, "code": {"shell": 10.0, "own": 2.0}})
+        # Not without being given, and a name that is neither is still refused.
+        for names in ((), ["other"]):
+            with self.assertRaises(ingest.IngestError) as caught:
+                ingest.parse_reserve(["code:own=5"], names)
+            self.assertIn("no category or group `own`", str(caught.exception))
+        # The sum of a kind counts groups and categories together.
+        with self.assertRaises(ingest.IngestError):
+            ingest.parse_reserve(["code:own=60", "code:shell=50"], ["own"])
+        ingest.parse_reserve(["code:own=60", "docs:shell=50"], ["own"])
 
     def test_a_kind_and_category_once_and_the_sum_of_a_kind(self):
         with self.assertRaises(ingest.IngestError):
@@ -2376,6 +2443,143 @@ class SkipPathsTests(unittest.TestCase):
         self.assertIn("line 3", str(caught.exception))
 
 
+class GroupFilesCommandTests(unittest.TestCase):
+    """`files --group` and `--reserve` of a group, on sources made on the spot."""
+
+    def make(self, root, docs=False):
+        records = []
+        files = {}
+        for ident, category, count in (("t/rusty", "rust", 40), ("t/mine", "rust", 6),
+                                       ("t/mine2", "rust", 4), ("t/shelly", "shell", 8)):
+            records.append({"id": ident, "url": "https://github.com/" + ident, "revision": "a" * 40,
+                            "license": "MIT", "fetched": "2026-11-07", "category": category})
+            name = ident.replace("/", "__")
+            files["src/%s/NOTES.txt" % name] = "notes"
+            suffix = "rs" if category == "rust" else "sh"
+            for i in range(count):
+                files["src/%s/f%02d.%s" % (name, i, suffix)] = "x" * 100_000
+                if docs:
+                    files["src/%s/d%02d.md" % (name, i)] = "y" * 100_000
+        write_files(root, files)
+        with open(os.path.join(root, "m.txt"), "w", encoding="utf-8") as handle:
+            handle.write(ingest.manifest_text(records))
+        with open(os.path.join(root, "a.txt"), "w", encoding="utf-8") as handle:
+            handle.write("".join(r["id"] + "\n" for r in records))
+        with open(os.path.join(root, "own.txt"), "w", encoding="utf-8") as handle:
+            handle.write("# mine\nt/mine\nt/mine2\n")
+
+    def run_files(self, root, extra):
+        out = os.path.join(root, "f.tsv")
+        err = io.StringIO()
+        with redirect_stdout(io.StringIO()), redirect_stderr(err):
+            code = ingest.main(["files", "--manifest", os.path.join(root, "m.txt"),
+                                "--accepted", os.path.join(root, "a.txt"),
+                                "--dest", os.path.join(root, "src"), "--out", out] + extra)
+        rows = []
+        if os.path.exists(out):
+            with open(out, encoding="utf-8") as handle:
+                rows = [line.rstrip("\n").split("\t") for line in handle]
+        return code, rows, err.getvalue()
+
+    @staticmethod
+    def count(rows, *sources):
+        return sum(1 for r in rows if r[2] in sources)
+
+    def test_a_group_gets_its_share_of_the_code(self):
+        with tempfile.TemporaryDirectory() as root:
+            self.make(root)
+            own = os.path.join(root, "own.txt")
+            base = ["--kind", "code", "--sample-mb", "2", "--sample-seed", "3"]
+            code, plain, err = self.run_files(root, base)
+            self.assertEqual(code, 0, err)
+            code, rows, err = self.run_files(root, base + ["--group", "own=" + own, "--reserve", "code:own=30"])
+            self.assertEqual(code, 0, err)
+            self.assertEqual(len(rows), 20)
+            self.assertEqual(self.count(rows, "t/mine", "t/mine2"), 6)
+            self.assertLess(self.count(plain, "t/mine", "t/mine2"), 6)
+            self.assertIn("files: reserve own code: wanted 0.6 MB, took 0.6 MB\n", err)
+            # The category lines count the group's files with the rest of Rust.
+            rust = self.count(rows, "t/rusty", "t/mine", "t/mine2")
+            self.assertIn("files: rust code: %d (%.1f MB)\n" % (rust, rust / 10), err)
+            # Reproducible; naming the group without a reserve changes nothing.
+            self.assertEqual(rows, self.run_files(root, base + ["--group", "own=" + own, "--reserve", "code:own=30"])[1])
+            self.assertEqual(plain, self.run_files(root, base + ["--group", "own=" + own])[1])
+            self.assertEqual(plain, self.run_files(root, base + ["--group", "own=" + own, "--reserve", "code:own=0"])[1])
+
+    def test_a_group_and_a_category_are_reserved_together(self):
+        with tempfile.TemporaryDirectory() as root:
+            self.make(root)
+            own = os.path.join(root, "own.txt")
+            code, rows, err = self.run_files(root, [
+                "--kind", "code", "--sample-mb", "2", "--group", "own=" + own,
+                "--reserve", "code:own=30", "--reserve", "code:shell=20"])
+            self.assertEqual(code, 0, err)
+            self.assertEqual(self.count(rows, "t/mine", "t/mine2"), 6)
+            self.assertEqual(self.count(rows, "t/shelly"), 4)
+            self.assertEqual(self.count(rows, "t/rusty"), 10)
+            self.assertIn("files: reserve own code: wanted 0.6 MB, took 0.6 MB\n", err)
+            self.assertIn("files: reserve shell code: wanted 0.4 MB, took 0.4 MB\n", err)
+
+    def test_a_group_has_a_share_of_the_documentation_and_of_the_held_out_part(self):
+        with tempfile.TemporaryDirectory() as root:
+            self.make(root, docs=True)
+            own = os.path.join(root, "own.txt")
+            code, rows, err = self.run_files(root, [
+                "--kind", "docs", "--sample-mb", "1", "--group", "own=" + own, "--reserve", "docs:own=40"])
+            self.assertEqual(code, 0, err)
+            self.assertEqual(self.count(rows, "t/mine", "t/mine2"), 4)
+            self.assertIn("files: reserve own docs: wanted 0.4 MB, took 0.4 MB\n", err)
+            held = os.path.join(root, "h.tsv")
+            code, rows, err = self.run_files(root, [
+                "--kind", "code", "--sample-mb", "2", "--holdout-percent", "50", "--holdout-out", held,
+                "--group", "own=" + own, "--reserve", "code:own=10", "--sample-seed", "2"])
+            self.assertEqual(code, 0, err)
+            self.assertIn("files: reserve own code: wanted 0.1 MB,", err)
+            self.assertIn("files: reserve held-out own code: wanted 0.1 MB,", err)
+
+    def test_the_options_are_checked(self):
+        with tempfile.TemporaryDirectory() as root:
+            self.make(root)
+            own = os.path.join(root, "own.txt")
+            base = ["--kind", "code", "--sample-mb", "2"]
+            # A reserve names a group that is not given.
+            code, _rows, err = self.run_files(root, base + ["--reserve", "code:own=10"])
+            self.assertEqual(code, 1)
+            self.assertIn("no category or group `own`", err)
+            checks = (
+                (["--group", "own"], "is not NAME=FILE"),
+                (["--group", "Own=" + own], "is not NAME=FILE"),
+                (["--group", "=" + own], "is not NAME=FILE"),
+                (["--group", "own="], "is not NAME=FILE"),
+                (["--group", "shell=" + own], "`shell` is the name of a category"),
+                (["--group", "own=" + own, "--group", "own=" + own], "names `own` twice"),
+                (["--group", "own=" + os.path.join(root, "nope.txt")], "cannot read the --group file"),
+            )
+            for extra, words in checks:
+                code, _rows, err = self.run_files(root, base + extra)
+                self.assertEqual(code, 1, extra)
+                self.assertIn(words, err, extra)
+            with open(os.path.join(root, "bad.txt"), "w", encoding="utf-8") as handle:
+                handle.write("t/mine\nt/ghost\n")
+            code, _rows, err = self.run_files(root, base + ["--group", "own=" + os.path.join(root, "bad.txt")])
+            self.assertEqual(code, 1)
+            self.assertIn("--group own names `t/ghost`, which is not in the manifest", err)
+            # One source in two groups is an error, in the same group twice is not.
+            with open(os.path.join(root, "other.txt"), "w", encoding="utf-8") as handle:
+                handle.write("t/mine\n")
+            code, _rows, err = self.run_files(root, base + ["--group", "own=" + own, "--group", "other=" + os.path.join(root, "other.txt")])
+            self.assertEqual(code, 1)
+            self.assertIn("`t/mine` is in the groups own and other", err)
+            with open(os.path.join(root, "twice.txt"), "w", encoding="utf-8") as handle:
+                handle.write("t/mine\nt/mine\n")
+            code, _rows, err = self.run_files(root, base + ["--group", "own=" + os.path.join(root, "twice.txt")])
+            self.assertEqual(code, 0, err)
+            # A reserve of a group needs a sample, like any other.
+            code, _rows, err = self.run_files(root, ["--kind", "code", "--group", "own=" + own, "--reserve", "code:own=10"])
+            self.assertEqual(code, 1)
+            self.assertIn("--reserve needs --sample-mb", err)
+
+
 class CuratedDocsSourcesTests(unittest.TestCase):
     """The committed list of documentation sources agrees with the manifest."""
 
@@ -2426,6 +2630,21 @@ class CuratedDocsSourcesTests(unittest.TestCase):
         for ident in listed:
             self.assertIn(ident, manifest, ident)
             self.assertIn(ident, curated, ident)
+
+    def test_the_own_sources_group_is_the_users_repositories_in_the_manifest(self):
+        path = os.path.join(self.ROOT, "data", "own-sources.txt")
+        if not os.path.exists(path):
+            self.skipTest("the data files are not next to the scripts")
+        manifest, candidates, _listed = self.load()
+        with open(path, encoding="utf-8") as handle:
+            ids = ingest.read_id_list(handle.read())
+        self.assertGreaterEqual(len(ids), 4)
+        self.assertEqual(len(ids), len(set(ids)))
+        with open(os.path.join(self.ROOT, "data", "own-candidates.json"), encoding="utf-8") as handle:
+            own = {entry["id"] for entry in json.load(handle)["candidates"]}
+        self.assertEqual(set(ids), own)
+        for ident in ids:
+            self.assertIn(ident, manifest, ident)
 
     def test_the_committed_skip_paths_keep_english_tldr_pages_and_drop_translations(self):
         path = os.path.join(self.ROOT, "data", "skip-paths.txt")
