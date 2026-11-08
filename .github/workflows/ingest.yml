@@ -377,9 +377,10 @@ jobs:
           if [ -f candidates-rust-stars.json ]; then
             set -- "$@" candidates-rust-stars.json
           fi
-          # The curated documentation sources are part of every discovery, so a new manifest
-          # keeps them (a source found by the search as well is kept once).
-          set -- "$@" candidates-shell.json data/docs-candidates.json --out proposed-manifest.txt
+          # The curated documentation sources and the user's own repositories are part of every
+          # discovery, so a new manifest keeps them (a source found by the search as well is kept once).
+          set -- "$@" candidates-shell.json data/docs-candidates.json data/own-candidates.json \
+            --out proposed-manifest.txt
           for id in $EXCLUDE; do
             set -- "$@" --exclude "$id"
           done
