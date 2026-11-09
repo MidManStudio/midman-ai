@@ -1,7 +1,7 @@
 # midman-bench
 
 ## Overview
-Criterion benchmarks for the midman-ai crates, in a package of their own under `benches/`. Four bench targets hold 71 benchmarks in 30 groups (80 on a CPU with AVX, which adds nine scalar twins, described below): tensor kernels and the cost of autograd, the `midman-nn` layers, whole-model forward and training steps, and the optimizer. The package also compiles a small set of C kernels (`c/baseline_kernels.c`), so the Rust kernels can be compared with a plain C implementation of the same operation.
+Criterion benchmarks for the midman-ai crates, in a package of their own under `benches/`. Four bench targets hold 71 benchmarks in 30 groups (80 on a CPU with AVX, which adds nine scalar twins, described below): tensor kernels and the cost of autograd, the `midman-nn` layers, whole-model forward and training steps, and the optimizer. The package also compiles a small set of C kernels (`c/baseline_kernels.c`), so the Rust kernels can be compared with a plain C implementation of the same operation. A fifth target, `inference`, holds 6 benchmarks in 3 groups (the decode step and the prefill of `midman-inference` against the training model's forward pass); the counts above are those of the first four.
 
 The package is separate because criterion pulls in `clap_builder`, which needs a Cargo that understands edition 2024 (about 1.85 or newer). Cargo resolves a package's whole manifest, dev-dependencies included, before it builds any target from it, so a criterion dev-dependency inside a library crate would raise the toolchain requirement for that crate's tests as well. Kept here, the requirement stops at this package. See "Toolchain walls" in `docs/workspace-cargo.md`.
 
@@ -95,6 +95,23 @@ The C comparison numbers below come from a second local run on the same sandbox,
 
 **Tests:** Both AdamW baselines are checked against the optimizer in the setup. Optimizer correctness is covered by the `midman-optim` tests.
 
+### `inference.rs`
+**What it does:** Benchmarks `midman-inference`: one new token with the key/value cache against the training model's forward pass over the whole text (Smoke at position 64 and Tiny at position 128), and feeding a prompt of 128 tokens to an empty cache against the training forward pass (Tiny). Three groups, six benchmarks: `decode_smoke_pos64`, `decode_tiny_pos128` and `prefill_tiny_t128`.
+
+**Decisions:**
+- The baseline of a decode group is `baseline-recompute`: the training model over every token so far, which is what generating a token costs without a cache. It is a reference for the cost of the same result, not a plain-loop twin, so the setup checks that the engine's logits for the last position agree with the model's within `1e-4 * (1 + largest logit)` and the benchmark panics if they do not. The prefill baseline is `baseline-train-forward`, with the same check.
+- The decode benchmark feeds one token at position P and then truncates the cache back to P, so every iteration does the same work and the cache does not grow. The cache is filled once, before timing.
+- The weights are random (standard deviation 0.3); the time does not depend on their values. Throughput counts tokens: 1 for a decode step and 128 for a prefill.
+- Only the Smoke and Tiny shapes. Mini costs about 2.6 times Tiny by its parameter count, which is an estimate and not a measurement.
+
+**Benchmarks:** (one local run, one core of a shared virtual machine, run alone; the ratios are the thing to read)
+- Decode, Smoke at position 64: 1.017 ms for the recompute baseline (983 tokens per second) against 28.7 us for the cache (34,900), 35 times.
+- Decode, Tiny at position 128: 29.3 ms (34 tokens per second) against 422 us (2,370), 69 times.
+- Prefill, Tiny, 128 tokens: 26.0 ms for the training forward pass (4,920 tokens per second) against 16.7 ms (7,660), 1.6 times.
+- The GitHub numbers from `benchmarks.yml` have not been taken. No optimization has been made; see `docs/midman-inference.md`, section `engine.rs`.
+
+**Tests:** The setup check described above. The file is checked by `clippy --all-targets -D warnings`; the benchmark itself ran once, locally, with the numbers above.
+
 ### `lib.rs`
 **What it does:** The library target of the benchmark package. It declares the C kernels with `extern "C"` and wraps each one in a safe function that takes slices and returns a `Vec<f32>` (`matmul_ijk`, `matmul_ikj`, `softmax_rows`, `silu`, `broadcast_add`, `rms_norm`), plus `CAdamW` for the in-place optimizer step and `compiler()` for the C compiler's version string.
 
@@ -146,6 +163,7 @@ The C comparison numbers below come from a second local run on the same sandbox,
 ## Fixes and Problems
 
 ### `Cargo.toml`
+- **The `inference` target needed two path dependencies and a lockfile update.** `midman-inference` and `midman-checkpoint` (to write a checkpoint of the random model) were added, and the first build rewrote `Cargo.lock` as version 4 once more; line 3 was set back to 3, and the diff of the lockfile is only the new dependency lines of `midman-bench` and `midman-inference`. `cargo clippy -p midman-bench --all-targets --locked -- -D warnings` passes.
 - **`missing_docs` fired on the macro-generated function.** `criterion_group!` expands to an undocumented `pub fn`, so the workspace's `missing_docs = "warn"` failed `clippy -D warnings`. Each bench file now opens with `#![allow(missing_docs)]` and a comment saying why.
 - **The first lockfile update bumped `Cargo.lock` to version 4.** Cargo 1.91 rewrote the version 3 lockfile as version 4 when it added criterion's packages, and Cargo 1.75 cannot read version 4, which would have extended the toolchain requirement to every crate. The lockfile is version 3 again, and Cargo 1.91 keeps it that way on later commands. After a `cargo update` with a new Cargo, check that the line still says `version = 3`.
 - **Adding `cc` did it again.** The first build after adding the build dependency rewrote the lockfile as version 4 once more. The line was set back to 3 by hand, `cargo metadata --locked` and `cargo test -p midman-foundation --locked` were checked on Rust 1.75 afterwards, and the three new packages (`cc`, `shlex`, `find-msvc-tools`) are in the lockfile.

@@ -27,6 +27,8 @@ midman-tensor       = { path = "../../crates/midman-tensor", features = ["avx"] 
 midman-nn           = { path = "../../crates/midman-nn" }
 midman-model        = { path = "../../crates/midman-model" }
 midman-optim        = { path = "../../crates/midman-optim" }
+midman-checkpoint   = { path = "../../crates/midman-checkpoint" }
+midman-inference    = { path = "../../crates/midman-inference" }
 
 # Compiles c/baseline_kernels.c. A build dependency only: nothing outside this
 # package sees it.
@@ -50,4 +52,8 @@ harness = false
 
 [[bench]]
 name    = "optim_step"
+harness = false
+
+[[bench]]
+name    = "inference"
 harness = false

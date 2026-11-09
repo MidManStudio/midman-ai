@@ -64,7 +64,7 @@ Test status when this was written: 56 unit tests, 9 gradient-check tests and 1 d
 **Decisions:**
 - Layout is "rotate half": the pairs are `(x[i], x[i + half])`, not interleaved neighbours. Any later import of weights trained with the other layout would need a permutation.
 - The tables are computed in `f64` and stored as `f32`.
-- There is no start-position argument. Nothing needs one until `midman-inference` has a KV cache.
+- There is no start-position argument. `midman-inference` has its own `Rope` with one, for the KV cache, built from the same formula; a test there compares its tables bit for bit with `RotaryTables` and its rotation with `RotaryTables::apply`.
 
 **What it adds:** `RotaryTables::cos` and `sin`, the tables themselves, so the lab can show the rotation the model uses.
 

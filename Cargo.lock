@@ -300,7 +300,9 @@ version = "0.0.1"
 dependencies = [
  "cc",
  "criterion",
+ "midman-checkpoint",
  "midman-foundation",
+ "midman-inference",
  "midman-model",
  "midman-model-config",
  "midman-nn",
@@ -344,6 +346,17 @@ version = "0.0.1"
 [[package]]
 name = "midman-inference"
 version = "0.0.1"
+dependencies = [
+ "midman-checkpoint",
+ "midman-foundation",
+ "midman-model",
+ "midman-model-config",
+ "midman-nn",
+ "midman-optim",
+ "midman-tensor",
+ "midman-tokenizer",
+ "midman-training",
+]
 
 [[package]]
 name = "midman-model"

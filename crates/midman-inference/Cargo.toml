@@ -12,4 +12,16 @@ name       = "midman_inference"
 crate-type = ["lib"]
 
 [dependencies]
-# Intentionally empty. The crate dependency graph is not settled yet.
+midman-foundation   = { path = "../midman-foundation" }
+midman-model-config = { path = "../midman-model-config" }
+midman-checkpoint   = { path = "../midman-checkpoint" }
+
+[dev-dependencies]
+# The reference the engine is compared with, and what builds a checkpoint to load.
+midman-tensor    = { path = "../midman-tensor" }
+midman-nn        = { path = "../midman-nn" }
+midman-model     = { path = "../midman-model" }
+midman-optim     = { path = "../midman-optim" }
+midman-training  = { path = "../midman-training" }
+# The generate example needs a vocabulary.
+midman-tokenizer = { path = "../midman-tokenizer" }
