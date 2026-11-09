@@ -26,7 +26,8 @@ Status as of 2026-10-31. Working means it has code, tests and a document in `doc
 | `midman-api` | Safe Rust API and a C ABI, also compiled to WebAssembly for the website | 🟢 Working |
 | `benches/midman-bench` | Benchmarks with plain C twins as baselines | 🟢 Working |
 | `midman-training` | The training loop: steps, held-out loss, a state that can be saved and resumed | 🟡 In progress (one thread; no gradient accumulation) |
-| `midman-quant`, `midman-inference` | Quantization, inference | 🔵 Planned |
+| `midman-inference` | Text generation from a trained checkpoint: key/value-cache decoding, sampling (temperature, top-k, top-p, repetition penalty), streaming text, a `generate` example and the Generate workflow | 🟢 Working (one thread; no batching) |
+| `midman-quant` | Quantization | 🔵 Planned |
 | `midman-agent`, `midman-tools`, `midman-sandbox` | Agent runtime, tools, restricted execution | 🔵 Planned |
 | `midman-ubel`, `midman-game` | Ubel Stratum and game-engine integration | 🔵 Planned |
 | `apps/midman-cli`, `apps/midman-server`, `apps/midman-trainer` | Command line, server, trainer | 🔵 Planned |
@@ -47,6 +48,7 @@ midman-model         (uses foundation, model-config, nn, tensor)
 midman-data          (uses foundation, tokenizer)
 midman-training      (uses foundation, tensor, nn, model, model-config, optim, checkpoint, data)
 midman-api           (uses foundation, model, model-config, nn, optim, tensor)
+midman-inference     (uses foundation, model-config, checkpoint)
 ```
 
 `midman-api` is also what the website runs in the browser.
@@ -89,6 +91,16 @@ cargo run --release --features avx -p midman-training --example train -- \
     --preset tiny --steps 2000 --batch 8 --seq 256
 ```
 
+Write text with the trained model (`weights.safetensors` or `state.safetensors` from the run directory, and the run's `tokenizer.txt`; the model shape is worked out from the file):
+
+```bash
+cargo run --release -p midman-inference --example generate -- \
+    --weights run-out/weights.safetensors --tokenizer tokenizer.txt \
+    --prompt 'fn main() {' --max-new 200 --temperature 0.8 --top-k 40
+```
+
+The `Generate` workflow does the same from a phone: give it the id of a Train run and a prompt, and the text is in the job summary.
+
 The commands of the ingestion script are listed at the top of `scripts/ingest.py`.
 
 ## The training corpus
@@ -110,7 +122,7 @@ One model, the Tiny preset, has been trained: 2,000 steps of 8 x 256 tokens (4.1
 
 ## Continuous integration
 
-Ten GitHub Actions workflows, all started by hand (`workflow_dispatch`):
+Eleven GitHub Actions workflows, all started by hand (`workflow_dispatch`):
 
 | Workflow | What it does |
 |---|---|
@@ -122,6 +134,7 @@ Ten GitHub Actions workflows, all started by hand (`workflow_dispatch`):
 | `data-smoke.yml` | The data pipeline must give byte-identical shards and batches on every platform |
 | `ingest.yml` | Check the manifest against the license policy, fetch the sources and measure them, or propose a new manifest |
 | `train.yml` | Build a corpus sample, train the vocabulary and the model within a time budget, write the losses to the summary, and continue a stopped run |
+| `generate.yml` | Write text with the model of a Train run (its id is the input) and show it in the job summary |
 | `midman-api-ffi.yml` | Test the C ABI from C and C++ |
 | `deploy-site.yml` | Build the website and deploy it to Cloudflare Pages |
 
