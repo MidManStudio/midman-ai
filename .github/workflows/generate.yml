@@ -1,0 +1,245 @@
+# .github/workflows/generate.yml
+#
+# midman-ai generate: writes text with a model that a Train run trained, so that what a model
+# writes can be read from a phone.
+#
+# What it does, in order:
+#   1. downloads the artifact of a Train run (train-run-<run_id>): its weights (or, for a run
+#      that stopped on its time budget and has no weights file yet, its state) and its
+#      vocabulary;
+#   2. builds the `generate` example of midman-inference in release mode and runs it with the
+#      prompt and settings below;
+#   3. writes the text and the numbers (time to the first token, tokens per second) to the job
+#      summary and uploads both as an artifact.
+#
+# The model has to come from the same run as the vocabulary: the artifact has both. The run
+# must be in this repository and its artifact not expired (14 days). Generation runs on the
+# CPU, one thread, no GPU. Notes: docs/ci-and-workflows.md and docs/midman-inference.md.
+
+name: midman-ai Generate
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: 'Id of the Train run whose model to use (the number at the end of its address)'
+        type: string
+        required: true
+      prompt:
+        description: 'The text to continue; write \n for a new line. Empty: the model starts from <|endoftext|> and writes what it likes'
+        type: string
+        default: 'fn main() {'
+      max_new:
+        description: 'Most tokens to write (1 to 4096)'
+        type: string
+        default: '200'
+      temperature:
+        description: 'Randomness: 0 always takes the likeliest token, 0.8 is a common choice, higher is wilder'
+        type: string
+        default: '0.8'
+      top_k:
+        description: 'Only the k likeliest tokens are considered (0 = all)'
+        type: string
+        default: '40'
+      top_p:
+        description: 'Only the likeliest tokens whose chances add up to this are considered (above 0, at most 1)'
+        type: string
+        default: '0.95'
+      repetition_penalty:
+        description: 'Above 1 makes tokens of the last 64 less likely (1 = off); try 1.1 if the text loops'
+        type: string
+        default: '1.0'
+      seed:
+        description: 'Seed of the random choices; the same seed and settings give the same text'
+        type: string
+        default: '1'
+      samples:
+        description: 'How many texts to write, with seeds seed, seed+1, ... (1 to 20)'
+        type: string
+        default: '1'
+      preset:
+        description: 'Shape of the model: auto works it out from the file, which succeeds for any preset'
+        type: choice
+        default: auto
+        options:
+          - auto
+          - smoke
+          - tiny
+          - mini
+          - small
+          - base
+          - medium
+          - large
+
+# actions: read is for downloading the artifact of another run.
+permissions:
+  contents: read
+  actions: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  generate:
+    name: write text with a trained model
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      RUN_ID: ${{ inputs.run_id }}
+      PROMPT: ${{ inputs.prompt }}
+      MAX_NEW: ${{ inputs.max_new }}
+      TEMPERATURE: ${{ inputs.temperature }}
+      TOP_K: ${{ inputs.top_k }}
+      TOP_P: ${{ inputs.top_p }}
+      REPETITION_PENALTY: ${{ inputs.repetition_penalty }}
+      SEED: ${{ inputs.seed }}
+      SAMPLES: ${{ inputs.samples }}
+      PRESET: ${{ inputs.preset }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Check the settings
+        run: |
+          set -eu
+          whole() {
+            case "$2" in
+              ''|*[!0-9]*)
+                echo "::error title=midman-ai Generate::$1 is '$2', not a whole number"
+                exit 1
+                ;;
+            esac
+          }
+          whole run_id "$RUN_ID"
+          whole max_new "$MAX_NEW"
+          whole samples "$SAMPLES"
+          whole seed "$SEED"
+          whole top_k "$TOP_K"
+          if [ "$MAX_NEW" -lt 1 ] || [ "$MAX_NEW" -gt 4096 ]; then
+            echo "::error title=midman-ai Generate::max_new is $MAX_NEW, not from 1 to 4096"
+            exit 1
+          fi
+          if [ "$SAMPLES" -lt 1 ] || [ "$SAMPLES" -gt 20 ]; then
+            echo "::error title=midman-ai Generate::samples is $SAMPLES, not from 1 to 20"
+            exit 1
+          fi
+
+      - name: Script self-tests
+        run: python3 -m unittest discover -s scripts -p 'test_*.py'
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Toolchain info
+        run: |
+          set -eu
+          rustc --version
+          cargo --version
+          grep -m1 'model name' /proc/cpuinfo || true
+          nproc
+
+      - name: Cache cargo registry
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-registry-midman-generate-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            cargo-registry-midman-generate-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Fetch the Train run
+        id: model
+        uses: actions/download-artifact@v7
+        with:
+          name: train-run-${{ inputs.run_id }}
+          run-id: ${{ inputs.run_id }}
+          github-token: ${{ github.token }}
+          path: train-run
+
+      - name: Find the model and the vocabulary
+        id: files
+        run: |
+          set -eu
+          # The artifact mixes files of run-out/ with files of the top level; look for them
+          # instead of trusting a path, and say what it holds if one is missing.
+          weights=$(find train-run -name weights.safetensors | head -n 1)
+          if [ -z "$weights" ]; then
+            weights=$(find train-run -name state.safetensors | head -n 1)
+            if [ -n "$weights" ]; then
+              echo "The run has no weights.safetensors (it did not finish); using its state file, which holds the weights as they were at its last save."
+            fi
+          fi
+          tokenizer=$(find train-run -name tokenizer.txt | head -n 1)
+          if [ -z "$weights" ] || [ -z "$tokenizer" ]; then
+            echo "::error title=midman-ai Generate::the artifact of run $RUN_ID lacks the weights or the vocabulary; it holds:"
+            find train-run -type f
+            exit 1
+          fi
+          echo "weights=$weights" >> "$GITHUB_OUTPUT"
+          echo "tokenizer=$tokenizer" >> "$GITHUB_OUTPUT"
+          ls -l "$weights" "$tokenizer"
+
+      - name: Write text
+        id: generate
+        env:
+          WEIGHTS: ${{ steps.files.outputs.weights }}
+          TOKENIZER: ${{ steps.files.outputs.tokenizer }}
+        run: |
+          set -eu
+          # The prompt may contain \n for a new line; the form field has one line.
+          prompt=$(printf '%b' "$PROMPT")
+          args=(--weights "$WEIGHTS" --tokenizer "$TOKENIZER"
+                --max-new "$MAX_NEW" --temperature "$TEMPERATURE" --top-k "$TOP_K"
+                --top-p "$TOP_P" --repetition-penalty "$REPETITION_PENALTY"
+                --seed "$SEED" --samples "$SAMPLES")
+          if [ -n "$prompt" ]; then
+            args+=(--prompt "$prompt")
+          fi
+          if [ "$PRESET" != auto ]; then
+            args+=(--preset "$PRESET")
+          fi
+          status=0
+          cargo run -q --release --locked -p midman-inference --example generate -- \
+            "${args[@]}" > generated.txt 2> generate-log.txt || status=$?
+          cat generate-log.txt
+          echo "--- text ---"
+          cat generated.txt
+          exit "$status"
+
+      - name: Summary
+        if: always() && steps.generate.outcome == 'success'
+        run: |
+          python3 scripts/generate_summary.py \
+            --text generated.txt --log generate-log.txt --run-id "$RUN_ID" \
+            --settings "preset $PRESET, max_new $MAX_NEW, temperature $TEMPERATURE, top_k $TOP_K, top_p $TOP_P, repetition_penalty $REPETITION_PENALTY, seed $SEED, samples $SAMPLES" \
+            --out "$GITHUB_STEP_SUMMARY"
+
+      - name: Say what happened
+        if: always() && steps.generate.outcome != 'success'
+        run: |
+          {
+            echo "## midman-ai Generate"
+            echo ""
+            echo "The model could not write text (run $RUN_ID). The log:"
+            echo ""
+            echo '```text'
+            cat generate-log.txt 2>/dev/null || echo "(no log: the artifact of the run could not be fetched; is the run id right, and has the artifact expired?)"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the text
+        if: always() && steps.generate.outcome != 'skipped'
+        uses: actions/upload-artifact@v7
+        with:
+          name: generate-${{ github.run_id }}
+          path: |
+            generated.txt
+            generate-log.txt
+          retention-days: 14
+          if-no-files-found: warn
