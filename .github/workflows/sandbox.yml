@@ -1,0 +1,184 @@
+# .github/workflows/sandbox.yml
+#
+# midman-ai sandbox: finds out whether the bubblewrap backend of midman-sandbox works on a
+# GitHub runner, and runs the whole test suite of the crate there with bubblewrap required.
+#
+# Why it exists: the isolation was tested where the kernel allowed it (as root, with bubblewrap
+# installed). A runner has neither bubblewrap nor, on Ubuntu 24.04, permission for an ordinary
+# user to make a user namespace (AppArmor restricts it). This workflow installs bubblewrap, looks
+# at what the kernel says, optionally lifts the restriction, and runs the tests; its summary
+# says which of the three failed if it does.
+#
+# What it does, in order:
+#   1. installs bubblewrap and prints what the machine is;
+#   2. tries a minimal sandbox and records whether it works;
+#   3. if not, and the input says so, lifts kernel.apparmor_restrict_unprivileged_userns and
+#      tries again;
+#   4. runs `cargo test -p midman-sandbox` with MIDMAN_REQUIRE_BWRAP set (unless the input says
+#      not), so a test that cannot get a sandbox fails instead of skipping;
+#   5. writes the summary and uploads the log.
+#
+# Notes: docs/ci-and-workflows.md and docs/midman-sandbox.md.
+
+name: midman-ai Sandbox
+
+on:
+  workflow_dispatch:
+    inputs:
+      lift_userns_restriction:
+        description: 'If a first try fails, lift the Ubuntu 24.04 restriction on user namespaces (sudo sysctl) and try again'
+        type: boolean
+        default: true
+      require_bwrap:
+        description: 'Fail the tests that need bubblewrap instead of skipping them when it does not work'
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  sandbox:
+    name: bubblewrap on a runner
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      LIFT: ${{ inputs.lift_userns_restriction }}
+      REQUIRE: ${{ inputs.require_bwrap }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo registry
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-registry-midman-sandbox-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            cargo-registry-midman-sandbox-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Install bubblewrap and look at the machine
+        run: |
+          set -eu
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq bubblewrap
+          {
+            echo "kernel: $(uname -r)"
+            echo "user: $(id)"
+            grep -m1 PRETTY_NAME /etc/os-release || true
+            bwrap --version
+            ls -l /usr/bin/prlimit /usr/bin/bwrap
+            echo "unprivileged_userns_clone: $(cat /proc/sys/kernel/unprivileged_userns_clone 2>/dev/null || echo absent)"
+            echo "max_user_namespaces: $(cat /proc/sys/user/max_user_namespaces 2>/dev/null || echo absent)"
+            echo "apparmor_restrict_unprivileged_userns: $(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null || echo absent)"
+          } | tee machine.txt
+
+      - name: Try a minimal sandbox
+        id: first
+        run: |
+          set +e
+          bwrap --unshare-all --die-with-parent --cap-drop ALL \
+            --ro-bind /usr /usr --symlink usr/bin /bin --symlink usr/lib /lib --symlink usr/lib64 /lib64 \
+            --proc /proc --dev /dev -- /usr/bin/true 2> first-error.txt
+          status=$?
+          cat first-error.txt
+          echo "status=$status"
+          if [ "$status" -eq 0 ]; then
+            echo "works=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "works=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Lift the restriction on user namespaces and try again
+        id: second
+        if: steps.first.outputs.works == 'false' && env.LIFT == 'true'
+        run: |
+          set +e
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          bwrap --unshare-all --die-with-parent --cap-drop ALL \
+            --ro-bind /usr /usr --symlink usr/bin /bin --symlink usr/lib /lib --symlink usr/lib64 /lib64 \
+            --proc /proc --dev /dev -- /usr/bin/true 2> second-error.txt
+          status=$?
+          cat second-error.txt
+          echo "status=$status"
+          if [ "$status" -eq 0 ]; then
+            echo "works=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "works=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Run the tests of midman-sandbox
+        id: tests
+        run: |
+          set -euo pipefail
+          if [ "$REQUIRE" = true ]; then
+            export MIDMAN_REQUIRE_BWRAP=1
+          fi
+          cargo test -p midman-sandbox --locked --no-fail-fast 2>&1 | tee test.log
+
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "## midman-ai Sandbox"
+            echo ""
+            echo "| Step | Result |"
+            echo "|---|---|"
+            echo "| first try of a minimal bubblewrap sandbox | ${{ steps.first.outputs.works == 'true' && 'works' || 'did not work' }} |"
+            echo "| second try after lifting the restriction | ${{ steps.second.outcome == 'skipped' && 'not needed or not asked for' || (steps.second.outputs.works == 'true' && 'works' || 'did not work') }} |"
+            echo "| tests of midman-sandbox | ${{ steps.tests.outcome }} |"
+            echo ""
+            echo "### The machine"
+            echo ""
+            echo '```text'
+            cat machine.txt 2>/dev/null || echo "(not read)"
+            echo '```'
+            if [ -s first-error.txt ]; then
+              echo ""
+              echo "### What bubblewrap said the first time"
+              echo ""
+              echo '```text'
+              cat first-error.txt
+              echo '```'
+            fi
+            if [ -s second-error.txt ]; then
+              echo ""
+              echo "### What bubblewrap said the second time"
+              echo ""
+              echo '```text'
+              cat second-error.txt
+              echo '```'
+            fi
+            echo ""
+            echo "### Test results"
+            echo ""
+            echo '```text'
+            grep -E "^test result|^     Running|^   Doc-tests|FAILED|panicked|skipped" test.log 2>/dev/null | head -60 || echo "(no test log)"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the log
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: sandbox-${{ github.run_id }}
+          path: |
+            machine.txt
+            first-error.txt
+            second-error.txt
+            test.log
+          retention-days: 14
+          if-no-files-found: ignore
