@@ -28,7 +28,8 @@ Status as of 2026-10-31. Working means it has code, tests and a document in `doc
 | `midman-training` | The training loop: steps, held-out loss, a state that can be saved and resumed | 🟡 In progress (one thread; no gradient accumulation) |
 | `midman-inference` | Text generation from a trained checkpoint: key/value-cache decoding, sampling (temperature, top-k, top-p, repetition penalty), streaming text, a `generate` example and the Generate workflow | 🟢 Working (one thread; no batching) |
 | `midman-quant` | Quantization | 🔵 Planned |
-| `midman-agent`, `midman-tools`, `midman-sandbox` | Agent runtime, tools, restricted execution | 🔵 Planned |
+| `midman-sandbox` | Runs a command under a policy and limits and records what happened; a plain supervised backend and a `bwrap` backend with a minimal root, no network and a process namespace of its own (Linux) | 🟢 Working (Linux; tested here, not yet on a GitHub runner) |
+| `midman-agent`, `midman-tools` | Agent runtime, tools | 🔵 Planned |
 | `midman-ubel`, `midman-game` | Ubel Stratum and game-engine integration | 🔵 Planned |
 | `apps/midman-cli`, `apps/midman-server`, `apps/midman-trainer` | Command line, server, trainer | 🔵 Planned |
 
@@ -49,6 +50,7 @@ midman-data          (uses foundation, tokenizer)
 midman-training      (uses foundation, tensor, nn, model, model-config, optim, checkpoint, data)
 midman-api           (uses foundation, model, model-config, nn, optim, tensor)
 midman-inference     (uses foundation, model-config, checkpoint)
+midman-sandbox       (uses foundation)
 ```
 
 `midman-api` is also what the website runs in the browser.
@@ -122,7 +124,7 @@ One model, the Tiny preset, has been trained: 2,000 steps of 8 x 256 tokens (4.1
 
 ## Continuous integration
 
-Eleven GitHub Actions workflows, all started by hand (`workflow_dispatch`):
+Twelve GitHub Actions workflows, all started by hand (`workflow_dispatch`):
 
 | Workflow | What it does |
 |---|---|
@@ -134,7 +136,8 @@ Eleven GitHub Actions workflows, all started by hand (`workflow_dispatch`):
 | `data-smoke.yml` | The data pipeline must give byte-identical shards and batches on every platform |
 | `ingest.yml` | Check the manifest against the license policy, fetch the sources and measure them, or propose a new manifest |
 | `train.yml` | Build a corpus sample, train the vocabulary and the model within a time budget, write the losses to the summary, and continue a stopped run |
-| `generate.yml` | Write text with the model of a Train run (its id is the input) and show it in the job summary |
+| `generate.yml` | Write text with the model of a Train run (its id or number, or `latest`) and show it in the job summary |
+| `sandbox.yml` | Install bubblewrap, find out whether the sandbox of `midman-sandbox` works on a runner, and run its tests there with bubblewrap required |
 | `midman-api-ffi.yml` | Test the C ABI from C and C++ |
 | `deploy-site.yml` | Build the website and deploy it to Cloudflare Pages |
 
