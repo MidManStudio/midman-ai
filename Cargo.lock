@@ -424,6 +424,11 @@ dependencies = [
 [[package]]
 name = "midman-tools"
 version = "0.0.1"
+dependencies = [
+ "midman-foundation",
+ "midman-sandbox",
+ "midman-tokenizer",
+]
 
 [[package]]
 name = "midman-trainer"

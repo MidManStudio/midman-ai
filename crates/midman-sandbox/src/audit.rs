@@ -47,6 +47,9 @@ pub enum EventKind {
     Denied(String),
     /// The scratch directory was created at this path (as the supervisor sees it).
     ScratchCreated(String),
+    /// The command runs in this workspace (as the supervisor sees its path), which was made
+    /// before and is not removed.
+    WorkspaceUsed(String),
     /// The process was started with this process id.
     Spawned(u32),
     /// A stream passed the output limit.

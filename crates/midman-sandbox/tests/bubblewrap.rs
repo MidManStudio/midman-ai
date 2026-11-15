@@ -12,7 +12,7 @@
 mod common;
 
 use common::{entries, gone, limits, scratch_root, sh};
-use midman_sandbox::{Backend, Finish, Limits, Network, Policy, Sandbox, Spec, Stream};
+use midman_sandbox::{Backend, Finish, Limits, Network, Policy, Sandbox, Spec, Stream, Workspace};
 use std::collections::BTreeSet;
 use std::net::TcpListener;
 use std::time::{Duration, Instant};
@@ -286,4 +286,43 @@ fn the_process_that_was_started_is_waited_for_so_no_zombie_is_left() {
             "process {pid} is a zombie"
         );
     }
+}
+
+#[test]
+fn a_workspace_is_work_inside_the_sandbox_and_keeps_what_commands_write() {
+    let root = scratch_root("bw-ws");
+    let Some(sandbox) = bubblewrap(Policy::new(&["sh", "cat"]), limits(10_000)) else { return };
+    let sandbox = sandbox.with_scratch_root(&root).unwrap();
+    let ws = Workspace::create(&root).unwrap();
+    let first = sandbox
+        .run_in(&sh("pwd; echo one > a.txt; mkdir sub; echo deep > sub/f", &[]), &ws)
+        .unwrap();
+    assert_eq!(first.stdout_text(), "/work\n");
+    let second = sandbox.run_in(&Spec::new("cat", &["a.txt", "sub/f"]), &ws).unwrap();
+    assert_eq!(second.stdout_text(), "one\ndeep\n");
+    assert_eq!(ws.read_file("a.txt", 100).unwrap(), b"one\n");
+    // The files of a spec arrive in /work.
+    let mut spec = Spec::new("cat", &["given.txt"]);
+    spec.files = vec![("given.txt".into(), b"given\n".to_vec())];
+    assert_eq!(sandbox.run_in(&spec, &ws).unwrap().stdout_text(), "given\n");
+    assert_eq!(entries(&root), 1);
+}
+
+#[test]
+fn a_link_made_inside_the_sandbox_does_not_lead_the_supervisor_out() {
+    let root = scratch_root("bw-ws-link");
+    let outside = scratch_root("bw-ws-link-outside");
+    std::fs::write(outside.join("secret.txt"), "host-only").unwrap();
+    let Some(sandbox) = bubblewrap(Policy::new(&["sh"]), limits(10_000)) else { return };
+    let sandbox = sandbox.with_scratch_root(&root).unwrap();
+    let ws = Workspace::create(&root).unwrap();
+    // The host path does not exist inside the sandbox, but a link to it can still be made, and
+    // is there afterwards for the supervisor to meet.
+    let script = format!("ln -s {0} out; ln -s {0}/secret.txt secret-link", outside.display());
+    let out = sandbox.run_in(&sh(&script, &[]), &ws).unwrap();
+    assert!(out.success(), "{out:?}");
+    assert!(ws.read_file("secret-link", 100).is_err());
+    assert!(ws.read_file("out/secret.txt", 100).is_err());
+    assert!(ws.write_file("out/new.txt", b"x").is_err());
+    assert!(!outside.join("new.txt").exists());
 }

@@ -34,8 +34,10 @@ mod limits;
 mod policy;
 mod run;
 mod scratch;
+mod workspace;
 
 pub use audit::{Event, EventKind, Finish, Stream};
 pub use limits::Limits;
 pub use policy::{Backend, Network, Policy};
 pub use run::{Outcome, Sandbox, Spec};
+pub use workspace::{Entry, EntryKind, Workspace};

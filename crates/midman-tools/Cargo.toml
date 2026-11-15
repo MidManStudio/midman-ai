@@ -12,4 +12,10 @@ name       = "midman_tools"
 crate-type = ["lib"]
 
 [dependencies]
-# Intentionally empty. The crate dependency graph is not settled yet.
+midman-foundation = { path = "../midman-foundation" }
+midman-sandbox    = { path = "../midman-sandbox" }
+
+[dev-dependencies]
+# The terminal-session tokens are compared with the tokenizer's, and a rendered session is
+# encoded with it.
+midman-tokenizer = { path = "../midman-tokenizer" }

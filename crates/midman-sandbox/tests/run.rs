@@ -10,7 +10,9 @@ mod common;
 use common::{
     entries, gone, is_dead, kinds, limits, pids_in, plain, processes_with, scratch_root, sh,
 };
-use midman_sandbox::{Backend, EventKind, Finish, Limits, Network, Policy, Sandbox, Spec, Stream};
+use midman_sandbox::{
+    Backend, EventKind, Finish, Limits, Network, Policy, Sandbox, Spec, Stream, Workspace,
+};
 use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
@@ -448,4 +450,105 @@ fn the_sandbox_reports_what_it_was_made_with() {
     assert_eq!(sandbox.backend(), Backend::Plain);
     assert_eq!(sandbox.limits().wall_time, Duration::from_millis(1234));
     assert_eq!(sandbox.policy().allowed_programs, vec!["sh", "cat"]);
+}
+
+#[test]
+fn a_workspace_keeps_what_commands_write_and_is_not_removed() {
+    let root = scratch_root("ws-keep");
+    let sandbox = plain(&["sh"], limits(10_000)).with_scratch_root(&root).unwrap();
+    let ws = Workspace::create(&root).unwrap();
+    let first = sandbox.run_in(&sh("echo one > a.txt; pwd", &[]), &ws).unwrap();
+    assert!(first.success(), "{first:?}");
+    assert_eq!(
+        first.stdout_text().trim(),
+        ws.path().to_str().unwrap(),
+        "the command works in the workspace"
+    );
+    let second = sandbox
+        .run_in(&sh("cat a.txt; echo two >> a.txt; mkdir -p d; echo deep > d/f", &[]), &ws)
+        .unwrap();
+    assert_eq!(second.stdout_text(), "one\n");
+    // What the commands wrote is there for the caller, and the workspace is still there.
+    assert_eq!(ws.read_file("a.txt", 100).unwrap(), b"one\ntwo\n");
+    assert_eq!(ws.read_file("d/f", 100).unwrap(), b"deep\n");
+    assert_eq!(kinds(&second), vec!["WorkspaceUsed", "Spawned", "GroupKilled", "Ended"]);
+    assert_eq!(
+        entries(&root),
+        1,
+        "only the workspace is in the root: no scratch directory was made or left"
+    );
+    drop(ws);
+    assert_eq!(entries(&root), 0, "dropping the workspace removes it");
+}
+
+#[test]
+fn the_files_of_a_spec_go_into_the_workspace_and_stay() {
+    let root = scratch_root("ws-files");
+    let sandbox = plain(&["cat"], limits(10_000)).with_scratch_root(&root).unwrap();
+    let ws = Workspace::create(&root).unwrap();
+    let mut spec = Spec::new("cat", &["in/a.txt"]);
+    spec.files = vec![("in/a.txt".into(), b"from the spec\n".to_vec())];
+    assert_eq!(sandbox.run_in(&spec, &ws).unwrap().stdout_text(), "from the spec\n");
+    assert_eq!(ws.read_file("in/a.txt", 100).unwrap(), b"from the spec\n");
+    // A later command with no files still sees it.
+    assert_eq!(
+        sandbox.run_in(&Spec::new("cat", &["in/a.txt"]), &ws).unwrap().stdout_text(),
+        "from the spec\n"
+    );
+}
+
+#[test]
+fn two_workspaces_share_nothing() {
+    let root = scratch_root("ws-two");
+    let sandbox = plain(&["sh"], limits(10_000)).with_scratch_root(&root).unwrap();
+    let (a, b) = (Workspace::create(&root).unwrap(), Workspace::create(&root).unwrap());
+    sandbox.run_in(&sh("echo in-a > f", &[]), &a).unwrap();
+    let out = sandbox.run_in(&sh("ls", &[]), &b).unwrap();
+    assert_eq!(out.stdout_text(), "");
+    assert_ne!(a.path(), b.path());
+}
+
+#[test]
+fn a_link_left_by_a_command_is_not_followed_by_the_supervisor() {
+    let root = scratch_root("ws-link");
+    let outside = scratch_root("ws-link-outside");
+    std::fs::write(outside.join("secret.txt"), "host-only").unwrap();
+    let sandbox = plain(&["sh"], limits(10_000)).with_scratch_root(&root).unwrap();
+    let ws = Workspace::create(&root).unwrap();
+    // The plain backend cannot stop the command from making the links; that is the point.
+    let out = sandbox
+        .run_in(
+            &sh(
+                "ln -s \"$1\" out; ln -s \"$1/secret.txt\" secret-link",
+                &[outside.to_str().unwrap()],
+            ),
+            &ws,
+        )
+        .unwrap();
+    assert!(out.success(), "{out:?}");
+    // The caller cannot be led through them, to read or to write.
+    assert!(ws.read_file("secret-link", 100).is_err());
+    assert!(ws.read_file("out/secret.txt", 100).is_err());
+    assert!(ws.write_file("out/new.txt", b"x").is_err());
+    assert!(ws.list("out", 10).is_err());
+    // Nor can the files of the next command.
+    let mut next = Spec::new("sh", &["-c", "true"]);
+    next.files = vec![("out/planted.txt".into(), b"x".to_vec())];
+    let err = sandbox.run_in(&next, &ws).unwrap_err().to_string();
+    assert!(err.contains("passes through a link"), "{err}");
+    assert!(!outside.join("planted.txt").exists() && !outside.join("new.txt").exists());
+    assert_eq!(std::fs::read(outside.join("secret.txt")).unwrap(), b"host-only");
+}
+
+#[test]
+fn a_refused_command_in_a_workspace_changes_nothing() {
+    let root = scratch_root("ws-denied");
+    let sandbox = plain(&["sh"], limits(10_000)).with_scratch_root(&root).unwrap();
+    let ws = Workspace::create(&root).unwrap();
+    let mut spec = Spec::new("rm", &["-rf", "."]);
+    spec.files = vec![("planted.txt".into(), b"x".to_vec())];
+    let out = sandbox.run_in(&spec, &ws).unwrap();
+    assert!(matches!(out.finish, Finish::Denied(_)));
+    assert_eq!(kinds(&out), vec!["Denied"]);
+    assert_eq!(ws.list(".", 10).unwrap().0.len(), 0, "a file of a refused command was written");
 }

@@ -9,6 +9,7 @@ use crate::command::{bwrap_command, effective_env, plain_command, Tools};
 use crate::limits::Limits;
 use crate::policy::{check, Backend, Network, Policy};
 use crate::scratch::Scratch;
+use crate::workspace::Workspace;
 use midman_foundation::{Error, Result};
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
@@ -232,7 +233,7 @@ impl Sandbox {
         )))
     }
 
-    /// Runs a command and says what happened.
+    /// Runs a command in a scratch directory of its own and says what happened.
     ///
     /// A command the policy refuses is not an error but an [`Outcome`] with
     /// [`Finish::Denied`], so that code that runs many commands handles it like any other
@@ -244,6 +245,27 @@ impl Sandbox {
     /// cannot be started: things that say the machine is not as expected, not what the command
     /// did.
     pub fn run(&self, spec: &Spec) -> Result<Outcome> {
+        self.execute(spec, None)
+    }
+
+    /// Runs a command in a [`Workspace`], which was made before and stays afterwards, so that
+    /// what one command writes is there for the next and for the caller to read. In every other
+    /// respect it is [`Sandbox::run`]: the files of the spec are written into the workspace
+    /// first (by the checked operations of `Workspace`, which do not follow links) and the
+    /// command's working directory is the workspace (`/work` inside bubblewrap).
+    ///
+    /// Run one command at a time in a workspace, and do not use its file operations while one
+    /// runs.
+    ///
+    /// # Errors
+    ///
+    /// As [`Sandbox::run`], and if a file of the spec cannot be written into the workspace (a
+    /// path that passes through a link that an earlier command made, for one).
+    pub fn run_in(&self, spec: &Spec, workspace: &Workspace) -> Result<Outcome> {
+        self.execute(spec, Some(workspace))
+    }
+
+    fn execute(&self, spec: &Spec, workspace: Option<&Workspace>) -> Result<Outcome> {
         let mut log = Log { started: Instant::now(), events: Vec::new() };
         if let Err(reason) = check(&self.policy, spec) {
             log.push(EventKind::Denied(reason.clone()));
@@ -256,14 +278,30 @@ impl Sandbox {
             });
         }
 
-        let mut scratch = Scratch::create(&self.scratch_root)
-            .map_err(|e| io_error("creating the scratch directory", &e))?;
-        log.push(EventKind::ScratchCreated(scratch.path().display().to_string()));
-        scratch
-            .write_files(&spec.files)
-            .map_err(|e| io_error("writing the files of the command", &e))?;
+        // A directory made for this command and removed after it, or the caller's workspace.
+        let mut fresh: Option<Scratch> = None;
+        let dir: PathBuf = match workspace {
+            Some(ws) => {
+                log.push(EventKind::WorkspaceUsed(ws.path().display().to_string()));
+                for (relative, data) in &spec.files {
+                    ws.write_file(relative, data)?;
+                }
+                ws.path().to_path_buf()
+            }
+            None => {
+                let scratch = Scratch::create(&self.scratch_root)
+                    .map_err(|e| io_error("creating the scratch directory", &e))?;
+                log.push(EventKind::ScratchCreated(scratch.path().display().to_string()));
+                scratch
+                    .write_files(&spec.files)
+                    .map_err(|e| io_error("writing the files of the command", &e))?;
+                let path = scratch.path().to_path_buf();
+                fresh = Some(scratch);
+                path
+            }
+        };
 
-        let mut command = self.build(spec, scratch.path());
+        let mut command = self.build(spec, &dir);
         command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
         let mut child =
             command.spawn().map_err(|e| Error::Io(format!("starting the command: {e}")))?;
@@ -272,9 +310,11 @@ impl Sandbox {
         let (finish, stdout, stderr) = self.supervise(&mut child, spec, &mut log);
 
         log.push(EventKind::Ended(finish.clone()));
-        match scratch.remove() {
-            Ok(()) => log.push(EventKind::ScratchRemoved),
-            Err(e) => return Err(io_error("removing the scratch directory", &e)),
+        if let Some(mut scratch) = fresh {
+            match scratch.remove() {
+                Ok(()) => log.push(EventKind::ScratchRemoved),
+                Err(e) => return Err(io_error("removing the scratch directory", &e)),
+            }
         }
         Ok(Outcome { finish, stdout, stderr, wall: log.started.elapsed(), events: log.events })
     }
