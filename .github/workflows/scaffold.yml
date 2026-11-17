@@ -1,0 +1,144 @@
+# .github/workflows/scaffold.yml
+#
+# midman-ai scaffold: runs the tests of midman-tools on a GitHub runner with everything they can
+# use: bubblewrap, `git`, and a checkout of mdix-scaffold with its Python package, so the tool
+# `scaffold` runs the real scripts in the real sandbox and the tool `apply_patch` is compared
+# with the `git` of the runner.
+#
+# What it does, in order:
+#   1. checks out this repository and a public mdix-scaffold next to it;
+#   2. installs bubblewrap, and (if asked) lifts the Ubuntu 24.04 restriction on user namespaces;
+#   3. installs the Python package midmanstudio-mdix into a directory of its own;
+#   4. runs `cargo test -p midman-tools` with the three MIDMAN_REQUIRE_* variables set, so a
+#      test that cannot get what it needs fails instead of skipping;
+#   5. writes the summary and uploads the log.
+#
+# Notes: docs/ci-and-workflows.md and docs/midman-tools.md (section "scaffold.rs").
+
+name: midman-ai Scaffold
+
+on:
+  workflow_dispatch:
+    inputs:
+      scaffold_repository:
+        description: 'The mdix-scaffold repository to check out (owner/name; it must be public)'
+        type: string
+        default: 'Mid-D-Man/mdix-scaffold'
+      scaffold_ref:
+        description: 'Branch, tag or commit of mdix-scaffold (empty: its default branch)'
+        type: string
+        default: ''
+      lift_userns_restriction:
+        description: 'Lift the Ubuntu 24.04 restriction on user namespaces (sudo sysctl) before the tests'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  scaffold:
+    name: midman-tools with mdix-scaffold
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      LIFT: ${{ inputs.lift_userns_restriction }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Checkout mdix-scaffold
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ inputs.scaffold_repository }}
+          ref: ${{ inputs.scaffold_ref }}
+          path: mdix-scaffold
+          persist-credentials: false
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo registry
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-registry-midman-scaffold-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            cargo-registry-midman-scaffold-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Install bubblewrap
+        run: |
+          set -eu
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq bubblewrap
+          if [ "$LIFT" = true ]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+          bwrap --version
+
+      - name: Install the Python package of mdix
+        run: |
+          set -eu
+          python3 --version
+          python3 -m pip install --target "$RUNNER_TEMP/mdix-deps" midmanstudio-mdix 2>&1 | tail -3
+          PYTHONPATH="$RUNNER_TEMP/mdix-deps" python3 -c "import midmanstudio.mdix; print('midmanstudio.mdix imports')"
+          git -C mdix-scaffold log --oneline -1 | tee scaffold-revision.txt
+          git --version | tee git-version.txt
+
+      - name: Run the tests of midman-tools
+        id: tests
+        env:
+          MDIX_SCAFFOLD_DIR: ${{ github.workspace }}/mdix-scaffold
+          MDIX_DEPS_DIR: ${{ runner.temp }}/mdix-deps
+          MIDMAN_REQUIRE_SCAFFOLD: '1'
+          MIDMAN_REQUIRE_BWRAP: '1'
+          MIDMAN_REQUIRE_GIT: '1'
+        run: |
+          set -euo pipefail
+          cargo test -p midman-tools --locked --no-fail-fast 2>&1 | tee test.log
+
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "## midman-ai Scaffold"
+            echo ""
+            echo "| Step | Result |"
+            echo "|---|---|"
+            echo "| tests of midman-tools | ${{ steps.tests.outcome }} |"
+            echo ""
+            echo "### What was used"
+            echo ""
+            echo '```text'
+            echo "mdix-scaffold: $(cat scaffold-revision.txt 2>/dev/null || echo '(not read)')"
+            cat git-version.txt 2>/dev/null || echo 'git: (not read)'
+            echo '```'
+            echo ""
+            echo "### Test results"
+            echo ""
+            echo '```text'
+            grep -E "^test result|^     Running|^   Doc-tests|FAILED|panicked|skipped" test.log 2>/dev/null | head -80 || echo "(no test log)"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the log
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: scaffold-${{ github.run_id }}
+          path: |
+            test.log
+            scaffold-revision.txt
+            git-version.txt
+          retention-days: 14
+          if-no-files-found: ignore
