@@ -29,7 +29,7 @@ Status as of 2026-10-31. Working means it has code, tests and a document in `doc
 | `midman-inference` | Text generation from a trained checkpoint: key/value-cache decoding, sampling (temperature, top-k, top-p, repetition penalty), streaming text, a `generate` example and the Generate workflow | 🟢 Working (one thread; no batching) |
 | `midman-quant` | Quantization | 🔵 Planned |
 | `midman-sandbox` | Runs a command under a policy and limits and records what happened; a plain supervised backend and a `bwrap` backend with a minimal root, no network and a process namespace of its own (Linux) | 🟢 Working (Linux; tested here and on a GitHub runner) |
-| `midman-tools` | The tools an agent may call: a strict JSON reader, checked schemas, a registry that dispatches calls, and a shell and four file tools that work in a sandbox workspace; terminal sessions as training text | 🟢 Working (Linux; no agent loop yet) |
+| `midman-tools` | The tools an agent may call: a strict JSON reader, checked schemas, a registry that dispatches calls, and a shell, four file tools and a patch tool (`git apply` placement) that work in a sandbox workspace; terminal sessions as training text | 🟢 Working (Linux; no agent loop yet) |
 | `midman-agent` | Agent runtime | 🔵 Planned |
 | `midman-ubel`, `midman-game` | Ubel Stratum and game-engine integration | 🔵 Planned |
 | `apps/midman-cli`, `apps/midman-server`, `apps/midman-trainer` | Command line, server, trainer | 🔵 Planned |
