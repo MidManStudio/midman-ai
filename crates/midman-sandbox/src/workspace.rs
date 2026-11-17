@@ -181,6 +181,37 @@ impl Workspace {
         fs::write(&path, data).map_err(|e| io_error("writing", relative, &e))
     }
 
+    /// Removes a regular file, then the directories that this leaves empty (never the workspace
+    /// itself and never a directory that still holds something).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the path is not allowed or passes through a link, the file does not
+    /// exist, or is anything but a regular file (a directory and a link are not removed).
+    pub fn remove_file(&self, relative: &str) -> Result<()> {
+        if relative.is_empty() || relative == "." {
+            return Err(Error::invalid("the workspace itself is not a file"));
+        }
+        let path = self.resolve(relative, false, false)?;
+        let meta = fs::symlink_metadata(&path).map_err(|e| io_error("removing", relative, &e))?;
+        if !meta.file_type().is_file() {
+            return Err(Error::invalid(format!("`{relative}` is not a regular file")));
+        }
+        fs::remove_file(&path).map_err(|e| io_error("removing", relative, &e))?;
+        // Every part above the file is a real directory (`resolve` refused links), so an
+        // `remove_dir` that fails only means the directory is not empty (or not ours to remove):
+        // stop there.
+        let root = self.path();
+        let mut dir = path.parent();
+        while let Some(current) = dir {
+            if current == root || fs::remove_dir(current).is_err() {
+                break;
+            }
+            dir = current.parent();
+        }
+        Ok(())
+    }
+
     /// Reads a regular file that is at most `max_bytes` long.
     ///
     /// # Errors
@@ -461,5 +492,61 @@ mod tests {
         fs::write(ws.path().join(name), b"x").unwrap();
         let (entries, _) = ws.list(".", 10).unwrap();
         assert_eq!(entries[0].name, "bad-\u{FFFD}-name");
+    }
+
+    #[test]
+    fn a_file_is_removed_with_the_directories_it_leaves_empty() {
+        let ws = workspace();
+        ws.write_file("top.txt", b"x").unwrap();
+        ws.write_file("a/b/c/deep.txt", b"x").unwrap();
+        ws.write_file("a/keep.txt", b"x").unwrap();
+        ws.remove_file("top.txt").unwrap();
+        assert_eq!(ws.kind("top.txt").unwrap(), None);
+        assert!(ws.path().is_dir(), "the workspace itself is never removed");
+        ws.remove_file("a/b/c/deep.txt").unwrap();
+        assert_eq!(ws.kind("a/b").unwrap(), None, "empty directories above it go");
+        assert_eq!(ws.kind("a").unwrap(), Some(EntryKind::Dir), "a directory with a file stays");
+        assert_eq!(ws.read_file("a/keep.txt", 10).unwrap(), b"x");
+        // The last file of a workspace leaves the workspace, empty, in place.
+        ws.remove_file("a/keep.txt").unwrap();
+        assert_eq!(ws.list(".", 10).unwrap(), (Vec::new(), false));
+        assert!(ws.path().is_dir());
+    }
+
+    #[test]
+    fn only_regular_files_are_removed_and_links_are_never_followed() {
+        let ws = workspace();
+        let (dir, secret) = outside();
+        ws.write_file("d/f", b"x").unwrap();
+        symlink(&secret, ws.path().join("link.txt")).unwrap();
+        symlink(&dir, ws.path().join("out")).unwrap();
+        for (path, wanted) in [
+            ("d", "not a regular file"),
+            ("link.txt", "passes through a link"),
+            ("out/secret.txt", "passes through a link"),
+            ("missing.txt", "removing"),
+            ("nodir/missing.txt", "no such file or directory"),
+            ("../x", "leaves the scratch directory"),
+            ("", "not a file"),
+            (".", "not a file"),
+        ] {
+            let err = ws.remove_file(path).unwrap_err().to_string();
+            assert!(err.contains(wanted), "{path:?}: {err}");
+        }
+        assert_eq!(fs::read(&secret).unwrap(), b"host-only", "the host file survives");
+        assert_eq!(ws.kind("link.txt").unwrap(), Some(EntryKind::Link), "the link survives");
+        assert_eq!(ws.read_file("d/f", 10).unwrap(), b"x");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_fifo_is_not_a_regular_file_and_is_not_removed() {
+        let ws = workspace();
+        let made =
+            std::process::Command::new("mkfifo").arg(ws.path().join("pipe")).status().unwrap();
+        assert!(made.success());
+        let err = ws.remove_file("pipe").unwrap_err().to_string();
+        assert!(err.contains("not a regular file"), "{err}");
+        assert!(ws.path().join("pipe").exists());
     }
 }

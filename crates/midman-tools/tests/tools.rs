@@ -403,12 +403,17 @@ fn arguments_are_checked_and_the_reply_says_how_to_put_them_right() {
 }
 
 #[test]
-fn the_prompt_shows_all_five_tools_with_their_parameters() {
+fn the_prompt_shows_all_six_tools_with_their_parameters() {
     let r = rig("prompt");
     let text = r.registry.prompt_text();
-    for tool in
-        ["### shell", "### read_file", "### write_file", "### list_dir", "### replace_in_file"]
-    {
+    for tool in [
+        "### shell",
+        "### read_file",
+        "### write_file",
+        "### list_dir",
+        "### replace_in_file",
+        "### apply_patch",
+    ] {
         assert!(text.contains(tool), "missing {tool}");
     }
     assert!(text.contains("- command (string, 1 to 16384 bytes, required)"));
@@ -417,7 +422,7 @@ fn the_prompt_shows_all_five_tools_with_their_parameters() {
     assert!(text.contains("- path (string, at most 4096 bytes, optional, default \".\")"));
     assert_eq!(
         r.registry.names(),
-        vec!["shell", "read_file", "write_file", "list_dir", "replace_in_file"]
+        vec!["shell", "read_file", "write_file", "list_dir", "replace_in_file", "apply_patch"]
     );
 }
 

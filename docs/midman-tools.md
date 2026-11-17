@@ -1,15 +1,16 @@
 # midman-tools
 
 ## Overview
-The tools an agent may call, on top of `midman-sandbox`: a strict JSON reader and writer (a model's call arrives as text), schemas that check a call's arguments and report every problem at once, a registry that takes a call as text, runs the tool and cuts a long result for the model, and five built-in tools: a shell and four file tools. A terminal-session formatter turns commands, outputs and exit statuses into training text with the tokenizer's `<|command|>`, `<|output|>` and `<|exit_status|>` tokens.
+The tools an agent may call, on top of `midman-sandbox`: a strict JSON reader and writer (a model's call arrives as text), schemas that check a call's arguments and report every problem at once, a registry that takes a call as text, runs the tool and cuts a long result for the model, and six built-in tools: a shell, four file tools and a patch tool. A terminal-session formatter turns commands, outputs and exit statuses into training text with the tokenizer's `<|command|>`, `<|output|>` and `<|exit_status|>` tokens.
 
-Status: working on Linux. 75 tests (45 unit, 22 integration tests of the tools, 3 of the terminal text, 4 with bubblewrap, 1 doctest). Tested here, not run on a GitHub runner (the tests need the sandbox crate's requirements; see `docs/midman-sandbox.md`). It has no agent loop yet: nothing decides which tool to call. That is `midman-agent`, and it has no model to drive it that can use tools.
+Status: working on Linux. 132 tests (89 unit, 22 integration tests of the tools, 3 of the terminal text, 4 with bubblewrap, 10 of the patch tool, 3 of the patch tool against `git apply`, 1 doctest). Tested here, not run on a GitHub runner (the tests need the sandbox crate's requirements; see `docs/midman-sandbox.md`). It has no agent loop yet: nothing decides which tool to call. That is `midman-agent`, and it has no model to drive it that can use tools.
 
-Dependencies: `midman-foundation` and `midman-sandbox`. The tests also use `midman-tokenizer`. Everything is the standard library: no JSON crate.
+Dependencies: `midman-foundation` and `midman-sandbox`. The tests also use `midman-tokenizer`, and the patch tests use `git` (a test says "skipped" and passes where `git` is missing, unless `MIDMAN_REQUIRE_GIT` is set). Everything is the standard library: no JSON crate.
 
 What an agent gets from it:
 - `shell`: run a command in the workspace and get the exit status, standard output and standard error. Every call starts a new shell; files stay, variables and the working directory do not.
 - `read_file`, `write_file`, `list_dir`, `replace_in_file`: work on the same workspace directory as the shell, so what a command writes is there for the file tools and the other way round.
+- `apply_patch`: put a patch in unified diff format (what `git diff` writes) on one or more files, all or nothing, in the way `git apply` places it. It makes files and removes them too, and `check_only` says whether a patch would apply without changing anything.
 
 How safe it is is the sandbox's business, and the tools add to it two things. First, the file tools run in the supervisor, outside the sandbox, on a directory that a command has been writing to, so they never follow a link: a command can leave a link to a host file, and a read through it would hand the file to the model. Second, a call is checked before anything runs.
 
@@ -70,7 +71,7 @@ Limits:
 **Tests:** Ten: a registered tool with checked arguments and defaults; an unknown name lists the tools; invalid arguments say every problem and the parameters; nine kinds of text that are not a call; a panicking tool (a message and no message) and the registry still works; a name registered once; a long result cut in the middle and recorded; the prompt; truncation (character boundaries at four widths, the count in the marker, the two thirds and one third); a limit too small for a marker, and the minimum.
 
 ### `builtin.rs`
-**What it does:** The tools `shell`, `read_file`, `write_file`, `list_dir` and `replace_in_file`, and `register_builtin`.
+**What it does:** The tools `shell`, `read_file`, `write_file`, `list_dir` and `replace_in_file`, and `register_builtin`, which adds those five and `apply_patch` (`patch.rs`).
 
 **Decisions:**
 - **`shell`** runs `bash -c <command>` (or `sh`; `bash` is the default, because bash and POSIX `sh` are the dialects of the first work, which is not settled with you) through `Sandbox::run_in` in the workspace. The command is one argument of `-c`: no text of ours is put in a script, so quotes, backticks and `$(...)` in a command are the shell's to read and nobody else's. The result is `exit status: N` and then the standard output and the standard error as two sections (only those with something in them; `(no output)` otherwise). A status over 128 and up to 192 gets a line that says it usually means a signal, and which (a command ended by a signal inside bubblewrap comes back as 128 plus the signal). A timeout, an output flood, a signal and a refusal by the policy each have a status and words of their own, and what was printed before is kept.
@@ -81,6 +82,25 @@ Limits:
 - The file tools use `Workspace`, which refuses a path through a link (see `docs/midman-sandbox.md`, section `workspace.rs`).
 
 **Tests:** Three unit tests in the file (the names of signals, the sections of the output with the newline added only where missing, and each way a command can end with its status and words), and the 22 integration tests of `tests/tools.rs`, which call the tools through the registry.
+
+### `patch.rs`
+**What it does:** Applies a patch in unified diff format to the files of a workspace. `parse` reads the text into a `Patch` (files, each with hunks of context, removed and added lines), `apply` puts it on anything that implements `Files` (look at a path, read, write, remove; `WorkspaceFiles` is the workspace), and `ApplyPatch` is the tool `apply_patch`, with the parameters `patch`, `check_only` and `zero_context`. All of a patch is applied or none of it: every file is worked out in memory first, a problem in any file changes nothing, and the reply lists the problem of every file that has one.
+
+**Decisions:**
+- **`git apply` is the reference, and the tests hold it to that.** A reward in the plan for post-training is `git apply --check`, so a patch that this tool takes and git refuses would make the reward lie. Hunks are therefore placed as `git apply` places them: the search starts at the line the new text starts at (`new_start`), in the file as the hunks before it left it, and looks at that line, then one after, one before, two after, two before, and so on; a hunk that starts at line 0 or 1 is held to the start of the file, and one without a line of context after its last change to the end of the file, with no way out if its lines are elsewhere. `zero_context` is `--unidiff-zero`: it takes those two rules away, for a patch made with `git diff -U0`. When a hunk is refused for those rules, the message says where its lines are and which rule it hit.
+- **Where it is stricter than git, on purpose, and says so.** (1) Git compares bytes, so a last line marked `\ No newline at end of file` matches the start of any longer line, or a line that has a line break, and the whole line is replaced. This tool finds the same place and refuses, naming the line. (2) Hunks must come in the order of the file and must not overlap; git applies a hunk that landed before the one preceding it. (3) A hunk that only adds lines and has no context goes, in git, at the end of the file whatever its header says; here that is refused unless the header says the end or `zero_context` is set. In the differential test a refusal like these is counted separately and may only come with those words.
+- **A miscounted hunk is an error, not a guess.** A hunk is as long as its header says. Fewer lines, more lines or a line that does not start with a space, `-` or `+` is refused with the count the header gave and the line that disagrees; `git apply` would ignore the extra lines. An empty line inside a hunk is an empty context line (the space was lost), and blank lines between hunks and files are skipped.
+- **What is read.** `diff --git` lines and the lines under them (`index`, `new file mode 100644`, `deleted file mode`), plain `--- ` and `+++ ` lines (a name ends at a tab), `/dev/null` for a file that is made or removed, a leading `a/` or `b/` taken off a name once, `\ No newline at end of file` on any line, and the entries `git diff` writes for an empty file, which have no `---` line. Refused with a message that says what to use instead: renames and copies, mode changes and new files with another mode, binary patches, names in quotes, a patch with Windows line endings in its headers, the same file named twice.
+- **Files are lines with a flag.** A line is its text and whether a line feed ends it; a carriage return stays in the text. A file must be UTF-8 (as `replace_in_file` has it) and at most 1 MiB after the patch. Lines cannot be put after a last line that has no line break.
+- **A write that fails puts the files back.** `apply` writes the files one after the other; if one write fails, the files written before it (and the half-written one) are written back from what was read, or removed if they were new, and the problem says whether that worked. The tests inject the failures through the `Files` trait.
+- **Messages are written for the model.** A hunk that does not fit says the nearest place in the file, how many of its lines agree there, and the first line where it does not: the line the hunk expects and the line the file has, with a note where they differ only in spaces, tabs or a carriage return, or in the line break at the end. A patch that is not a patch (`parse` fails) is `InvalidArguments` with the line number and a picture of a patch; one that does not apply is `Failed`.
+- `Workspace::remove_file` (`docs/midman-sandbox.md`) was added for this: it removes a regular file, never follows a link, and removes the directories that this leaves empty, as `git apply` does.
+
+**Benchmarks:** None; a patch is text of up to 256 KiB and a file of up to 1 MiB, and the search for a hunk is a scan.
+
+**Tests:** 44 unit tests in the file (the parts of a patch; the git header lines; made and removed files; the marker for a missing line break; the refusals of text that is not a patch, each with its line number and message; the placement rules one by one with a file in memory: the forward-first order, line 1 and the end, zero context, a hunk out of order and one that touches the one before; the messages; all or nothing; a failed write and a rollback that fails too; the size limit exact; a line number far past the end), the 10 tests of `tests/patch.rs` and the 3 of `tests/patch_git.rs`.
+
+**Tests (mutation):** 46 changes to this file and to `Workspace::remove_file`, one at a time, each followed by the unit tests, the tool tests, the comparison with git (120 cases) and the workspace tests. 38 were caught. 8 survived, and each was a real gap: the clamp of the expected line to the length of the file (without it a header with a huge line number makes the search walk to it: a test runs the search in a thread and gives it 5 seconds), the guard on insertions with no context when `zero_context` is set, the order check off by one line, the exact match of a last line at the end of the file, the choice of the nearest place in a message, `same_but_space` on equal texts, the `zero_context` parameter of the tool, and the kind check of `remove_file` for something that is neither a file nor a directory (a FIFO). A test was added for each and the 8 were run again: **all 46 changes are caught** (none was equivalent).
 
 ### `terminal.rs`
 **What it does:** `Turn` (command, output, exit status), `Turn::from_outcome`, `Turn::render` and `render_session`: `<|command|>` the command `<|output|>` what it printed `<|exit_status|>` the status, turns one after the other with nothing between them.
@@ -101,8 +121,14 @@ Limits:
 ### `tests/terminal.rs`
 **What it does:** The terminal text against the tokenizer: see `terminal.rs`.
 
+### `tests/patch.rs`
+**What it does:** The tool `apply_patch` called through the registry with a real sandbox and workspace, 10 tests: a patch on a file a command wrote, and the command sees the change; `check_only`; a patch that does not fit changes nothing (even the file that would have applied) and says where; text that is not a patch is `InvalidArguments` with a picture of a patch, and the arguments are checked first (empty, too long, a wrong type, an unknown parameter); files made in new directories and removed with the directories they leave empty; paths above the workspace, absolute paths and paths through a link a command left (a file, a directory, a file made through a link, a link removed) are refused and the host files are untouched; a file that is not text and a directory; a job from a broken script to a fix to a passing run; the tool in the prompt and its calls in the records; `zero_context`.
+
+### `tests/patch_git.rs`
+**What it does:** The tool against `git apply` on patches that `git diff` writes, 3 tests. The first makes one to three files per case (some in a directory) with lines from a small vocabulary that repeats (so places are ambiguous), carriage returns, empty lines and a last line without a line break; changes them; takes the patch from `git diff` with 0 to 5 lines of context; and applies it with both programs to the old files, to changed versions of them (twice) and to the new files (where it is already applied). They must agree on whether it applies and on every byte of the result; the tool may refuse where git applies only with one of the three messages of the section `patch.rs`, and is counted for it. The patch applied to the old files must give the new ones. The second makes and removes files (empty ones too) and applies the patch where the file is absent, present or different; the third reads a patch made with `--no-prefix` as `git apply -p0` does. `MIDMAN_GIT_CASES` (150) and `MIDMAN_GIT_SEED` set the size and the seed; where `git` is missing the tests say \"skipped\", unless `MIDMAN_REQUIRE_GIT` is set.
+
 ## CI and Workflows
-`ci.yml` and `benchmarks.yml` list `midman-tools` in their package choice. The plain-backend tests need only what Ubuntu has; the bubblewrap tests skip where `bwrap` is missing (see `sandbox.yml`).
+`ci.yml` and `benchmarks.yml` list `midman-tools` in their package choice. The plain-backend tests need only what Ubuntu has; the bubblewrap tests skip where `bwrap` is missing (see `sandbox.yml`); the tests against `git apply` need `git`, which the runners have.
 
 ## Mutation testing
 Changes to the source, one at a time, each followed by the whole suite (a list of exact old and new texts, the file restored after, a run that still passes counted as a survivor; the baseline passed first). 69 were listed: `json.rs` 17 (the depth limit for arrays and for objects, a repeated key, a leading zero, a bare decimal point, an empty exponent, the lone surrogate, the way a pair is combined, one control character, carriage return as whitespace, integers read as floats, a number out of range, whole floats written without `.0`, `\\b`, a space written as an escape, text after the value, array nesting unlimited), `schema.rs` 20 (every bound of integers, numbers and strings, a fraction or a huge float taken for an integer, unknown parameters, `null`, a missing required parameter, bad names, a name twice, a bad default, an underscore to start a name, a name one byte too long, how much of a string is quoted, the style of an array path, `additionalProperties`, `minLength`, a string for a boolean), `registry.rs` 11 (a tool twice, the two thirds, the reserve for the marker, a text of exactly the limit, the smallest limit, a tail inside a character, a panicking tool, a member that is no part of a call, missing arguments, the minimum result size, and one control that changes nothing), `builtin.rs` 15 (the default shell, the edges of the signal hint at 128, 129 and 192, a signal name, a line too many, the last line alone, a footer when nothing is left, a replaced file reported as created, the list limit, the file size limit, a text that is not found, two matches, the line of an edit, an edit that changes nothing, a binary file edited as text) and `terminal.rs` 6 (the statuses of a signal, a timeout, an output flood and a refusal, standard error left out, the order of the parts).
@@ -111,6 +137,8 @@ Of the 69: one is the control, which passes as it must; one is equivalent (a fal
 
 ## What is not verified
 - Nothing of this crate has run on a GitHub runner. The sandbox it stands on has (`docs/midman-sandbox.md`).
+- `apply_patch` was compared with the `git` of the machine it was written on (2.43); a runner has a newer one. The placement rules of `git apply` were read from its behavior, by experiment, and not from its source.
+- No model has written a patch. Whether a small model can count the lines of a hunk header, which this tool requires, is not known; the messages say the counts to use.
 - No model has called these tools. The format of a call, and how a model is taught to write one, is not decided.
 - The text of the tool descriptions and of the replies was written to be clear to a reader; whether a small model reads them well is not known.
 
@@ -119,6 +147,14 @@ Of the 69: one is the control, which passes as it must; one is equivalent (a fal
 ### `schema.rs`
 - **An array with too many items hid its bad items (found by a test whose expectation was right).** The check of the length returned before the items were looked at. Both are reported now.
 - **A float too big for an integer was accepted by a wide range (found by mutation testing).** `1e30` saturates to the largest `i64`. It has its own check now.
+
+### `patch.rs`
+- **The first version had a way out that git does not (found by the differential test).** A hunk that starts at line 1 and was not at the start of the file was tried again anywhere, and so was one with no context after it. Git does neither: those two rules are hard. A hunk with no context at all, as a small file produces, was applied where git refused it. The way out was removed and the message that replaces it says which rule the hunk hit.
+- **The search began at the wrong line for a deletion (found by reading git's behavior).** Git starts at `new_start`, not at `old_start`; they differ by one for a hunk that only removes lines. The tool starts where git starts.
+- **Hunks were held in order by shrinking the search, which made the result differ from git (found by the test).** A second hunk that git placed before the first was moved after it. The search is now git's, and the order is checked afterwards and refused with a message.
+- **Git puts an insertion with no context at the end of the file whatever its header says (found by probing).** `-U0` patches applied without `--unidiff-zero` insert at the end. That is refused here unless the header says the end.
+- **Git matches a last line without a line break against the start of a longer line (found by the differential test, three disagreements in 1,000 cases).** It compares bytes. The tool reproduces the place and refuses, so the two never apply different things. The rule is in the section above.
+- **A test of the first message of an unreachable branch.** The message for a hunk whose lines are only above the end of the previous hunk could not be produced by the search; the order check made it reachable and it has a test.
 
 ### `registry.rs`
 - A test expected the wrong record for a call that was not valid JSON; the call is `(unreadable)`. The test was wrong, the code was not.
@@ -131,6 +167,7 @@ Of the 69: one is the control, which passes as it must; one is equivalent (a fal
 
 ### Open
 - An agent loop (`midman-agent`) and a format for asking a model to call a tool.
-- A tool for applying a patch (`git apply` is a reward the plan names) and a search tool; `grep` and `git` through the shell do for now.
+- A search tool; `grep` and `git` through the shell do for now. The patch tool is done (`patch.rs`); an eval harness that scores a run by exit status is next.
+- A patch format that does not need line counts (the anchor operations of `mdix-scaffold`'s `lib_patch.py`, or search and replace blocks) if a small model cannot write hunk headers.
 - Nested parameters, if a tool ever needs them.
 - A per-call time limit (the limit is the sandbox's, the same for every call).

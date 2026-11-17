@@ -10,8 +10,8 @@
 //! - [`Tool`] is what a tool is; [`Registry`] holds the tools, takes a call as text, checks it,
 //!   runs the tool (a tool that panics does not take the agent down), cuts a long result in the
 //!   middle and keeps a record of every call.
-//! - The built-in tools are `shell`, `read_file`, `write_file`, `list_dir` and
-//!   `replace_in_file` ([`register_builtin`]). They work in a `midman-sandbox` workspace, so
+//! - The built-in tools are `shell`, `read_file`, `write_file`, `list_dir`,
+//!   `replace_in_file` and `apply_patch` ([`register_builtin`]). They work in a `midman-sandbox` workspace, so
 //!   what a command writes is there for the next call and for the file tools, and no tool
 //!   follows a link that a command left behind.
 //! - [`terminal`] writes a session of commands, outputs and exit statuses as training text,
@@ -39,6 +39,7 @@
 
 pub mod builtin;
 pub mod json;
+pub mod patch;
 pub mod registry;
 pub mod schema;
 pub mod terminal;
@@ -46,6 +47,7 @@ pub mod tool;
 
 pub use builtin::{register_builtin, ListDir, ReadFile, ReplaceInFile, ShellTool, WriteFile};
 pub use json::Value;
+pub use patch::ApplyPatch;
 pub use registry::{truncate_middle, CallRecord, Registry};
 pub use schema::{Args, Kind, Param, Problem, Schema};
 pub use tool::{Env, Status, Tool, ToolResult, ToolSpec};

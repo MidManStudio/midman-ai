@@ -24,7 +24,7 @@ pub const MAX_READ_LINES: i64 = 2000;
 /// The longest `old` or `new` text of `replace_in_file`.
 pub const MAX_EDIT_BYTES: usize = 64 * 1024;
 
-/// Adds the five tools to a registry.
+/// Adds the six tools to a registry.
 ///
 /// # Errors
 ///
@@ -35,12 +35,13 @@ pub fn register_builtin(registry: &mut Registry) -> Result<()> {
     registry.register(Box::new(WriteFile::new()))?;
     registry.register(Box::new(ListDir::new()))?;
     registry.register(Box::new(ReplaceInFile::new()))?;
+    registry.register(Box::new(crate::patch::ApplyPatch::new()))?;
     Ok(())
 }
 
 /// A required argument that the schema guarantees; if it is missing anyway (a tool whose
 /// schema and code disagree), a result that says so rather than a panic.
-fn need<'a>(args: &'a Args, name: &str) -> std::result::Result<&'a str, ToolResult> {
+pub(crate) fn need<'a>(args: &'a Args, name: &str) -> std::result::Result<&'a str, ToolResult> {
     args.string(name).ok_or_else(|| {
         ToolResult::invalid(format!("internal error: the parameter `{name}` is missing"))
     })
