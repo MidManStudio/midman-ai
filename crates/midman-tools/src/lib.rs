@@ -41,6 +41,7 @@ pub mod builtin;
 pub mod json;
 pub mod patch;
 pub mod registry;
+pub mod scaffold;
 pub mod schema;
 pub mod terminal;
 pub mod tool;
@@ -49,5 +50,6 @@ pub use builtin::{register_builtin, ListDir, ReadFile, ReplaceInFile, ShellTool,
 pub use json::Value;
 pub use patch::ApplyPatch;
 pub use registry::{truncate_middle, CallRecord, Registry};
+pub use scaffold::{ScaffoldConfig, ScaffoldTool};
 pub use schema::{Args, Kind, Param, Problem, Schema};
 pub use tool::{Env, Status, Tool, ToolResult, ToolSpec};

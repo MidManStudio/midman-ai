@@ -1,7 +1,7 @@
 # CI and workflows
 
 ## Overview
-Twelve GitHub Actions workflows and thirteen helper scripts cover formatting, linting, tests, docs, security scans, benchmarks, a training smoke test, a data pipeline smoke test, the C ABI, the ingestion of the corpus sources, the training of a model and the text a trained model writes, for the whole workspace. Nine of the scripts have self-tests that run against real captured output.
+Thirteen GitHub Actions workflows and thirteen helper scripts cover formatting, linting, tests, docs, security scans, benchmarks, a training smoke test, a data pipeline smoke test, the C ABI, the ingestion of the corpus sources, the training of a model and the text a trained model writes, for the whole workspace. Nine of the scripts have self-tests that run against real captured output.
 
 Every workflow is manual only (`workflow_dispatch`). There are no push or pull_request triggers, so every run is one you chose to start. Each run writes a job summary and uploads its raw logs and a JSON result as an artifact.
 
@@ -165,6 +165,18 @@ The changes of drop 17 (`auto_continue`, the shell reserve, the corpus block and
 - It uses `pipefail`, so the failure of `cargo test` is the failure of the step despite `tee`.
 
 **Tests:** `actionlint` with shellcheck is clean on all twelve workflows. The probe step was run locally in a working case (`works=true`) and in one with no `bwrap` (`works=false`, the step still succeeds). **First run on GitHub (run #1, 35 seconds):** the first try of a minimal sandbox worked, the second was not needed, and the tests passed: 49 unit tests, 16 bubblewrap tests (1.25 s), 26 plain-backend tests (3.35 s) and the doctest. The machine was Ubuntu 26.04.1, kernel 7.0.0-1019-azure, the user `runner` (uid 1001), bubblewrap 0.11.1 (installed by the workflow), `unprivileged_userns_clone` 1, `max_user_namespaces` 28064 and `apparmor_restrict_unprivileged_userns` 1. The `sysctl` branch has not run, because it was not needed.
+
+### `scaffold.yml`
+**What it does:** Runs the tests of `midman-tools` on a GitHub runner with everything they can use: bubblewrap, `git`, a checkout of `mdix-scaffold` and its Python package. The tool `scaffold` then runs the real scripts in the real sandbox, and `apply_patch` is compared with the `git` of the runner. It checks out this repository and a public `mdix-scaffold` next to it (`path: mdix-scaffold`), installs bubblewrap (and lifts the Ubuntu 24.04 restriction on user namespaces if the input says so), installs `midmanstudio-mdix` with `pip install --target` into a directory of its own, and runs `cargo test -p midman-tools --locked --no-fail-fast` with `MDIX_SCAFFOLD_DIR`, `MDIX_DEPS_DIR`, `MIDMAN_REQUIRE_SCAFFOLD`, `MIDMAN_REQUIRE_BWRAP` and `MIDMAN_REQUIRE_GIT` set. The summary has the result of the tests, the revision of mdix-scaffold and the version of `git` that were used, and the result line of each test binary; the log is uploaded.
+
+**Inputs:** three. `scaffold_repository` (default `Mid-D-Man/mdix-scaffold`; it must be public, because the checkout has no token), `scaffold_ref` (a branch, tag or commit; empty is the default branch) and `lift_userns_restriction` (false; `sandbox.yml` found it not needed on Ubuntu 26.04.1).
+
+**Decisions:**
+- The package goes into a directory (`--target`) and not into the system, because a current Ubuntu refuses `pip install` into the system Python (PEP 668); the tests pass the directory on as `PYTHONPATH` and show it read-only inside the sandbox, which is also how the tool is configured (`ScaffoldConfig::with_deps`).
+- All three `MIDMAN_REQUIRE_*` variables are set, so a test that cannot get its checkout, its sandbox or `git` fails; on the development machine and in `ci.yml` they skip.
+- It runs the whole crate and not only the scaffold tests, so one run also covers the plain-backend tests, the bubblewrap tests of the tools (which `ci.yml` skips: no bubblewrap there) and the comparison with `git apply`.
+
+**Tests:** `actionlint` with shellcheck is clean on all thirteen workflows (one shellcheck finding, a useless `echo $(cat ...)`, was fixed). The commands of the steps were run locally in the same order with the same variables, with the package only in a directory of its own and not in the system. **Not run on GitHub yet.**
 
 ### `deploy-site.yml`
 **What it does:** Publishes the site to Cloudflare Pages. Manual dispatch only: it never runs on a push. It builds the WebAssembly engine (a SIMD build and a plain build), runs the engine crate's tests, the Node tests (engine against the real binary, charts, the lab page and the two result pages in a headless DOM) and the script tests, builds the docs book with a pinned mdBook v0.4.40, pulls the latest results from the most recent successful `ci.yml`, `benchmarks.yml`, `train-smoke.yml` and `data-smoke.yml` runs, assembles `dist/`, makes sure the Pages project exists, and deploys.

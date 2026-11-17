@@ -77,7 +77,11 @@ fn output_sections(outcome: &Outcome) -> String {
 }
 
 /// A command's outcome as the tool result a model reads.
-fn shell_result(outcome: &Outcome, wall_seconds: u64, output_limit: usize) -> ToolResult {
+pub(crate) fn shell_result(
+    outcome: &Outcome,
+    wall_seconds: u64,
+    output_limit: usize,
+) -> ToolResult {
     let body = output_sections(outcome);
     match &outcome.finish {
         Finish::Exited(code) => {
