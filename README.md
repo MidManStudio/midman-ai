@@ -30,7 +30,7 @@ Status as of 2026-10-31. Working means it has code, tests and a document in `doc
 | `midman-quant` | Quantization | 🔵 Planned |
 | `midman-sandbox` | Runs a command under a policy and limits and records what happened; a plain supervised backend and a `bwrap` backend with a minimal root, no network and a process namespace of its own (Linux) | 🟢 Working (Linux; tested here and on a GitHub runner) |
 | `midman-tools` | The tools an agent may call: a strict JSON reader, checked schemas, a registry that dispatches calls, and a shell, four file tools, a patch tool (`git apply` placement) and a tool that runs mdix-scaffold, working in a sandbox workspace; terminal sessions as training text | 🟢 Working (Linux; no agent loop yet) |
-| `midman-agent` | Agent runtime | 🔵 Planned |
+| `midman-agent` | The agent loop: a model, the tools, a task with checks that score the result, and the record of an episode | 🟢 Working (Linux; scripted models only, no trained model has run in it) |
 | `midman-ubel`, `midman-game` | Ubel Stratum and game-engine integration | 🔵 Planned |
 | `apps/midman-cli`, `apps/midman-server`, `apps/midman-trainer` | Command line, server, trainer | 🔵 Planned |
 
@@ -126,7 +126,7 @@ One model, the Tiny preset, has been trained: 2,000 steps of 8 x 256 tokens (4.1
 
 ## Continuous integration
 
-Thirteen GitHub Actions workflows, all started by hand (`workflow_dispatch`):
+Fourteen GitHub Actions workflows, all started by hand (`workflow_dispatch`):
 
 | Workflow | What it does |
 |---|---|
@@ -140,6 +140,7 @@ Thirteen GitHub Actions workflows, all started by hand (`workflow_dispatch`):
 | `train.yml` | Build a corpus sample, train the vocabulary and the model within a time budget, write the losses to the summary, and continue a stopped run |
 | `generate.yml` | Write text with the model of a Train run (its id or number, or `latest`) and show it in the job summary |
 | `sandbox.yml` | Install bubblewrap, find out whether the sandbox of `midman-sandbox` works on a runner, and run its tests there with bubblewrap required |
+| `crawl.yml` | Fetch the pages of the documentation sites in `data/web-sites.txt` as text with `scripts/crawl.py` (license gate, robots.txt, one request a second), and upload them with a manifest |
 | `scaffold.yml` | Check out mdix-scaffold, install bubblewrap and its Python package, and run the tests of `midman-tools` with the real scripts, bubblewrap and `git` required |
 | `midman-api-ffi.yml` | Test the C ABI from C and C++ |
 | `deploy-site.yml` | Build the website and deploy it to Cloudflare Pages |
