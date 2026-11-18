@@ -1,0 +1,94 @@
+# .github/workflows/crawl.yml
+#
+# midman-ai crawl: fetches the pages of the documentation sites in data/web-sites.txt as text,
+# with scripts/crawl.py, on a GitHub runner (the development sandbox cannot reach arbitrary
+# hosts).
+#
+# What it does, in order:
+#   1. reads the site file and applies the license gate (no network);
+#   2. crawls every site that passes it, politely: robots.txt obeyed, one request a second
+#      to a host, the pages inside the allowed directories, up to the page limit;
+#   3. writes the pages and the web manifest, and uploads them as an artifact.
+#
+# Notes: docs/ci-and-workflows.md, sections "crawl.yml" and "crawl.py".
+
+name: midman-ai Crawl
+
+on:
+  workflow_dispatch:
+    inputs:
+      sites_file:
+        description: 'The site file, relative to the repository root'
+        type: string
+        default: 'data/web-sites.txt'
+      site:
+        description: 'Crawl only the site with this id (empty: every site in the file)'
+        type: string
+        default: ''
+      testing:
+        description: 'A test run: sites with the license TESTING-ONLY are crawled, nothing is written to the manifest, nothing is data'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  crawl:
+    name: Crawl the sites
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      SITES_FILE: ${{ inputs.sites_file }}
+      ONLY_SITE: ${{ inputs.site }}
+      TESTING: ${{ inputs.testing }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Check the site file and the licenses
+        id: gate
+        run: |
+          set -euo pipefail
+          flags=()
+          if [ "$TESTING" = true ]; then flags+=(--testing); fi
+          python3 scripts/crawl.py check --sites "$SITES_FILE" "${flags[@]}" 2>&1 | tee gate.txt
+
+      - name: Crawl
+        id: crawl
+        run: |
+          set -uo pipefail
+          flags=()
+          if [ "$TESTING" = true ]; then flags+=(--testing); fi
+          if [ -n "$ONLY_SITE" ]; then flags+=(--site "$ONLY_SITE"); fi
+          mkdir -p web-out
+          python3 scripts/crawl.py run --sites "$SITES_FILE" --out web-out/pages \
+            --manifest web-out/web-manifest.txt --summary "$GITHUB_STEP_SUMMARY" "${flags[@]}" 2>&1 | tee crawl.log
+          exit "${PIPESTATUS[0]}"
+
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo ""
+            echo "### Site file check"
+            echo ""
+            echo '```text'
+            cat gate.txt 2>/dev/null || echo "(not run)"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the pages
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: web-crawl-${{ github.run_id }}
+          path: |
+            web-out
+            crawl.log
+            gate.txt
+          retention-days: 14
+          if-no-files-found: ignore
