@@ -1,0 +1,22 @@
+# data/web-sites.txt
+#
+# The documentation sites that scripts/crawl.py may fetch. The format and the rules are in
+# docs/ci-and-workflows.md, section "crawl.py". A site is a block of `key: value` lines; blocks
+# are separated by a blank line. There are no sites yet: add one only after reading the
+# license statement of the site (and its robots.txt), and write the license id and the URL
+# where the statement was read.
+#
+#   id: example-docs                          lower case letters, digits, . _ -
+#   start: https://docs.example.org/guide/    where to begin (more than one `start` is fine)
+#   allow: https://docs.example.org/guide/    the directories the crawl may visit (end with /)
+#   license: CC-BY-4.0                        an SPDX id the license policy accepts
+#   license-url: https://docs.example.org/license
+#   pages: 200                                the most pages to keep (default 100, at most 5000)
+#   delay: 1.0                                seconds between requests (at least 1)
+#
+# Accepted: the permissive and weak copyleft lists of the data policy, and CC-BY-3.0 and
+# CC-BY-4.0 for documentation. Never accepted: share-alike, non-commercial, no-derivatives,
+# GFDL, and a site that states no license. A site for trying the crawler only has the license
+# `TESTING-ONLY` and is crawled only with the testing input; it is never data.
+
+midman-web-sites 1

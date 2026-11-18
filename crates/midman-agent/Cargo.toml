@@ -2,7 +2,7 @@
 name        = "midman-agent"
 version     = "0.0.1"
 edition     = "2021"
-description = "Conversation state, task planning, context assembly, tool orchestration and the agent loop."
+description = "The agent loop: a model, the tools, a task with checks, and the record of an episode."
 
 [lints]
 workspace = true
@@ -12,4 +12,6 @@ name       = "midman_agent"
 crate-type = ["lib"]
 
 [dependencies]
-# Intentionally empty. The crate dependency graph is not settled yet.
+midman-foundation = { path = "../midman-foundation" }
+midman-sandbox    = { path = "../midman-sandbox" }
+midman-tools      = { path = "../midman-tools" }
