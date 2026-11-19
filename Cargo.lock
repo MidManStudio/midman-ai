@@ -400,6 +400,9 @@ dependencies = [
 [[package]]
 name = "midman-quant"
 version = "0.0.1"
+dependencies = [
+ "midman-foundation",
+]
 
 [[package]]
 name = "midman-sandbox"
