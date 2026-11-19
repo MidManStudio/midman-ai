@@ -27,7 +27,7 @@ Status as of 2026-10-31. Working means it has code, tests and a document in `doc
 | `benches/midman-bench` | Benchmarks with plain C twins as baselines | 🟢 Working |
 | `midman-training` | The training loop: steps, held-out loss, a state that can be saved and resumed | 🟡 In progress (one thread; no gradient accumulation) |
 | `midman-inference` | Text generation from a trained checkpoint: key/value-cache decoding, sampling (temperature, top-k, top-p, repetition penalty), streaming text, a `generate` example and the Generate workflow | 🟢 Working (one thread; no batching) |
-| `midman-quant` | Quantization | 🔵 Planned |
+| `midman-quant` | Low-bit weight quantization in the way of TurboQuant's MSE quantizer: a random rotation and Lloyd-Max codebooks per group, packed codes and a product on the packed form | 🟡 Reference only (random data; no model quantized, no speed measured) |
 | `midman-sandbox` | Runs a command under a policy and limits and records what happened; a plain supervised backend and a `bwrap` backend with a minimal root, no network and a process namespace of its own (Linux) | 🟢 Working (Linux; tested here and on a GitHub runner) |
 | `midman-tools` | The tools an agent may call: a strict JSON reader, checked schemas, a registry that dispatches calls, and a shell, four file tools, a patch tool (`git apply` placement) and a tool that runs mdix-scaffold, working in a sandbox workspace; terminal sessions as training text | 🟢 Working (Linux; no agent loop yet) |
 | `midman-agent` | The agent loop: a model, the tools, a task with checks that score the result, and the record of an episode | 🟢 Working (Linux; scripted models only, no trained model has run in it) |
