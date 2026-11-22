@@ -1,0 +1,359 @@
+# .github/workflows/quant-eval.yml
+#
+# midman-ai quant eval: what quantization costs a trained model. It takes the artifact of a
+# Train run, quantizes the weights several ways (the quantizer of midman-quant at 8, 4, 3 and 2
+# bits, with the rotation off, against plain absmax at the same bits, the head at other widths),
+# makes them f32 again, and measures the held-out loss of each on the held-out sets the Train
+# run saved. The first row, f32, is the loss of the weights as they are: it should be the number
+# the Train run printed (the check at the end compares them).
+#
+# What it does, in order:
+#   1. checks the settings;
+#   2. finds the Train run (id, run number or latest) and fetches its artifact;
+#   3. finds the weights and the held-out sets in it;
+#   4. builds and runs the example `quant_eval` (crates/midman-training/examples/quant_eval.rs);
+#   5. compares its f32 row with the Train run's own held-out numbers, writes the summary and
+#      uploads the table.
+#
+# Needs a Train run from after train.yml began to save the held-out sets (shards/held-*); an
+# older artifact is refused with that said. Notes: docs/ci-and-workflows.md, section
+# "quant-eval.yml", and docs/midman-quant.md.
+
+name: midman-ai Quant Eval
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: 'The Train run: its run id, its run number (#12 is 12), or latest (the newest with an artifact)'
+        type: string
+        default: 'latest'
+      bits:
+        description: 'The widths to try, from 1 to 8, separated by commas'
+        type: string
+        default: '8,4,3,2'
+      head_bits:
+        description: 'The width of the embedding and the head in the rows that are not about the head (f32 keeps them as they are)'
+        type: string
+        default: '8'
+      group:
+        description: 'Weights quantized together (a power of two from 8 to 4096; a matrix whose rows it does not divide gets a smaller one)'
+        type: string
+        default: '64'
+      rounds:
+        description: 'Rounds of the random rotation'
+        type: string
+        default: '2'
+      eval_batches:
+        description: 'Batches of held-out data for each set (16 is what Train uses, so the f32 row can be compared with its numbers)'
+        type: string
+        default: '16'
+      batch:
+        description: 'Sequences in a batch (what the Train run used)'
+        type: string
+        default: '8'
+      seq:
+        description: 'Tokens in a sequence (what the Train run used)'
+        type: string
+        default: '256'
+      ablations:
+        description: 'Also try no rotation, plain absmax at the same bits, one round, and the head at f32 and at 4 bits'
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  quant-eval:
+    name: quantize a trained model and measure the loss
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      RUN_ID: ${{ inputs.run_id }}
+      BITS: ${{ inputs.bits }}
+      HEAD_BITS: ${{ inputs.head_bits }}
+      GROUP: ${{ inputs.group }}
+      ROUNDS: ${{ inputs.rounds }}
+      EVAL_BATCHES: ${{ inputs.eval_batches }}
+      BATCH: ${{ inputs.batch }}
+      SEQ: ${{ inputs.seq }}
+      ABLATIONS: ${{ inputs.ablations }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Check the settings
+        run: |
+          set -eu
+          whole() {
+            case "$2" in
+              ''|*[!0-9]*)
+                echo "::error title=midman-ai Quant::$1 is '$2', not a whole number"
+                exit 1
+                ;;
+            esac
+          }
+          if [ "$RUN_ID" != latest ]; then
+            whole run_id "$RUN_ID"
+          fi
+          whole group "$GROUP"
+          whole rounds "$ROUNDS"
+          whole eval_batches "$EVAL_BATCHES"
+          whole batch "$BATCH"
+          whole seq "$SEQ"
+          if ! printf '%s' "$BITS" | grep -Eq '^[1-8](,[1-8])*$'; then
+            echo "::error title=midman-ai Quant::bits is '$BITS': it must be numbers from 1 to 8 separated by commas, such as 8,4,3,2"
+            exit 1
+          fi
+          if ! printf '%s' "$HEAD_BITS" | grep -Eq '^([1-8]|f32)$'; then
+            echo "::error title=midman-ai Quant::head_bits is '$HEAD_BITS': it must be a number from 1 to 8, or f32"
+            exit 1
+          fi
+          case "$GROUP" in
+            8|16|32|64|128|256|512|1024|2048|4096) ;;
+            *)
+              echo "::error title=midman-ai Quant::group is $GROUP, not a power of two from 8 to 4096"
+              exit 1
+              ;;
+          esac
+          if [ "$ROUNDS" -gt 8 ]; then
+            echo "::error title=midman-ai Quant::rounds is $ROUNDS, not from 0 to 8"
+            exit 1
+          fi
+          for n in "$EVAL_BATCHES" "$BATCH" "$SEQ"; do
+            if [ "$n" -lt 1 ]; then
+              echo "::error title=midman-ai Quant::eval_batches, batch and seq must be at least 1"
+              exit 1
+            fi
+          done
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Toolchain info
+        run: |
+          set -eu
+          rustc --version
+          cargo --version
+          grep -m1 'model name' /proc/cpuinfo || true
+          nproc
+
+      - name: Cache cargo registry
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-registry-midman-quant-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            cargo-registry-midman-quant-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Find the Train run
+        id: run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          : > find.log
+          say() { echo "$*" | tee -a find.log; }
+          # The artifact of a run is train-run-<id>; it is there, expired or not found.
+          artifact_state() {
+            gh api "repos/$REPO/actions/runs/$1/artifacts" \
+              | jq -r --arg name "train-run-$1" '[.artifacts[] | select(.name == $name)] | if length == 0 then "none" elif .[0].expired then "expired" else "yes" end'
+          }
+          runs=$(gh api "repos/$REPO/actions/workflows/train.yml/runs?per_page=100" \
+            --jq '.workflow_runs[] | [.id, .run_number, .status, (.conclusion // "-"), .created_at] | @tsv')
+          chosen=""
+          case "$RUN_ID" in
+            latest)
+              while IFS=$'\t' read -r id number status conclusion created; do
+                [ -n "$id" ] || continue
+                if [ "$(artifact_state "$id")" = yes ]; then
+                  chosen=$id
+                  break
+                fi
+              done <<< "$runs"
+              ;;
+            *)
+              # A run id is long; a run number is short. Both are what a person might copy.
+              if [ "${#RUN_ID}" -ge 9 ]; then
+                chosen=$RUN_ID
+              else
+                chosen=$(awk -F'\t' -v n="$RUN_ID" '$2 == n { print $1 }' <<< "$runs" | head -n 1)
+                if [ -z "$chosen" ]; then
+                  say "There is no Train run with the number #$RUN_ID."
+                fi
+              fi
+              ;;
+          esac
+          problem=""
+          if [ -z "$chosen" ]; then
+            problem="no Train run with an artifact was found"
+          else
+            state=$(artifact_state "$chosen")
+            if [ "$state" != yes ]; then
+              case "$state" in
+                expired) problem="the artifact of run $chosen has expired (artifacts last 14 days); train again, or pick a newer run" ;;
+                *) problem="run $chosen has no train-run-$chosen artifact (is it a Train run?)" ;;
+              esac
+            fi
+          fi
+          if [ -n "$problem" ]; then
+            say "Problem: $problem."
+            say ""
+            say "Recent Train runs (run id, run number, status, conclusion, started, artifact):"
+            count=0
+            while IFS=$'\t' read -r id number status conclusion created; do
+              [ -n "$id" ] || continue
+              say "  $id  #$number  $status  $conclusion  $created  $(artifact_state "$id")"
+              count=$((count + 1))
+              if [ "$count" -ge 12 ]; then break; fi
+            done <<< "$runs"
+            say ""
+            say "Give the run id (first column), the run number (second column), or latest."
+            echo "::error title=midman-ai Quant::$problem"
+            exit 1
+          fi
+          say "Using Train run $chosen."
+          echo "id=$chosen" >> "$GITHUB_OUTPUT"
+
+      - name: Fetch the Train run
+        uses: actions/download-artifact@v7
+        with:
+          name: train-run-${{ steps.run.outputs.id }}
+          run-id: ${{ steps.run.outputs.id }}
+          github-token: ${{ github.token }}
+          path: train-run
+
+      - name: Find the weights and the held-out sets
+        id: files
+        env:
+          TRAIN_RUN: ${{ steps.run.outputs.id }}
+        run: |
+          set -eu
+          # The artifact mixes files of run-out/ with files of the top level; look for them.
+          weights=$(find train-run -name weights.safetensors | head -n 1)
+          if [ -z "$weights" ]; then
+            echo "::error title=midman-ai Quant::the artifact of run $TRAIN_RUN has no weights.safetensors (the run did not finish); it holds:"
+            find train-run -type f
+            exit 1
+          fi
+          sets=""
+          args=""
+          for dir in $(find train-run -type d -name 'held-*' -path '*shards*' | sort); do
+            if ls "$dir"/*.mmtokens > /dev/null 2>&1; then
+              name=${dir##*/held-}
+              sets="$sets $name"
+              args="$args --eval-set $name=$dir"
+            fi
+          done
+          if [ -z "$sets" ]; then
+            echo "::error title=midman-ai Quant::the artifact of run $TRAIN_RUN has no held-out sets (shards/held-*). It was made before train.yml saved them: run Train again and use that run."
+            find train-run -type f | head -n 40
+            exit 1
+          fi
+          {
+            echo "weights=$weights"
+            echo "sets=${sets# }"
+            echo "args=${args# }"
+          } >> "$GITHUB_OUTPUT"
+          ls -l "$weights"
+          echo "held-out sets:$sets"
+
+      - name: Quantize and evaluate
+        id: eval
+        env:
+          WEIGHTS: ${{ steps.files.outputs.weights }}
+          SET_ARGS: ${{ steps.files.outputs.args }}
+        run: |
+          set -uo pipefail
+          flags=()
+          if [ "$ABLATIONS" != true ]; then flags+=(--no-ablations); fi
+          # SET_ARGS is words made by this workflow from directory names it found: no spaces.
+          # shellcheck disable=SC2086
+          cargo run -q --release --locked --features avx -p midman-training --example quant_eval -- \
+            --weights "$WEIGHTS" --seq "$SEQ" --batch "$BATCH" --eval-batches "$EVAL_BATCHES" \
+            --bits "$BITS" --head-bits "$HEAD_BITS" --group "$GROUP" --rounds "$ROUNDS" \
+            $SET_ARGS --out quant-eval-out "${flags[@]}" 2>&1 | tee quant-eval.log
+          exit "${PIPESTATUS[0]}"
+
+      - name: Compare the f32 row with the Train run
+        if: always() && steps.eval.outcome == 'success'
+        env:
+          SETS: ${{ steps.files.outputs.sets }}
+        run: |
+          set -u
+          {
+            echo "set	train run	here (f32)	difference"
+            for name in $SETS; do
+              there=""
+              tsv=$(find train-run -name "eval-$name.tsv" | head -n 1)
+              if [ -n "$tsv" ]; then
+                there=$(awk -F'\t' 'NR > 1 { last = $2 } END { print last }' "$tsv")
+              fi
+              here=$(awk -F'\t' -v n="$name" 'NR == 1 { for (i = 1; i <= NF; i++) if ($i == n) col = i } $1 == "f32" { print $col }' quant-eval-out/quant-eval.tsv)
+              if [ -n "$there" ] && [ -n "$here" ]; then
+                diff=$(awk -v a="$there" -v b="$here" 'BEGIN { printf "%+.4f", b - a }')
+              else
+                diff="(not found)"
+              fi
+              echo "$name	${there:-?}	${here:-?}	$diff"
+            done
+          } | tee sanity.tsv
+
+      - name: Summary
+        if: always()
+        env:
+          TRAIN_RUN: ${{ steps.run.outputs.id }}
+        run: |
+          {
+            echo "## midman-ai Quant Eval"
+            echo ""
+            echo "Train run \`${TRAIN_RUN:-?}\`. Widths $BITS, group $GROUP, rotation rounds $ROUNDS, head $HEAD_BITS, $EVAL_BATCHES batches of $BATCH x $SEQ per set."
+            echo ""
+            if [ -f quant-eval-out/quant-eval.md ]; then
+              echo "The loss on each held-out set (lower is better); \"change\" is against the f32 row. \`tq\` is the quantizer of midman-quant, \`absmax\` the plain baseline at the same bits, \`norot\` no rotation."
+              echo ""
+              cat quant-eval-out/quant-eval.md
+              echo ""
+              echo "### Does the f32 row match the Train run?"
+              echo ""
+              echo "The last held-out loss the Train run wrote against the f32 row here. They agree to about 0.001 when the settings (batches, batch, sequence length) are the run's; a larger difference means those settings differ, or something is wrong."
+              echo ""
+              echo '```text'
+              cat sanity.tsv 2>/dev/null || echo "(not run)"
+              echo '```'
+            else
+              echo "The evaluation did not produce a table; see the log."
+            fi
+            echo ""
+            echo "### Log"
+            echo ""
+            echo '```text'
+            { cat find.log 2>/dev/null; tail -n 40 quant-eval.log 2>/dev/null; } | head -n 80
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the table
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: quant-eval-${{ github.run_id }}
+          path: |
+            quant-eval-out
+            quant-eval.log
+            sanity.tsv
+            find.log
+          retention-days: 14
+          if-no-files-found: ignore
