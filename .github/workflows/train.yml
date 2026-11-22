@@ -506,6 +506,8 @@ jobs:
             run-out/eval-*.tsv
             run-out/summary.txt
             tokenizer.txt
+            held-sets.txt
+            shards/held-*/*.mmtokens
             ingest-raw.txt
             policy-report.tsv
             notices.tsv
