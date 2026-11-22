@@ -401,6 +401,7 @@ dependencies = [
 name = "midman-quant"
 version = "0.0.1"
 dependencies = [
+ "midman-checkpoint",
  "midman-foundation",
 ]
 
@@ -453,6 +454,7 @@ dependencies = [
  "midman-model-config",
  "midman-nn",
  "midman-optim",
+ "midman-quant",
  "midman-tensor",
 ]
 

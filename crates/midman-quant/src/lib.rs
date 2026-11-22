@@ -16,11 +16,14 @@
 //! the weights full size again. This crate is a reference: plain loops, no intrinsics, no
 //! connection to the engine yet (`docs/midman-quant.md`).
 
+pub mod baseline;
+pub mod checkpoint;
 pub mod codebook;
 pub mod pack;
 pub mod quantize;
 pub mod rotation;
 
+pub use checkpoint::{roundtrip, standard_grid, Method, Policy, Report, TensorReport};
 pub use codebook::Codebook;
 pub use quantize::{Config, QuantMatrix, Quantizer};
 pub use rotation::Rotation;

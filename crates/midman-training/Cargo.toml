@@ -24,3 +24,6 @@ midman-model-config = { path = "../midman-model-config" }
 midman-optim        = { path = "../midman-optim" }
 midman-checkpoint   = { path = "../midman-checkpoint" }
 midman-data         = { path = "../midman-data" }
+
+[dev-dependencies]
+midman-quant = { path = "../midman-quant" }

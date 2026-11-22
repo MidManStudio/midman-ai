@@ -3,9 +3,9 @@
 ## Overview
 Low-bit quantization of weights in the way of TurboQuant's MSE quantizer: a group of weights is scaled to unit length, rotated by a random orthogonal map (random signs and a fast Walsh-Hadamard transform), and each coordinate is rounded to the nearest value of a fixed codebook of `2^bits` values that is the Lloyd-Max optimum for the distribution of a coordinate of a random unit vector. A group is stored as its length (f32) and its packed codes; no calibration data is needed. A matrix is quantized in groups along its rows, and `QuantMatrix::matvec` multiplies by a vector without making the weights full size again (the rotation keeps inner products, so the input is rotated once per group and the product is taken against the codebook values).
 
-Status: a reference implementation, working. 28 tests (23 unit, 5 integration). Plain loops: no intrinsics, no use in the engine, no checkpoint format, **no model has been quantized and no held-out loss or speed has been measured.** What exists is the quantizer itself, checked against the paper's numbers (see "Measured here").
+Status: a reference implementation, working, with the tooling to measure it on a trained model (`checkpoint.rs`, `docs/midman-training.md` section `examples/quant_eval.rs`, the workflow `quant-eval.yml`). 40 tests (35 unit, 5 integration). Plain loops: no intrinsics, no use in the engine, no checkpoint format. **The loss of a real trained model, quantized, has not been measured yet** (one smoke run on a 150-step model has, below); no speed has been measured.
 
-Dependencies: `midman-foundation` (`Rng`, `Error`).
+Dependencies: `midman-foundation` (`Rng`, `Error`) and `midman-checkpoint` (`TensorFile`).
 
 ## Background: TurboQuant, and what to take from it
 Read 2026-11-18. Sources: the paper, Zandieh, Daliri, Hadian and Mirrokni, *TurboQuant: Online Vector Quantization with Near-optimal Distortion Rate* (arXiv 2504.19874, ICLR 2026; https://arxiv.org/abs/2504.19874); the Qdrant account of what a production system kept and dropped (https://pub.towardsai.net/turboquant-in-production-qdrant-vllm-and-what-survived-595d53b8ec45); a community MLX implementation that applies the same rotation and codebooks to weights (https://pypi.org/project/turboquant-mlx-full/0.4.1/).
@@ -28,7 +28,7 @@ Decisions, with the reason:
 
 **The plan, in order (each step is measured before the next):**
 1. *This crate:* the quantizer and its tests against the paper (done).
-2. *Quality, on a trained model:* quantize the weights of a trained checkpoint, decode them to f32 and run the existing held-out evaluation; the number to read is the loss against the f32 loss of the same checkpoint (Tiny's, 3.917 at step 2000). The runs to compare: 8, 4, 3 and 2 bits; rotation off; plain absmax at the same bits; the head at 8 and at 4 bits. This needs a workflow, because the checkpoints are artifacts of GitHub runs (the sandbox has none).
+2. *Quality, on a trained model (the tooling is built: run `quant-eval.yml` on a Train run made after `train.yml` began to save the held-out sets):* quantize the weights of a trained checkpoint, decode them to f32 and run the existing held-out evaluation; the number to read is the loss against the f32 loss of the same checkpoint (Tiny's, 3.917 at step 2000). The runs to compare: 8, 4, 3 and 2 bits; rotation off; plain absmax at the same bits; the head at 8 and at 4 bits. This needs a workflow, because the checkpoints are artifacts of GitHub runs (the sandbox has none).
 3. *Speed, Rule 0 first:* profile decode (what share is the matrix-vector product, whether it is bound by memory or by arithmetic at these sizes: Tiny's 5.3 MB may fit in the cache of a runner, and 4-bit weights are 0.7 MB). Then a scalar quantized product in `midman-inference` (Tier 1), measured against the f32 one on the runner in alternating runs. AVX only with a release-measured gain of at least 10% (Tier 2), behind a feature and runtime detection, with the scalar loop compiled and tested.
 4. *The format and the engine path,* only after steps 2 and 3 say it pays.
 5. *The cache,* when a model has a window long enough that it matters.
@@ -36,7 +36,7 @@ Decisions, with the reason:
 ## Modules
 
 ### `lib.rs`
-**What it does:** Crate root: the modules `codebook`, `pack`, `quantize` and `rotation`, and the re-exports `Codebook`, `Config`, `QuantMatrix`, `Quantizer` and `Rotation`.
+**What it does:** Crate root: the modules `baseline`, `checkpoint`, `codebook`, `pack`, `quantize` and `rotation`, and the re-exports `Codebook`, `Config`, `QuantMatrix`, `Quantizer`, `Rotation`, `roundtrip`, `standard_grid`, `Method`, `Policy`, `Report` and `TensorReport`.
 
 ### `codebook.rs`
 **What it does:** `Codebook::lloyd_max(bits, dim)`: the `2^bits` values (and the boundaries between them) that minimize the mean squared error of rounding one coordinate of a random point on the unit sphere of dimension `dim`, whose density on [-1, 1] is proportional to `(1 - x^2)^((dim - 3) / 2)` (for a large `dim`, a Gaussian of variance `1/dim`). `index(x)` is the code of the nearest value, `value(code)` the value, `distortion()` the expected squared error of a unit vector rounded coordinate by coordinate (the sum over the coordinates).
@@ -66,6 +66,24 @@ Decisions, with the reason:
 
 **Tests:** 7 unit tests: a group comes back with the error the codebook predicts; the zero group (its codes are those of zero) and the length of a group; the shape and the storage of a matrix (4.5 bits a weight at 4 bits and a group of 64, 3.5 at 3, 9 at 8 bits and a group of 32); the product on the packed form against the product of the decoded weights, for five widths and shapes; the same matrix every time; what is refused, with the reason; and the configurations that cannot work.
 
+### `baseline.rs`
+**What it does:** `absmax_group(x, bits, out)`: the plain baseline the quantizer is measured against. A group is rounded to a symmetric uniform grid of `2^bits - 1` levels whose largest magnitude is the group's absolute maximum (one f32 scale for the group); a group of zeros stays zeros. Bits from 2 to 8.
+
+**Decisions:** It has the same overhead as the quantizer (one f32 for each group), so a comparison at the same bits and the same group is fair. It lives in the crate and not in a test so that the evaluation can use it.
+
+**Tests:** 3 unit tests: the grid on a known group (the extremes are exact), the zero group and the refused widths and the length panic, and less error with more bits on Gaussian data. (The first version of the last test used data that happens to lie on the grid at 7 bits and so had no error there; random data is used now.)
+
+### `checkpoint.rs`
+**What it does:** The round trip of a whole checkpoint through quantization, so that a quantized model can be evaluated by the code that evaluates f32 ones. `roundtrip(file, policy)` quantizes and decodes the tensors the `Policy` names and returns a file of the same names, order, shapes and metadata with a `Report` (for each tensor: the method, the group, the squared error and the squared size, the bits a weight takes; for the file: `error()`, `bits_per_weight()` over every weight including those that stayed f32, `quantized_weights()`). `Method` is `Keep`, `Tq { bits, rounds }` (this crate's quantizer) or `Absmax { bits }`. `standard_grid(bits, head_bits, ablations, group, rounds, seed)` is the list of configurations the evaluation runs, with names: `f32`; for each width `tq4`, and with ablations `tq4-norot` and `absmax4`; and with 4 among the widths `tq4-rounds1`, `tq4-head-f32` and `tq4-head4`.
+
+**Decisions:**
+- **Which tensors.** The names that end in `_proj.weight` are the body; `embed_tokens.weight` and `lm_head.weight` are the head (the embedding is tied to the head in the models that exist); everything else (the norms) stays f32.
+- **Groups run along the input axis.** A projection is stored `[in, out]`; it is turned so that each output's weights are a row, and the groups run along the input, which is the axis the product sums over. The embedding is stored one token to a row and is quantized along the row. A test compares the result with the same thing done by hand with the matrix API.
+- **A group that does not divide the row gets a smaller one.** The group is the largest power of two at most the wanted one, at least 8, that divides the length of the row; a row that no such group divides keeps its f32 tensor, and the report says so (group 0). The cost is in the report: a group of 8 pays 4 bits a weight for its length.
+- The whole policy is checked first (the group a power of two from 8 to 4096); a tensor that is to be quantized but is not a matrix, or has a weight that is not finite (infinity included), is an error and not a silently wrong result.
+
+**Tests:** 11 unit tests in the file (nothing quantized gives the same bytes; names, order and metadata kept; a projection against the matrix API done by hand, for three shapes; the head along its rows with the arithmetic of the report; the baseline against `absmax_group` row by row; the group fallback and a tensor kept; what is refused; the grid with its names and policies; the tied head and a separate `lm_head`; the labels).
+
 ### `tests/distortion.rs`
 **What it does:** The quantizer against the paper and against a baseline, 5 tests, with the numbers printed (`--nocapture`); see "Measured here".
 
@@ -89,7 +107,19 @@ The paper's number for 3 bits (0.03) is a rounding of 0.0345; the test holds the
 
 **The product (random 128 x 512 matrix, 64-groups):** relative error of the result against the f32 product, and the square root of the codebook's distortion, which predicts it: 2 bits 0.349 (0.338), 3 bits 0.185 (0.183), 4 bits 0.0966 (0.0956), 8 bits 0.0096 (0.0095); 2.5, 3.5, 4.5 and 8.5 bits a weight. So a 4-bit product is wrong by about a tenth of its size on Gaussian data. Whether that matters for a trained model is the question of step 2 of the plan.
 
-**Tests (mutation):** 28 changes to the four source files, one at a time, each followed by all the tests of the crate (the bounds of the bits, the dimension, the group and the rounds; the integration range of the codebook; the exponent of the density; the boundaries between values; when Lloyd stops; the scale of the distortion; the Hadamard scale and sign; the signs; the order of the inverse; the packed length, the carry between bytes, the fit check and the mask; the zero group; the checks of the matrix; the rotation of the input and the sum over groups in the product; the bits a weight takes): **all 28 were caught** on the first run. Two gaps were predicted before the run and closed with tests first: a wrong exponent of the density would have passed the large-dimension tests (so the codebooks of dimensions 4 and 5, where the density is known exactly, are tested), and a zero group coded as NaN would have decoded to zeros all the same (so its codes are checked).
+**A trained model, once (smoke; 2026-11-19).** The tooling was run end to end on a Tiny model trained for 150 steps on the Rust sources of this repository (a corpus of about a megabyte: the model is barely trained, its loss is 6.65 on the docs and 5.58 on the tests, and **none of what follows says anything about the long run**; it shows that the pipeline works and what its output looks like). The f32 row reproduces the numbers the trainer printed for the same weights (6.653358 and 5.579226) to four decimals, which checks the evaluation against the trainer. Mean held-out loss over the two sets, change from f32, head at 8 bits:
+
+| width | quantizer (rotated) | no rotation | absmax |
+|---|---|---|---|
+| 8 | -0.0001 | +0.0006 | +0.0001 |
+| 4 | +0.0025 | +0.0031 | -0.0006 |
+| 3 | +0.0059 | +0.0121 | +0.0089 |
+| 2 | +0.0484 | +0.0392 | +0.1749 |
+
+At 2 bits the quantizer is 3.6 times better than absmax; at 3 bits it is somewhat better; at 4 bits and above all three are within noise of each other on this model (the 4-bit absmax row is better by 0.0006, which is less than the difference between the two sets' changes). Rotation does little here, as on the Gaussian groups of the first tests: it helps where weights have outliers, and these have few. One round against two at 4 bits: +0.0014 against +0.0025, also within noise. **A finding about Tiny:** its feed-forward width is 344, which no group above 8 divides, so the down projections get groups of 8 and pay 4 bits a weight for their lengths (the 4-bit row averages 6.59 bits a weight, not 4.6). Mini's 512 does not have that problem; for Tiny the last group of a row would have to be padded to a power of two, which is not built.
+
+
+**Tests (mutation):** **`baseline.rs` and `checkpoint.rs` are only partly mutation-tested:** 20 changes were planned and the run was killed (the session ended) after the first 14, which were all caught (the absmax bits, top level and zero group; the head names; the group fallback bounds; the transpose; the policy and matrix checks; infinity; the orientation of a projection; the bits a weight of the baseline; the squared norm). The 15th was left in the source by the kill and was found and put back by hand; the last 5 (the report's error, its bits a weight, the count of quantized weights, absmax for 1 bit, the rows of the extra grid and the label) were not run. `quant_report.rs`, `evaluate_model` and the example have no mutation testing. **This is owed.** 28 changes to the four source files, one at a time, each followed by all the tests of the crate (the bounds of the bits, the dimension, the group and the rounds; the integration range of the codebook; the exponent of the density; the boundaries between values; when Lloyd stops; the scale of the distortion; the Hadamard scale and sign; the signs; the order of the inverse; the packed length, the carry between bytes, the fit check and the mask; the zero group; the checks of the matrix; the rotation of the input and the sum over groups in the product; the bits a weight takes): **all 28 were caught** on the first run. Two gaps were predicted before the run and closed with tests first: a wrong exponent of the density would have passed the large-dimension tests (so the codebooks of dimensions 4 and 5, where the density is known exactly, are tested), and a zero group coded as NaN would have decoded to zeros all the same (so its codes are checked).
 
 ## CI and Workflows
 `ci.yml` runs the tests of this crate with the others (the whole crate takes about 10 seconds in a debug build, almost all of it the Lloyd-Max codebooks).

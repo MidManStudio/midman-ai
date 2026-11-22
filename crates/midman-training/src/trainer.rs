@@ -48,6 +48,57 @@ pub struct EvalReport {
     pub tokens: u64,
 }
 
+/// The loss of `model` on `data`, over at most `max_batches` batches of `batch_size` sequences,
+/// taken at even distances through the sequences so that the whole of the data is sampled. The
+/// same data gives the same sequences every time; a [`Trainer`] evaluates with this.
+///
+/// # Errors
+///
+/// Returns an error if `data` has another vocabulary than the model's, if it is empty, if
+/// `max_batches` or `batch_size` is zero, or if the model refuses.
+pub fn evaluate_model(
+    model: &MidManModel,
+    data: &Sequences,
+    batch_size: usize,
+    max_batches: usize,
+) -> Result<EvalReport> {
+    let vocab_size = u32::try_from(model.config().vocab_size).map_err(|_| {
+        Error::invalid("the model's vocabulary is larger than a token id".to_string())
+    })?;
+    if data.vocab_size() != Some(vocab_size) {
+        return Err(Error::invalid(format!(
+            "the evaluation data has a vocabulary of {:?} and the model {}",
+            data.vocab_size(),
+            vocab_size
+        )));
+    }
+    if max_batches == 0 || batch_size == 0 || data.is_empty() {
+        return Err(Error::invalid("nothing to evaluate".to_string()));
+    }
+    let seq = data.seq_len();
+    // A batch is the given size, or all there is if the data holds fewer sequences.
+    let batch = batch_size.min(data.len());
+    let batches = max_batches.min(data.len() / batch);
+    let rows = batches * batch;
+    let mut total = 0.0f64;
+    for b in 0..batches {
+        let mut inputs = Vec::with_capacity(batch * seq);
+        let mut targets = Vec::with_capacity(batch * seq);
+        for r in 0..batch {
+            // Even steps through the sequences: row `k` of `rows` is sequence `k * len / rows`.
+            let at = (b * batch + r) * data.len() / rows;
+            let window = data.window(at).ok_or_else(|| {
+                Error::invalid(format!("the evaluation data has no sequence {at}"))
+            })?;
+            inputs.extend(window[..seq].iter().map(|&t| t as usize));
+            targets.extend(window[1..].iter().map(|&t| t as usize));
+        }
+        let loss = model.loss(&inputs, &targets, batch, seq)?;
+        total += f64::from(loss.item()?);
+    }
+    Ok(EvalReport { loss: (total / batches as f64) as f32, batches, tokens: (rows * seq) as u64 })
+}
+
 /// A model, an optimizer, a schedule and a batcher, and the step they are at.
 pub struct Trainer {
     model: MidManModel,
@@ -230,35 +281,7 @@ impl Trainer {
                 self.vocab_size
             )));
         }
-        if max_batches == 0 || data.is_empty() {
-            return Err(Error::invalid("nothing to evaluate".to_string()));
-        }
-        let seq = self.config.seq_len;
-        // A batch is the run's size, or all there is if the data holds fewer sequences.
-        let batch = self.config.batch_size.min(data.len());
-        let batches = max_batches.min(data.len() / batch);
-        let rows = batches * batch;
-        let mut total = 0.0f64;
-        for b in 0..batches {
-            let mut inputs = Vec::with_capacity(batch * seq);
-            let mut targets = Vec::with_capacity(batch * seq);
-            for r in 0..batch {
-                // Even steps through the sequences: row `k` of `rows` is sequence `k * len / rows`.
-                let at = (b * batch + r) * data.len() / rows;
-                let window = data.window(at).ok_or_else(|| {
-                    Error::invalid(format!("the evaluation data has no sequence {at}"))
-                })?;
-                inputs.extend(window[..seq].iter().map(|&t| t as usize));
-                targets.extend(window[1..].iter().map(|&t| t as usize));
-            }
-            let loss = self.model.loss(&inputs, &targets, batch, seq)?;
-            total += f64::from(loss.item()?);
-        }
-        Ok(EvalReport {
-            loss: (total / batches as f64) as f32,
-            batches,
-            tokens: (rows * seq) as u64,
-        })
+        evaluate_model(&self.model, data, self.config.batch_size, max_batches)
     }
 
     /// The state of the run as a file: weights, optimizer moments, settings and place.
@@ -533,5 +556,23 @@ mod tests {
         let before = t.state_file().unwrap().to_bytes().unwrap();
         t.evaluate(&data(800), 4).unwrap();
         assert_eq!(t.state_file().unwrap().to_bytes().unwrap(), before);
+    }
+
+    #[test]
+    fn a_model_is_evaluated_without_a_trainer_to_the_same_number_and_refuses_the_same() {
+        let t = trainer(10);
+        let held = data(800);
+        let by_trainer = t.evaluate(&held, 3).unwrap();
+        assert_eq!(evaluate_model(t.model(), &held, 2, 3).unwrap(), by_trainer);
+        // The batch size is the caller's: one sequence at a time is a different set of
+        // batches over the same sequences.
+        let single = evaluate_model(t.model(), &held, 1, 6).unwrap();
+        assert_eq!((single.batches, single.tokens), (6, 6 * 8));
+        assert!(evaluate_model(t.model(), &held, 2, 0).is_err());
+        assert!(evaluate_model(t.model(), &held, 0, 3).is_err());
+        let other_vocab =
+            Sequences::new(vec![TokenShard::new(30, 29, vec![1; 100]).unwrap()], 8).unwrap();
+        let err = evaluate_model(t.model(), &other_vocab, 2, 2).unwrap_err().to_string();
+        assert!(err.contains("has a vocabulary of Some(30) and the model 12"), "{err}");
     }
 }

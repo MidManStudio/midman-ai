@@ -2,7 +2,7 @@
 name        = "midman-quant"
 version     = "0.0.1"
 edition     = "2021"
-description = "Low-bit weight quantization: random rotation and Lloyd-Max codebooks per group, packing, and a matrix-vector product on the packed form."
+description = "Low-bit weight quantization: random rotation and Lloyd-Max codebooks per group, packing, a matrix-vector product on the packed form, and the round trip of a checkpoint through it."
 
 [lints]
 workspace = true
@@ -13,3 +13,4 @@ crate-type = ["lib"]
 
 [dependencies]
 midman-foundation = { path = "../midman-foundation" }
+midman-checkpoint = { path = "../midman-checkpoint" }

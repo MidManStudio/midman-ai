@@ -1,7 +1,7 @@
 # CI and workflows
 
 ## Overview
-Fourteen GitHub Actions workflows and fourteen helper scripts cover formatting, linting, tests, docs, security scans, benchmarks, a training smoke test, a data pipeline smoke test, the C ABI, the ingestion of the corpus sources, the training of a model and the text a trained model writes, for the whole workspace. Nine of the scripts have self-tests that run against real captured output.
+Fifteen GitHub Actions workflows and fourteen helper scripts cover formatting, linting, tests, docs, security scans, benchmarks, a training smoke test, a data pipeline smoke test, the C ABI, the ingestion of the corpus sources, the training of a model and the text a trained model writes, for the whole workspace. Nine of the scripts have self-tests that run against real captured output.
 
 Every workflow is manual only (`workflow_dispatch`). There are no push or pull_request triggers, so every run is one you chose to start. Each run writes a job summary and uploads its raw logs and a JSON result as an artifact.
 
@@ -165,6 +165,18 @@ The changes of drop 17 (`auto_continue`, the shell reserve, the corpus block and
 - It uses `pipefail`, so the failure of `cargo test` is the failure of the step despite `tee`.
 
 **Tests:** `actionlint` with shellcheck is clean on all twelve workflows. The probe step was run locally in a working case (`works=true`) and in one with no `bwrap` (`works=false`, the step still succeeds). **First run on GitHub (run #1, 35 seconds):** the first try of a minimal sandbox worked, the second was not needed, and the tests passed: 49 unit tests, 16 bubblewrap tests (1.25 s), 26 plain-backend tests (3.35 s) and the doctest. The machine was Ubuntu 26.04.1, kernel 7.0.0-1019-azure, the user `runner` (uid 1001), bubblewrap 0.11.1 (installed by the workflow), `unprivileged_userns_clone` 1, `max_user_namespaces` 28064 and `apparmor_restrict_unprivileged_userns` 1. The `sysctl` branch has not run, because it was not needed.
+
+### `quant-eval.yml`
+**What it does:** What quantization costs a trained model. It takes the artifact of a Train run, quantizes the weights several ways (the quantizer of `midman-quant` at 8, 4, 3 and 2 bits; with the rotation off; plain absmax at the same bits; one round of rotation; the head at f32 and at 4 bits), makes them f32 again, and measures the held-out loss of each on the held-out sets the Train run saved, with the example `quant_eval` (`docs/midman-training.md`). The job summary has the table (loss on each set and the change from f32, bits a weight, weight error) and a check that the f32 row equals the Train run's own last held-out numbers.
+
+**Inputs:** nine. `run_id` (an id, a run number or `latest`, found as `generate.yml` does it: the same step), `bits` (`8,4,3,2`), `head_bits` (`8`, or `f32`), `group` (64), `rounds` (2), `eval_batches` (16, which is what Train uses, so the f32 row can be compared), `batch` (8), `seq` (256) and `ablations` (true).
+
+**Decisions:**
+- **Train now saves the held-out sets.** The evaluation needs the held-out token shards, and the artifact had only weights, state, tokenizer and tables. `train.yml` now also uploads `held-sets.txt` and `shards/held-*/*.mmtokens` (the per-kind sets; not the union `shards/held`, which is the same text again). That adds the size of the held-out text as tokens (a few megabytes to some tens: the artifact was 18.6 MB) to every Train artifact, for 14 days. **An older artifact is refused**, with a message that says to run Train again.
+- The f32 check compares with the last line of `eval-<set>.tsv`; it agrees to about 0.001 when `eval_batches`, `batch` and `seq` are the run's (the defaults are Train's).
+- Release build with the `avx` feature as Train does; one job, 90 minutes at most. The number of rows is 16 with ablations; each row is a model load and an evaluation of every set.
+
+**Tests:** `actionlint` with shellcheck is clean on all fifteen workflows (two shellcheck findings fixed). The steps were run locally: the settings check (accepts the defaults, refuses nine kinds of bad input), the file finding (finds the weights and the sets in an artifact laid out like a Train run's; refuses one with no held-out sets, saying why), and the comparison and the summary on the real output of a smoke run; the build-and-run step is the example run by hand with the same arguments. **Not run on GitHub**: the step that finds and fetches a Train run is the one of `generate.yml`, which has been run (its `latest` and run-number forms have not).
 
 ### `crawl.yml`
 **What it does:** Fetches the pages of the documentation sites in `data/web-sites.txt` as text, on a GitHub runner, with `scripts/crawl.py` (the development sandbox cannot reach arbitrary hosts). It applies the license gate (`crawl.py check`, no network), crawls every site that passes it, and uploads the pages and the web manifest as the artifact `web-crawl-<run id>` (14 days). The job summary has a table of the sites (license, pages, bytes, requests, what was skipped and why, errors) and the output of the check.

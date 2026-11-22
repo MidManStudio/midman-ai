@@ -51,6 +51,15 @@ Test status when this was written: 21 unit tests, 6 integration tests and 1 doct
 
 **Tests:** Eight unit tests: what `new` checks (zero batch, a sequence length that is not the data's, longer than the model's, a larger and a smaller vocabulary, fewer sequences than a batch); what a step reports and how the counters move; the loss falling from about ln(12) to under half on a pattern it can learn; a failing step (a weight set to NaN) changing nothing and the run going on afterwards; the pass in each report across two pass boundaries; evaluation being the mean over evenly spread sequences (checked against a hand computation, and cut to what the data holds); evaluation refusing what does not fit; evaluation not training.
 
+`evaluate_model(model, data, batch_size, max_batches)` (added for `quant_eval`) is the held-out evaluation as a free function: `Trainer::evaluate` now calls it, so the loss of any model on any sequences is measured by the code that measures the training run's. It checks the vocabulary and the batch counts as the method did (its tests are unchanged and one more compares the two).
+
+### `quant_report.rs`
+**What it does:** What the `quant_eval` example needs besides the quantizer. `detect_preset(file)` finds the preset a weights file was made with, and its vocabulary, from the shapes alone (the vocabulary and the width from `embed_tokens.weight`, the number of blocks from the `blocks.{i}.attn_norm.weight` that are there, the feed-forward width from `blocks.0.mlp.up_proj.weight`); `parse_bits("8,4,3,2")`; `Row` (one configuration's results: bits a weight, weight error, the loss on each set, the mean over the sets); and `render_tsv` and `render_markdown`, the table, the Markdown one with the change from the first row after each loss.
+
+**Decisions:** The preset is read from the shapes so that the workflow needs no setting for it (as `generate.yml` does for the inference example). A file that matches no preset is refused with what was found. The mean over the sets counts every set the same, which is not the pooled loss of the Train run (that is not saved: see the workflow).
+
+**Tests:** 5 unit tests: the preset found for Smoke, Tiny, Mini and Tiny with another vocabulary (from real model files); the refusals, each with what was found; the list of widths; and both tables exactly.
+
 ### `tests/resume.rs`
 **What it does:** Six integration tests of stopping and continuing a run.
 
@@ -81,6 +90,13 @@ Test status when this was written: 21 unit tests, 6 integration tests and 1 doct
 - The example has the same name as the tokenizer's (`train`), so both binaries have one path; they are always started with `cargo run -p <crate> --example train`, never from `target/`.
 
 **Tests:** None of its own. It was run for real on the shards built from a corpus of 3,705 files (8.6 million tokens, vocabulary 4,096): the Tiny preset (1,315,968 parameters) for 100 steps of 8 by 256 tokens, stopped on a 0.6 minute budget at step 16 and resumed to step 100, and the loss on held-out sources went from 7.195 to 6.785 (ln 4096 is 8.318). A run that did not stop gave the same gradient norm, learning rate and, at step 25, loss as the resumed one at steps 5, 10, 15, 20 and 25. Step 20 has a gradient norm of 5.109, a spike that is in the run without a stop too and so is not a fault of the resume.
+
+### `examples/quant_eval.rs`
+**What it does:** What quantization costs a trained model: the held-out loss of a checkpoint as it is and with its weights quantized several ways and made f32 again. `quant_eval --weights FILE --seq N --batch N --eval-batches N --eval-set NAME=DIR [--eval-set ...] [--bits 8,4,3,2] [--head-bits 8|f32] [--group 64] [--rounds 2] [--seed 1] [--preset auto|NAME] [--no-ablations] [--out DIR]`. For each configuration of `midman_quant::standard_grid` it quantizes and decodes the weights (`midman_quant::roundtrip`), loads them into a fresh model (`load_parameters`, which is strict about names and shapes) and evaluates it on every set with `evaluate_model`, the same sequences and batches the trainer uses. It writes `quant-eval.tsv` and `quant-eval.md` to `--out` and prints the table.
+
+**Decisions:** The f32 row goes through exactly the path of the quantized rows, and with the settings of the Train run it gives the number the run printed: a check of the evaluation itself (it did, to four decimals, in the smoke run described in `docs/midman-quant.md`). The held-out sets are the directories of `.mmtokens` shards that the Train run built; `midman-quant` is a dev-dependency of this crate, used only here.
+
+**Tests:** None of its own (examples are not run by `cargo test`); its parts are tested where they live (`quant_report.rs`, `midman-quant`, `evaluate_model`), and it was run end to end on a real small model: tokenizer, shards, 150 steps of Tiny, then `quant_eval` over the 16 configurations, with the f32 row equal to the trainer's numbers.
 
 ## CI and Workflows
 `train.yml` runs the whole path from the manifest to a trained model: see `ci-and-workflows.md`.
