@@ -44,13 +44,14 @@ The workspace keeps three systems separate but interoperable:
 | `midman-ubel` | Ubel Stratum integration: parsing, diagnostics, compiler interfaces, language-aware context and execution adapters. |
 | `midman-game` | Game-development workflows, Mid Engine integration, scene and entity context, asset tooling and simulation-related tools. |
 | `midman-api` | Stable library interfaces for applications embedding MidMan. |
+| `midman-runtime` | Loads a trained model from bytes and writes text with it: the one path the command line, the server and the browser share (`docs/midman-runtime.md`). |
 
 ## Apps
 
 | App | Responsibility |
 | --- | --- |
-| `midman-cli` | Command-line entry point for MidMan. |
-| `midman-server` | Server entry point for MidMan. |
+| `midman-cli` | Command-line entry point for MidMan: describe a trained model, write text with it, or talk to it line by line (`docs/midman-cli.md`). |
+| `midman-server` | Local HTTP server for MidMan: a streaming API and a one-page chat (`docs/midman-server.md`). |
 | `midman-trainer` | Training entry point for MidMan model runs. |
 
 ## Status

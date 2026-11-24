@@ -1,0 +1,148 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MidMan</title>
+<style>
+:root { --bg:#fff; --fg:#1b1b1f; --muted:#6b6b76; --line:#d8d8e0; --box:#f4f4f8; --accent:#2f5fd0; --warn:#b3261e; }
+@media (prefers-color-scheme: dark) {
+  :root { --bg:#14141a; --fg:#e8e8ee; --muted:#9a9aa8; --line:#32323e; --box:#1d1d26; --accent:#7ea2ff; --warn:#ff8a80; }
+}
+* { box-sizing: border-box; }
+body { margin:0; padding:12px; background:var(--bg); color:var(--fg); font:16px/1.4 system-ui, sans-serif; max-width:760px; margin-inline:auto; }
+h1 { font-size:1.2rem; margin:0 0 2px; }
+#info { color:var(--muted); font-size:.85rem; margin-bottom:10px; }
+label { display:block; font-size:.85rem; color:var(--muted); margin:10px 0 3px; }
+textarea, input { width:100%; background:var(--box); color:var(--fg); border:1px solid var(--line); border-radius:8px; padding:8px; font:14px/1.4 ui-monospace, monospace; }
+textarea { min-height:7rem; resize:vertical; }
+.row { display:grid; grid-template-columns:repeat(auto-fit, minmax(120px, 1fr)); gap:8px; }
+button { background:var(--accent); color:var(--bg); border:0; border-radius:8px; padding:10px 16px; font:600 15px system-ui, sans-serif; }
+button[disabled] { opacity:.45; }
+button.stop { background:var(--box); color:var(--fg); border:1px solid var(--line); }
+.bar { display:flex; gap:8px; margin:12px 0; }
+#out { white-space:pre-wrap; word-break:break-word; background:var(--box); border:1px solid var(--line); border-radius:8px; padding:10px; min-height:5rem; font:14px/1.4 ui-monospace, monospace; }
+#out .new { color:var(--accent); }
+#stats { color:var(--muted); font-size:.8rem; margin-top:6px; }
+#err { color:var(--warn); font-size:.9rem; margin-top:6px; }
+</style>
+</head>
+<body>
+<h1>MidMan</h1>
+<div id="info">loading&hellip;</div>
+<label for="prompt">Prompt (the model continues it)</label>
+<textarea id="prompt" spellcheck="false">fn main() {</textarea>
+<label for="suffix">Suffix (optional: the model fills the gap between the prompt and this)</label>
+<textarea id="suffix" spellcheck="false" style="min-height:3rem"></textarea>
+<div class="row">
+  <div><label for="max_new">max new tokens</label><input id="max_new" type="number" min="1" value="120"></div>
+  <div><label for="temperature">temperature</label><input id="temperature" type="number" step="0.1" min="0" value="0.8"></div>
+  <div><label for="top_k">top-k</label><input id="top_k" type="number" min="0" value="40"></div>
+  <div><label for="top_p">top-p</label><input id="top_p" type="number" step="0.05" min="0" max="1" value="0.95"></div>
+  <div><label for="seed">seed</label><input id="seed" type="number" min="0" value="1"></div>
+</div>
+<div class="bar"><button id="go">Write</button><button id="stop" class="stop" disabled>Stop</button></div>
+<div id="out"></div>
+<div id="stats"></div>
+<div id="err"></div>
+<script>
+const $ = (id) => document.getElementById(id);
+let controller = null;
+
+async function loadInfo() {
+  try {
+    const r = await fetch("/v1/info");
+    const i = await r.json();
+    $("info").textContent = i.preset + " · " + i.parameters.toLocaleString() + " parameters · window " + i.window + " tokens" + (i.fim ? " · fill-in-the-middle tokens" : "");
+    $("max_new").max = i.max_new_cap;
+    if (!i.fim) $("suffix").disabled = true;
+  } catch (e) {
+    $("info").textContent = "the server does not answer";
+  }
+}
+
+function body() {
+  const b = {
+    prompt: $("prompt").value,
+    max_new: Number($("max_new").value),
+    temperature: Number($("temperature").value),
+    top_k: Number($("top_k").value),
+    top_p: Number($("top_p").value),
+    seed: Number($("seed").value),
+    stream: true,
+  };
+  if ($("suffix").value !== "") b.suffix = $("suffix").value;
+  return b;
+}
+
+function finish(text) {
+  $("go").disabled = false;
+  $("stop").disabled = true;
+  controller = null;
+  if (text) $("stats").textContent = text;
+}
+
+async function write() {
+  $("err").textContent = "";
+  $("stats").textContent = "";
+  const out = $("out");
+  out.textContent = "";
+  const head = document.createElement("span");
+  head.textContent = $("prompt").value;
+  const fresh = document.createElement("span");
+  fresh.className = "new";
+  const tail = document.createElement("span");
+  tail.textContent = $("suffix").value;
+  out.append(head, fresh, tail);
+  $("go").disabled = true;
+  $("stop").disabled = false;
+  controller = new AbortController();
+  const started = performance.now();
+  try {
+    const r = await fetch("/v1/generate", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body()),
+      signal: controller.signal,
+    });
+    if (!r.ok) {
+      const e = await r.json();
+      $("err").textContent = e.error ? e.error.message : "error " + r.status;
+      return finish();
+    }
+    const reader = r.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      let at;
+      while ((at = buffer.indexOf("\n\n")) >= 0) {
+        const line = buffer.slice(0, at);
+        buffer = buffer.slice(at + 2);
+        if (!line.startsWith("data: ")) continue;
+        const ev = JSON.parse(line.slice(6));
+        if (ev.text !== undefined) fresh.textContent += ev.text;
+        else if (ev.error) $("err").textContent = ev.error.message;
+        else if (ev.done) {
+          const s = (performance.now() - started) / 1000;
+          let t = ev.new_tokens + " new tokens in " + s.toFixed(1) + " s (" + ev.finish.replace("_", " ") + ")";
+          if (ev.dropped_tokens) t += "; " + ev.dropped_tokens + " tokens of the prompt cut to fit the window";
+          $("stats").textContent = t;
+        }
+      }
+    }
+    finish();
+  } catch (e) {
+    if (e.name === "AbortError") finish("stopped");
+    else { $("err").textContent = String(e); finish(); }
+  }
+}
+
+$("go").addEventListener("click", write);
+$("stop").addEventListener("click", () => { if (controller) controller.abort(); });
+loadInfo();
+</script>
+</body>
+</html>

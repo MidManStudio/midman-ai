@@ -16,6 +16,7 @@ members = [
     "crates/midman-training",
     "crates/midman-checkpoint",
     "crates/midman-inference",
+    "crates/midman-runtime",
     "crates/midman-agent",
     "crates/midman-tools",
     "crates/midman-sandbox",

@@ -1,0 +1,24 @@
+[package]
+name        = "midman-runtime"
+version     = "0.0.1"
+edition     = "2021"
+description = "Loads a trained MidMan model from bytes and writes text with it: one path for the command line, the server and the browser."
+
+[lints]
+workspace = true
+
+[lib]
+name       = "midman_runtime"
+crate-type = ["lib"]
+
+[dependencies]
+midman-foundation   = { path = "../midman-foundation" }
+midman-model-config = { path = "../midman-model-config" }
+midman-checkpoint   = { path = "../midman-checkpoint" }
+midman-inference    = { path = "../midman-inference" }
+midman-tokenizer    = { path = "../midman-tokenizer" }
+
+[dev-dependencies]
+# A small random model stands in for a trained one in the tests.
+midman-model = { path = "../midman-model" }
+midman-nn    = { path = "../midman-nn" }

@@ -329,6 +329,16 @@ dependencies = [
 [[package]]
 name = "midman-cli"
 version = "0.0.1"
+dependencies = [
+ "midman-checkpoint",
+ "midman-foundation",
+ "midman-model",
+ "midman-model-config",
+ "midman-nn",
+ "midman-runtime",
+ "midman-tokenizer",
+ "midman-tools",
+]
 
 [[package]]
 name = "midman-data"
@@ -406,6 +416,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "midman-runtime"
+version = "0.0.1"
+dependencies = [
+ "midman-checkpoint",
+ "midman-foundation",
+ "midman-inference",
+ "midman-model",
+ "midman-model-config",
+ "midman-nn",
+ "midman-tokenizer",
+]
+
+[[package]]
 name = "midman-sandbox"
 version = "0.0.1"
 dependencies = [
@@ -415,6 +438,16 @@ dependencies = [
 [[package]]
 name = "midman-server"
 version = "0.0.1"
+dependencies = [
+ "midman-checkpoint",
+ "midman-foundation",
+ "midman-model",
+ "midman-model-config",
+ "midman-nn",
+ "midman-runtime",
+ "midman-tokenizer",
+ "midman-tools",
+]
 
 [[package]]
 name = "midman-tensor"

@@ -1,7 +1,7 @@
 # CI and workflows
 
 ## Overview
-Fifteen GitHub Actions workflows and fourteen helper scripts cover formatting, linting, tests, docs, security scans, benchmarks, a training smoke test, a data pipeline smoke test, the C ABI, the ingestion of the corpus sources, the training of a model and the text a trained model writes, for the whole workspace. Nine of the scripts have self-tests that run against real captured output.
+Sixteen GitHub Actions workflows and fourteen helper scripts cover formatting, linting, tests, docs, security scans, benchmarks, a training smoke test, a data pipeline smoke test, the C ABI, the ingestion of the corpus sources, the training of a model and the text a trained model writes, for the whole workspace. Nine of the scripts have self-tests that run against real captured output.
 
 Every workflow is manual only (`workflow_dispatch`). There are no push or pull_request triggers, so every run is one you chose to start. Each run writes a job summary and uploads its raw logs and a JSON result as an artifact.
 
@@ -177,6 +177,18 @@ The changes of drop 17 (`auto_continue`, the shell reserve, the corpus block and
 - Release build with the `avx` feature as Train does; one job, 90 minutes at most. The number of rows is 16 with ablations; each row is a model load and an evaluation of every set.
 
 **Tests:** `actionlint` with shellcheck is clean on all fifteen workflows (two shellcheck findings fixed). The steps were run locally: the settings check (accepts the defaults, refuses nine kinds of bad input), the file finding (finds the weights and the sets in an artifact laid out like a Train run's; refuses one with no held-out sets, saying why), and the comparison and the summary on the real output of a smoke run; the build-and-run step is the example run by hand with the same arguments. **Not run on GitHub**: the step that finds and fetches a Train run is the one of `generate.yml`, which has been run (its `latest` and run-number forms have not).
+
+### `cli.yml`
+**What it does:** Runs the command line and the server on a trained model, on a real runner. It takes the artifact of a Train run (`weights.safetensors` and `tokenizer.txt`), builds `midman` and `midman-server` in release mode, and then runs `midman info`, three samples of `generate` (with a check that the same request writes the same text twice), a prompt from standard input, `repl` with two lines, a fill-in-the-middle (optional), and the exit codes (2 for a usage error, 3 for a missing file). Then it starts `midman-server` on a port the system chooses and calls it with curl: `/health`, `/v1/info`, `/`, a whole `/v1/generate`, a streamed one (the pieces must add up to the whole text and the last event must say done) and a bad request (must be 400). The job summary has the model, a table of the speed of each sample, the first text and the fill, and the HTTP codes; the raw outputs are uploaded.
+
+**Inputs:** six. `run_id` (an id, a run number or `latest`, found as `quant-eval.yml` does it), `prompt` (`fn main() {`), `max_new` (80, from 1 to 512), `seed` (1), `fill` (true) and `serve` (true).
+
+**Decisions:**
+- **It checks that everything runs and the numbers are sane, not the quality.** A model after a short Train run writes text that looks like code and says nothing.
+- **The run-finding step now says why nothing was found.** When the newest Train run is 14 days old or more, the problem says that artifacts last 14 days and have been deleted, and the table of runs says what `none` means. The same change was made in `quant-eval.yml` and `generate.yml` after a `quant-eval.yml` run failed with "no Train run with an artifact was found" on runs 17 days old or more.
+- **Binaries are not uploaded:** a runner's binary is x86-64 Linux and the phone is not. The phone builds from source (`docs/midman-cli.md`).
+
+**Tests:** `actionlint` with shellcheck is clean on all sixteen workflows. The steps were run locally on a random model with the same `run:` text (the settings check, the command line, the server, the summary), and the find step with a fake `gh` that returns the twelve runs of the failed run, none with an artifact: it names the 17 days. **Not run on GitHub.** The one thing it needs is a Train run from the last 14 days.
 
 ### `crawl.yml`
 **What it does:** Fetches the pages of the documentation sites in `data/web-sites.txt` as text, on a GitHub runner, with `scripts/crawl.py` (the development sandbox cannot reach arbitrary hosts). It applies the license gate (`crawl.py check`, no network), crawls every site that passes it, and uploads the pages and the web manifest as the artifact `web-crawl-<run id>` (14 days). The job summary has a table of the sites (license, pages, bytes, requests, what was skipped and why, errors) and the output of the check.
