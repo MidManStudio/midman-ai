@@ -32,7 +32,10 @@ Status as of 2026-10-31. Working means it has code, tests and a document in `doc
 | `midman-tools` | The tools an agent may call: a strict JSON reader, checked schemas, a registry that dispatches calls, and a shell, four file tools, a patch tool (`git apply` placement) and a tool that runs mdix-scaffold, working in a sandbox workspace; terminal sessions as training text | 🟢 Working (Linux; no agent loop yet) |
 | `midman-agent` | The agent loop: a model, the tools, a task with checks that score the result, and the record of an episode | 🟢 Working (Linux; scripted models only, no trained model has run in it) |
 | `midman-ubel`, `midman-game` | Ubel Stratum and game-engine integration | 🔵 Planned |
-| `apps/midman-cli`, `apps/midman-server`, `apps/midman-trainer` | Command line, server, trainer | 🔵 Planned |
+| `midman-runtime` | Loads a trained model from bytes and writes text with it (long prompts cut to fit the window, fill-in-the-middle, streaming): the one path of every app | 🟡 In progress (tested with a random model; no trained model has run through it) |
+| `apps/midman-cli` | `midman info`, `generate`, `repl`: write text with a trained model from the command line, with `--json` | 🟡 In progress (tested with a random model; `cli.yml` not run yet) |
+| `apps/midman-server` | A local HTTP server with a streaming API and a one-page chat to try a model from a browser | 🟡 In progress (tested with a random model; `cli.yml` not run yet) |
+| `apps/midman-trainer` | Trainer | 🔵 Planned |
 
 Each crate has a document in `docs/` that holds what it does, the decisions behind it, its benchmarks and tests, and a list of fixes and open problems by file.
 
