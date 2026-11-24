@@ -1,0 +1,364 @@
+# .github/workflows/cli.yml
+#
+# midman-ai CLI: runs the command line and the server on a trained model, on a real runner.
+# It takes the artifact of a Train run (weights.safetensors and tokenizer.txt), builds
+# `midman` and `midman-server` in release mode, and then:
+#   1. `midman info`, `generate` (three seeds), a fill-in-the-middle `generate`, and `repl`,
+#      each with --json so the numbers can be read back;
+#   2. starts `midman-server`, calls /health, /v1/info and /v1/generate (whole and streamed)
+#      with curl, and stops it;
+#   3. writes the summary (the model, the speed, the texts, the HTTP answers) and uploads the
+#      raw outputs.
+#
+# This is the check that the apps work on a real model, not the random one of their tests. A
+# model after a short Train run writes text that looks like code and says nothing: what is
+# checked here is that everything runs and that the numbers are sane, not the quality.
+#
+# Notes: docs/ci-and-workflows.md, section "cli.yml", docs/midman-cli.md, docs/midman-server.md.
+
+name: midman-ai CLI
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: 'The Train run: its run id, its run number (#12 is 12), or latest (the newest with an artifact)'
+        type: string
+        default: 'latest'
+      prompt:
+        description: 'The text to continue'
+        type: string
+        default: 'fn main() {'
+      max_new:
+        description: 'The most new tokens for each text'
+        type: string
+        default: '80'
+      seed:
+        description: 'The first seed (the three samples use seed, seed+1, seed+2)'
+        type: string
+        default: '1'
+      fill:
+        description: 'Also try a fill-in-the-middle (only useful if the Train run used fim_rate above 0)'
+        type: boolean
+        default: true
+      serve:
+        description: 'Also start the server and call it with curl'
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  cli:
+    name: run the command line and the server on a trained model
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      RUN_ID: ${{ inputs.run_id }}
+      PROMPT: ${{ inputs.prompt }}
+      MAX_NEW: ${{ inputs.max_new }}
+      SEED: ${{ inputs.seed }}
+      FILL: ${{ inputs.fill }}
+      SERVE: ${{ inputs.serve }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Check the settings
+        run: |
+          set -eu
+          whole() {
+            case "$2" in
+              ''|*[!0-9]*)
+                echo "::error title=midman-ai CLI::$1 is '$2', not a whole number"
+                exit 1
+                ;;
+            esac
+          }
+          if [ "$RUN_ID" != latest ]; then
+            whole run_id "$RUN_ID"
+          fi
+          whole max_new "$MAX_NEW"
+          whole seed "$SEED"
+          if [ "$MAX_NEW" -lt 1 ] || [ "$MAX_NEW" -gt 512 ]; then
+            echo "::error title=midman-ai CLI::max_new is $MAX_NEW, not from 1 to 512 (the server's limit)"
+            exit 1
+          fi
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Toolchain info
+        run: |
+          set -eu
+          rustc --version
+          cargo --version
+          grep -m1 'model name' /proc/cpuinfo || true
+          nproc
+
+      - name: Cache cargo registry
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-registry-midman-cli-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            cargo-registry-midman-cli-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Find the Train run
+        id: run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          : > find.log
+          say() { echo "$*" | tee -a find.log; }
+          # The artifact of a run is train-run-<id>. GitHub deletes an artifact after its
+          # retention (14 days), and a deleted one is no longer listed: that shows as none.
+          artifact_state() {
+            gh api "repos/$REPO/actions/runs/$1/artifacts" \
+              | jq -r --arg name "train-run-$1" '[.artifacts[] | select(.name == $name)] | if length == 0 then "none" elif .[0].expired then "expired" else "yes" end'
+          }
+          runs=$(gh api "repos/$REPO/actions/workflows/train.yml/runs?per_page=100" \
+            --jq '.workflow_runs[] | [.id, .run_number, .status, (.conclusion // "-"), .created_at] | @tsv')
+          chosen=""
+          case "$RUN_ID" in
+            latest)
+              while IFS=$'\t' read -r id number status conclusion created; do
+                [ -n "$id" ] || continue
+                if [ "$(artifact_state "$id")" = yes ]; then
+                  chosen=$id
+                  break
+                fi
+              done <<< "$runs"
+              ;;
+            *)
+              # A run id is long; a run number is short. Both are what a person might copy.
+              if [ "${#RUN_ID}" -ge 9 ]; then
+                chosen=$RUN_ID
+              else
+                chosen=$(awk -F'\t' -v n="$RUN_ID" '$2 == n { print $1 }' <<< "$runs" | head -n 1)
+                if [ -z "$chosen" ]; then
+                  say "There is no Train run with the number #$RUN_ID."
+                fi
+              fi
+              ;;
+          esac
+          problem=""
+          if [ -z "$chosen" ]; then
+            problem="no Train run with an artifact was found"
+            newest=$(awk -F'\t' 'NR == 1 { print $5 }' <<< "$runs")
+            if [ "$RUN_ID" = latest ] && [ -n "$newest" ]; then
+              age=$(( ( $(date +%s) - $(date -d "$newest" +%s) ) / 86400 ))
+              if [ "$age" -ge 14 ]; then
+                problem="$problem: the newest Train run is $age days old and artifacts last 14 days, so they have been deleted. Run Train again"
+              fi
+            fi
+          else
+            state=$(artifact_state "$chosen")
+            if [ "$state" != yes ]; then
+              case "$state" in
+                expired) problem="the artifact of run $chosen has expired (artifacts last 14 days); train again, or pick a newer run" ;;
+                *) problem="run $chosen has no train-run-$chosen artifact (deleted after 14 days, or is it not a Train run?)" ;;
+              esac
+            fi
+          fi
+          if [ -n "$problem" ]; then
+            say "Problem: $problem."
+            say ""
+            say "Recent Train runs (run id, run number, status, conclusion, started, artifact):"
+            count=0
+            while IFS=$'\t' read -r id number status conclusion created; do
+              [ -n "$id" ] || continue
+              say "  $id  #$number  $status  $conclusion  $created  $(artifact_state "$id")"
+              count=$((count + 1))
+              if [ "$count" -ge 12 ]; then break; fi
+            done <<< "$runs"
+            say ""
+            say "none means no artifact is listed for the run. Give the run id (first column), the run number (second column), or latest."
+            echo "::error title=midman-ai CLI::$problem"
+            exit 1
+          fi
+          say "Using Train run $chosen."
+          echo "id=$chosen" >> "$GITHUB_OUTPUT"
+
+      - name: Fetch the Train run
+        uses: actions/download-artifact@v7
+        with:
+          name: train-run-${{ steps.run.outputs.id }}
+          run-id: ${{ steps.run.outputs.id }}
+          github-token: ${{ github.token }}
+          path: train-run
+
+      - name: Find the weights and the tokenizer
+        id: files
+        env:
+          TRAIN_RUN: ${{ steps.run.outputs.id }}
+        run: |
+          set -eu
+          weights=$(find train-run -name weights.safetensors | head -n 1)
+          tokenizer=$(find train-run -name tokenizer.txt | head -n 1)
+          if [ -z "$weights" ] || [ -z "$tokenizer" ]; then
+            echo "::error title=midman-ai CLI::the artifact of run $TRAIN_RUN has no weights.safetensors and tokenizer.txt (the run did not finish); it holds:"
+            find train-run -type f
+            exit 1
+          fi
+          echo "weights=$weights" >> "$GITHUB_OUTPUT"
+          echo "tokenizer=$tokenizer" >> "$GITHUB_OUTPUT"
+          ls -l "$weights" "$tokenizer"
+
+      - name: Build the apps
+        run: |
+          set -euo pipefail
+          cargo build --release --locked -p midman-cli -p midman-server 2>&1 | tee build.log
+          ls -l target/release/midman target/release/midman-server
+
+      - name: Run the command line
+        env:
+          WEIGHTS: ${{ steps.files.outputs.weights }}
+          TOKENIZER: ${{ steps.files.outputs.tokenizer }}
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          midman=target/release/midman
+          m=(--weights "$WEIGHTS" --tokenizer "$TOKENIZER")
+          "$midman" --version | tee out/version.txt
+          "$midman" info "${m[@]}" --json | tee out/info.json
+          "$midman" info "${m[@]}" | tee out/info.txt
+          # Three texts, as JSON (the numbers) and as text (what a person sees).
+          "$midman" generate "${m[@]}" --prompt "$PROMPT" --max-new "$MAX_NEW" --seed "$SEED" --samples 3 --json > out/generate.json
+          "$midman" generate "${m[@]}" --prompt "$PROMPT" --max-new "$MAX_NEW" --seed "$SEED" --samples 3 > out/generate.txt 2> out/generate.err
+          cat out/generate.txt out/generate.err
+          # The same request twice writes the same text.
+          "$midman" generate "${m[@]}" --prompt "$PROMPT" --max-new "$MAX_NEW" --seed "$SEED" --json > out/again.json
+          if [ "$(jq -r '.samples[0].text' out/generate.json)" != "$(jq -r '.samples[0].text' out/again.json)" ]; then
+            echo "::error title=midman-ai CLI::the same request and seed did not write the same text twice"
+            exit 1
+          fi
+          # A prompt from standard input, and the lines of repl.
+          printf 'fn add(a: i32, b: i32)' | "$midman" generate "${m[@]}" --prompt-file - --max-new 20 > out/stdin.txt 2> /dev/null
+          printf 'fn main\nuse std::\n/quit\n' | "$midman" repl "${m[@]}" --max-new 20 --json > out/repl.jsonl
+          test "$(wc -l < out/repl.jsonl)" -eq 2
+          if [ "$FILL" = true ]; then
+            printf 'fn add(a: i32, b: i32) -> i32 {\n    ' > out/fill-prompt.txt
+            printf '\n}\n' > out/fill-suffix.txt
+            "$midman" generate "${m[@]}" --prompt-file out/fill-prompt.txt --suffix-file out/fill-suffix.txt --max-new 30 --json > out/fill.json
+            cat out/fill.json
+          fi
+          # Exit codes: a usage error is 2, a missing file is 3.
+          set +e
+          "$midman" generate --bogus > /dev/null 2>&1; usage=$?
+          "$midman" info --weights /no/such --tokenizer /no/such > /dev/null 2>&1; missing=$?
+          set -e
+          echo "usage error exits $usage (want 2), missing file exits $missing (want 3)"
+          test "$usage" -eq 2
+          test "$missing" -eq 3
+
+      - name: Run the server
+        if: ${{ inputs.serve }}
+        env:
+          WEIGHTS: ${{ steps.files.outputs.weights }}
+          TOKENIZER: ${{ steps.files.outputs.tokenizer }}
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          target/release/midman-server --weights "$WEIGHTS" --tokenizer "$TOKENIZER" --port 0 --quiet > out/server.out 2> out/server.err &
+          server=$!
+          trap 'kill "$server" 2> /dev/null || true' EXIT
+          addr=""
+          for _ in $(seq 1 100); do
+            addr=$(sed -n 's|^listening on \(http://[^/]*\)/$|\1|p' out/server.out | head -n 1)
+            [ -n "$addr" ] && break
+            sleep 0.2
+          done
+          if [ -z "$addr" ]; then
+            echo "::error title=midman-ai CLI::the server did not say where it listens"
+            cat out/server.err
+            exit 1
+          fi
+          echo "server at $addr"
+          code() { curl -sS --max-time 120 -o "$1" -w '%{http_code}' "${@:2}"; }
+          health=$(code out/health.json "$addr/health")
+          info=$(code out/server-info.json "$addr/v1/info")
+          page=$(code out/page.html "$addr/")
+          body=$(jq -cn --arg p "$PROMPT" --argjson n "$MAX_NEW" --argjson s "$SEED" '{prompt: $p, max_new: $n, seed: $s}')
+          whole=$(code out/server-generate.json "$addr/v1/generate" -H 'content-type: application/json' -d "$body")
+          streamed=$(code out/server-stream.txt "$addr/v1/generate" -H 'content-type: application/json' -d "$(jq -c '. + {stream: true}' <<< "$body")")
+          bad=$(code out/server-bad.json "$addr/v1/generate" -H 'content-type: application/json' -d '{"promt":"x"}')
+          echo "health $health, info $info, page $page, generate $whole, stream $streamed, bad request $bad"
+          printf '%s %s %s %s %s %s\n' "$health" "$info" "$page" "$whole" "$streamed" "$bad" > out/http-codes.txt
+          test "$health" = 200 && test "$info" = 200 && test "$page" = 200 && test "$whole" = 200 && test "$streamed" = 200 && test "$bad" = 400
+          # The streamed pieces add up to the whole text, and the last event says it is done.
+          whole_text=$(jq -r '.text' out/server-generate.json)
+          streamed_text=$(grep '^data: ' out/server-stream.txt | sed 's/^data: //' | jq -rj 'select(.text != null) | .text')
+          if [ "$whole_text" != "$streamed_text" ]; then
+            echo "::error title=midman-ai CLI::the streamed text is not the whole text"
+            exit 1
+          fi
+          grep '^data: ' out/server-stream.txt | tail -n 1 | sed 's/^data: //' | jq -e '.done == true' > /dev/null
+
+      - name: Write the summary
+        if: always()
+        run: |
+          set -u
+          {
+            echo "## midman-ai CLI"
+            echo
+            if [ -f out/info.txt ]; then
+              echo "Train run ${{ steps.run.outputs.id }}."
+              echo
+              echo '```'
+              cat out/info.txt
+              echo '```'
+              echo
+            fi
+            if [ -f out/generate.json ]; then
+              echo "| sample | seed | new tokens | seconds | tokens/s | finish |"
+              echo "|---|---|---|---|---|---|"
+              jq -r '.samples | to_entries[] | "| \(.key + 1) | \(.value.seed) | \(.value.new_tokens) | \(.value.seconds * 100 | round / 100) | \(.value.tokens_per_second | round) | \(.value.finish) |"' out/generate.json
+              echo
+              echo "First text (cut at 600 characters):"
+              echo
+              echo '```'
+              jq -r '.samples[0].text' out/generate.json | head -c 600
+              echo
+              echo '```'
+              echo
+            fi
+            if [ -f out/fill.json ]; then
+              echo "Fill-in-the-middle (the model's answer to a gap between a signature and a closing brace; only meaningful if the run trained with fim_rate above 0):"
+              echo
+              echo '```'
+              jq -r '.samples[0].text' out/fill.json | head -c 300
+              echo
+              echo '```'
+              echo
+            fi
+            if [ -f out/http-codes.txt ]; then
+              echo "Server: health, info, page, generate, stream, bad request answered \`$(cat out/http-codes.txt)\` (want 200 200 200 200 200 400)."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the outputs
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: midman-ai-cli-${{ github.run_id }}
+          path: |
+            out/
+            find.log
+            build.log
+          retention-days: 14
+          if-no-files-found: ignore
