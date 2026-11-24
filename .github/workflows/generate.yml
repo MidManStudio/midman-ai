@@ -197,12 +197,19 @@ jobs:
           problem=""
           if [ -z "$chosen" ]; then
             problem="no Train run with an artifact was found"
+            newest=$(awk -F'\t' 'NR == 1 { print $5 }' <<< "$runs")
+            if [ "$RUN_ID" = latest ] && [ -n "$newest" ]; then
+              age=$(( ( $(date +%s) - $(date -d "$newest" +%s) ) / 86400 ))
+              if [ "$age" -ge 14 ]; then
+                problem="$problem: the newest Train run is $age days old and artifacts last 14 days, so they have been deleted. Run Train again"
+              fi
+            fi
           else
             state=$(artifact_state "$chosen")
             if [ "$state" != yes ]; then
               case "$state" in
                 expired) problem="the artifact of run $chosen has expired (artifacts last 14 days); train again, or pick a newer run" ;;
-                *) problem="run $chosen has no train-run-$chosen artifact (is it a Train run?)" ;;
+                *) problem="run $chosen has no train-run-$chosen artifact (deleted after 14 days, or is it not a Train run?)" ;;
               esac
             fi
           fi
@@ -218,7 +225,7 @@ jobs:
               if [ "$count" -ge 12 ]; then break; fi
             done <<< "$runs"
             say ""
-            say "Give the run id (first column), the run number (second column), or latest."
+            say "none means no artifact is listed for the run. Give the run id (first column), the run number (second column), or latest."
             echo "::error title=midman-ai Generate::$problem"
             exit 1
           fi
