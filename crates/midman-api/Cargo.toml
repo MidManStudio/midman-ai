@@ -20,3 +20,9 @@ midman-tensor       = { path = "../midman-tensor" }
 midman-nn           = { path = "../midman-nn" }
 midman-model        = { path = "../midman-model" }
 midman-optim        = { path = "../midman-optim" }
+midman-runtime      = { path = "../midman-runtime" }
+
+[dev-dependencies]
+# A small random model stands in for a trained one in the tests.
+midman-checkpoint = { path = "../midman-checkpoint" }
+midman-tokenizer  = { path = "../midman-tokenizer" }

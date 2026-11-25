@@ -291,12 +291,15 @@ dependencies = [
 name = "midman-api"
 version = "0.0.1"
 dependencies = [
+ "midman-checkpoint",
  "midman-foundation",
  "midman-model",
  "midman-model-config",
  "midman-nn",
  "midman-optim",
+ "midman-runtime",
  "midman-tensor",
+ "midman-tokenizer",
 ]
 
 [[package]]

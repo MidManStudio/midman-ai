@@ -68,4 +68,4 @@ Errors are JSON with `ok: false` and an `error` of a `kind` and a `message`: 400
 ### Open
 - No passwords or tokens: the server is for this device. A token would be the first addition before exposing it.
 - No keep-alive, no `HEAD`, no compression: not needed so far.
-- The browser path without a server (inference in WebAssembly, loading the two files in the page) is not built.
+- The browser path without a server is the chat page (`docs/midman-web.md`): the same model runs in WebAssembly in a worker, with the two files given to the page. The server's own page is the way to try a model from a browser on a device that runs the server (Termux), the chat page the way to try one with no server at all.

@@ -36,6 +36,8 @@
 
 mod model;
 mod request;
+mod writer;
 
 pub use model::{Info, LoadedModel};
 pub use request::{Finish, Output, Request};
+pub use writer::{Step, Writer};

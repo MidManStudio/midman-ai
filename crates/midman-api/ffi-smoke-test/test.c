@@ -313,6 +313,42 @@ static void test_invented_handles(void) {
     CHECK(all_errors, "handles 0, 7 and UINT32_MAX are errors for every lab call, not crashes");
 }
 
+static void test_models(void) {
+    CHECK(MIDMAN_REQUEST_LEN == 10 && MIDMAN_REQUEST_SEED == 6 && MIDMAN_REQUEST_HAS_SUFFIX == 9,
+          "the header's request field indices are where the docs say");
+    CHECK(MIDMAN_FINISHED == 1 && MIDMAN_STOPPED == 1, "finished and stopped share the number 1");
+    CHECK(midman_describe() == MIDMAN_OK, "describe still succeeds");
+    grab();
+    CHECK(strncmp(g_text, "{\"abi\":1,", 9) == 0, "and the ABI version is still 1 after the model functions");
+    CHECK(has(g_text, "\"request_fields\":[\"max_new\",\"temperature\",\"top_k\",\"top_p\","
+                      "\"repetition_penalty\",\"repetition_window\",\"seed\",\"special\",\"keep_special\","
+                      "\"has_suffix\"]"),
+          "describe lists the request fields in the header's order");
+    CHECK(has(g_text, "\"max_weights_bytes\":536870912") && has(g_text, "\"max_text_bytes\":1048576"),
+          "describe reports the limits of model files and text");
+    CHECK(midman_model_load(NULL, 0, NULL, 0, -1) == 0, "an empty model is refused");
+    grab();
+    CHECK(g_error[0] != '\0', "and the reason is in the error buffer");
+    static const uint8_t junk[4] = {1, 2, 3, 4};
+    CHECK(midman_model_load(junk, 4, junk, 4, -1) == 0, "bytes that are not a model are refused");
+    CHECK(midman_model_load(junk, 4, junk, 4, 99) == 0, "so is a preset index that does not exist");
+    grab();
+    CHECK(has(g_error, "preset index"), "and it says which problem it was");
+    static const double settings[MIDMAN_REQUEST_LEN] = {20.0, 0.8, 40.0, 0.95, 1.0, 64.0, 1.0, 0.0, 0.0, 0.0};
+    static const uint32_t handles[] = {0u, 7u, UINT32_MAX};
+    int all_errors = 1;
+    for (size_t i = 0; i < 3; i++) {
+        uint32_t h = handles[i];
+        int ok = midman_model_info(h) == MIDMAN_ERR_ARGUMENT &&
+                 midman_write_start(h, settings, NULL, 0, NULL, 0) == MIDMAN_ERR_ARGUMENT &&
+                 midman_write_step(h, 1) == MIDMAN_ERR_ARGUMENT && midman_write_stop(h) == MIDMAN_ERR_ARGUMENT &&
+                 midman_write_report(h) == MIDMAN_ERR_ARGUMENT && midman_model_destroy(h) == MIDMAN_ERR_ARGUMENT;
+        grab();
+        all_errors = all_errors && ok && has(g_error, "model handle");
+    }
+    CHECK(all_errors, "handles 0, 7 and UINT32_MAX are errors for every model call, not crashes");
+}
+
 static void test_bad_creation(void) {
     double huge[MIDMAN_CONFIG_LEN];
     memcpy(huge, TINY, sizeof huge);
@@ -430,6 +466,7 @@ int main(void) {
     test_gradient_norms_before_a_step();
     test_slots();
     test_invented_handles();
+    test_models();
     test_bad_creation();
     test_missing_sequence();
     test_blow_up();

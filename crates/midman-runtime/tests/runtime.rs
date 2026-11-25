@@ -313,3 +313,121 @@ fn finish_reasons_have_stable_names_and_sentences() {
         assert_eq!(finish.describe(), sentence);
     }
 }
+
+/// Writes `request` a few tokens at a time.
+fn stepped<'m>(
+    model: &'m LoadedModel,
+    request: &Request,
+    size: usize,
+) -> (String, midman_runtime::Writer<'m>) {
+    let mut writer = model.start(request).unwrap();
+    let mut text = String::new();
+    while writer.finish().is_none() {
+        text.push_str(&writer.step(size).unwrap().text);
+    }
+    (text, writer)
+}
+
+#[test]
+fn steps_write_exactly_what_generate_writes() {
+    let (model, _) = loaded();
+    let cases = [
+        request("fn main() {", 40),
+        Request { seed: 9, temperature: 1.5, top_k: 0, top_p: 1.0, ..request("x", 100) },
+        Request { suffix: Some("}".to_string()), ..request("fn f() {", 30) },
+        request(&"z".repeat(300), 100),
+    ];
+    for req in cases {
+        let whole = model.generate(&req, |_| true).unwrap();
+        for size in [1, 2, 7, 1000] {
+            let (text, writer) = stepped(&model, &req, size);
+            assert_eq!(text, whole.text, "size {size}");
+            assert_eq!(writer.finish(), Some(whole.finish), "size {size}");
+            assert_eq!(writer.new_tokens(), whole.new_tokens);
+            assert_eq!(writer.prompt_tokens(), whole.prompt_tokens);
+            assert_eq!(writer.dropped_tokens(), whole.dropped_tokens);
+        }
+    }
+}
+
+#[test]
+fn a_step_writes_at_most_the_tokens_asked_for_and_the_limit() {
+    let (model, _) = loaded();
+    let req = Request { seed: 4, temperature: 1.5, top_k: 0, top_p: 1.0, ..request("x", 10) };
+    let mut writer = model.start(&req).unwrap();
+    let first = writer.step(3).unwrap();
+    assert!(writer.new_tokens() <= 3 && first.finish.is_none() || writer.finish().is_some());
+    while writer.finish().is_none() {
+        let before = writer.new_tokens();
+        writer.step(4).unwrap();
+        assert!(writer.new_tokens() - before <= 4);
+    }
+    assert!(writer.new_tokens() <= 10);
+}
+
+#[test]
+fn a_step_of_zero_is_an_error_and_a_step_after_the_end_writes_nothing() {
+    let (model, _) = loaded();
+    let mut writer = model.start(&request("x", 3)).unwrap();
+    assert!(writer.step(0).unwrap_err().to_string().contains("at least 1"));
+    assert_eq!(writer.new_tokens(), 0);
+    while writer.finish().is_none() {
+        writer.step(100).unwrap();
+    }
+    let done = writer.finish();
+    let after = writer.step(5).unwrap();
+    assert_eq!((after.text.as_str(), after.finish), ("", done));
+    assert_eq!(writer.step(5).unwrap(), after);
+}
+
+#[test]
+fn stop_ends_the_writing_where_it_is() {
+    let (model, _) = loaded();
+    let req = Request { seed: 2, temperature: 1.5, top_k: 0, top_p: 1.0, ..request("x", 100) };
+    let mut writer = model.start(&req).unwrap();
+    writer.step(5).unwrap();
+    let written = writer.new_tokens();
+    let stopped = writer.stop();
+    assert_eq!(stopped.finish, Some(Finish::Stopped));
+    assert_eq!(writer.finish(), Some(Finish::Stopped));
+    assert_eq!(writer.new_tokens(), written);
+    // Stopping twice, or stepping after, writes nothing more.
+    assert_eq!(writer.stop().text, "");
+    let after = writer.step(5).unwrap();
+    assert_eq!((after.text.as_str(), after.finish), ("", Some(Finish::Stopped)));
+    // Stopping before the first step is fine and writes nothing.
+    let mut fresh = model.start(&request("x", 5)).unwrap();
+    let nothing = fresh.stop();
+    assert_eq!((nothing.text.as_str(), fresh.new_tokens()), ("", 0));
+    // Stopping a writing that had already ended changes nothing.
+    let mut ended = model.start(&request("x", 2)).unwrap();
+    while ended.finish().is_none() {
+        ended.step(10).unwrap();
+    }
+    let was = ended.finish();
+    assert_eq!(ended.stop().finish, was);
+}
+
+#[test]
+fn a_text_that_ends_in_half_a_character_is_flushed_as_stop_flushes_it() {
+    // Tokens are bytes here, so a text can end after the first bytes of a character. The end
+    // of the text writes the half character as the replacement character, exactly as an
+    // explicit stop does: the same tokens, ended two ways, must give the same text.
+    let (model, _) = loaded();
+    let mut halves = 0;
+    for seed in 1..=30 {
+        for n in [5usize, 9, 14] {
+            let hot = Request { seed, temperature: 1.5, top_k: 0, top_p: 1.0, ..request("x", n) };
+            let (ended, _) = stepped(&model, &hot, n);
+            let longer = Request { max_new: n + 5, ..hot.clone() };
+            let mut writer = model.start(&longer).unwrap();
+            let mut stopped = writer.step(n).unwrap().text;
+            if writer.finish().is_none() {
+                stopped.push_str(&writer.stop().text);
+            }
+            assert_eq!(ended, stopped, "seed {seed}, {n} tokens");
+            halves += usize::from(ended.ends_with('\u{FFFD}'));
+        }
+    }
+    assert!(halves > 0, "no text ended in half a character in 90 tries");
+}

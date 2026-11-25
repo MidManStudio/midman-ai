@@ -42,10 +42,11 @@ test("describe lists the presets with their exact parameter counts", () => {
   assert.equal(info.abi, 1);
   assert.deepEqual(
     info.presets.map((p) => p.name),
-    ["smoke", "tiny", "small", "base", "medium", "large"],
+    ["smoke", "tiny", "mini", "small", "base", "medium", "large"],
   );
   assert.equal(info.presets[0].params, 117056);
   assert.equal(info.presets[1].params, 1315968);
+  assert.equal(info.presets[2].params, 3443136);
   assert.equal(info.config_fields.length, 10);
   assert.equal(info.hyper_fields.length, 8);
   assert.equal(info.limits.max_params, 8000000);

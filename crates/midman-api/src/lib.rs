@@ -10,6 +10,9 @@
 #![allow(unsafe_code)]
 //! midman-api: interfaces for applications that embed MidMan.
 //!
+//! [`Runner`] holds a trained model and writes text with it a few tokens at a time, which is
+//! how the browser runs a model (`docs/midman-runtime.md`).
+//!
 //! [`Lab`] trains a model on a fixed task from the outside, so a caller can watch
 //! the loss, the gradients and the attention maps as it learns. [`config_report`]
 //! and [`rope_table`] answer questions that need no model. [`ffi`] wraps all of it
@@ -41,9 +44,11 @@ pub mod ffi;
 mod json;
 mod lab;
 mod report;
+mod runner;
 
 pub use lab::{
     AttentionMaps, Eval, Hyper, Lab, LabConfig, ParamStat, StepRecord, StepReport, MAX_PARAMS,
     MAX_TOKENS,
 };
 pub use report::{config_report, rope_table, ConfigReport};
+pub use runner::{Runner, WriteReport};

@@ -5,11 +5,10 @@
 //! A trained model with its tokenizer, ready to write text.
 
 use crate::request::{Finish, Output, Request};
+use crate::writer::Writer;
 use midman_checkpoint::TensorFile;
 use midman_foundation::{Error, Result};
-use midman_inference::{
-    Engine, FinishReason, GenerateOptions, SamplerConfig, Session, Utf8Stream, Weights,
-};
+use midman_inference::{Engine, SamplerConfig, Session, Weights};
 use midman_model_config::Preset;
 use midman_tokenizer::{SpecialMode, Tokenizer, END_OF_TEXT, FIM_MIDDLE, FIM_PREFIX, FIM_SUFFIX};
 
@@ -178,19 +177,18 @@ impl LoadedModel {
         Ok((ids, dropped))
     }
 
-    /// Writes text for `request`. `on_text` gets each piece of new text as soon as it is
-    /// whole (a token that ends in the middle of a character waits for the rest); returning
-    /// `false` from it stops the writing.
+    /// The bytes of a token (empty for an id the vocabulary does not have).
+    pub(crate) fn token_bytes(&self, token: u32) -> &[u8] {
+        self.tokenizer.token_bytes(token).unwrap_or_default()
+    }
+
+    /// Starts writing for `request`, to be taken a few tokens at a time (see [`Writer`]).
     ///
     /// # Errors
     ///
     /// Returns an error if the request is not valid, the prompt cannot be made (see
     /// [`LoadedModel::prompt_tokens`]) or the sampler settings are out of range.
-    pub fn generate<F: FnMut(&str) -> bool>(
-        &self,
-        request: &Request,
-        mut on_text: F,
-    ) -> Result<Output> {
+    pub fn start(&self, request: &Request) -> Result<Writer<'_>> {
         request.validate()?;
         let (prompt, dropped_tokens) = self.prompt_tokens(request)?;
         let sampler = SamplerConfig {
@@ -202,35 +200,53 @@ impl LoadedModel {
             banned: if request.keep_special { Vec::new() } else { self.banned.clone() },
             seed: request.seed,
         };
-        let mut session = Session::new(&self.engine, sampler)?;
-        let options = GenerateOptions {
-            max_new_tokens: request.max_new,
-            stop_tokens: self.end.into_iter().collect(),
-        };
-        let mut stream = Utf8Stream::new();
+        let session = Session::new(&self.engine, sampler)?;
+        Ok(Writer::new(
+            self,
+            session,
+            prompt,
+            dropped_tokens,
+            request.max_new,
+            self.end.into_iter().collect(),
+        ))
+    }
+
+    /// Writes text for `request`. `on_text` gets each piece of new text as soon as it is
+    /// whole (a token that ends in the middle of a character waits for the rest); returning
+    /// `false` from it stops the writing. This is [`LoadedModel::start`] and a step for each
+    /// token.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the request is not valid, the prompt cannot be made (see
+    /// [`LoadedModel::prompt_tokens`]) or the sampler settings are out of range.
+    pub fn generate<F: FnMut(&str) -> bool>(
+        &self,
+        request: &Request,
+        mut on_text: F,
+    ) -> Result<Output> {
+        let mut writer = self.start(request)?;
         let mut text = String::new();
-        let done = session.generate(&prompt, &options, |token| {
-            let piece = stream.push(self.tokenizer.token_bytes(token).unwrap_or_default());
-            text.push_str(&piece);
-            piece.is_empty() || on_text(&piece)
-        })?;
-        let tail = stream.finish();
-        if !tail.is_empty() {
-            text.push_str(&tail);
-            on_text(&tail);
+        while writer.finish().is_none() {
+            let step = writer.step(1)?;
+            if step.text.is_empty() {
+                continue;
+            }
+            text.push_str(&step.text);
+            if !on_text(&step.text) {
+                let last = writer.stop();
+                if !last.text.is_empty() {
+                    text.push_str(&last.text);
+                    on_text(&last.text);
+                }
+            }
         }
-        let finish = match done.finish {
-            FinishReason::MaxTokens => Finish::MaxTokens,
-            FinishReason::StopToken(_) => Finish::EndOfText,
-            FinishReason::ContextFull => Finish::ContextFull,
-            FinishReason::Stopped => Finish::Stopped,
-        };
         Ok(Output {
             text,
-            prompt_tokens: prompt.len(),
-            dropped_tokens,
-            new_tokens: done.tokens.len(),
-            finish,
+            prompt_tokens: writer.prompt_tokens(),
+            dropped_tokens: writer.dropped_tokens(),
+            new_tokens: writer.new_tokens(),
+            finish: writer.finish().unwrap_or(Finish::Stopped),
         })
     }
 }

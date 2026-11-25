@@ -272,3 +272,100 @@ fn banned_tokens_never_appear_in_a_generation() {
     let got = session.generate(&[1, 2, 3], &options(12), |_| true).unwrap();
     assert!(!got.tokens.contains(&favourite));
 }
+
+#[test]
+fn resuming_in_steps_writes_what_one_long_generation_writes() {
+    let cfg = config(4, 2, false);
+    let engine = engine_of(&model(&cfg, 0.3, 61));
+    let prompt = tokens(4, cfg.vocab_size, 11);
+    // Greedy and sampled: the sampler keeps its place in its random sequence across steps.
+    for sampler in [
+        SamplerConfig::greedy(),
+        SamplerConfig {
+            temperature: 1.2,
+            top_k: 0,
+            top_p: 1.0,
+            seed: 5,
+            ..SamplerConfig::greedy()
+        },
+    ] {
+        let mut whole = Session::new(&engine, sampler.clone()).unwrap();
+        let expected = whole.generate(&prompt, &options(12), |_| true).unwrap();
+        assert_eq!(expected.tokens.len(), 12);
+
+        let mut stepped = Session::new(&engine, sampler).unwrap();
+        let mut got = stepped.generate(&prompt, &options(3), |_| true).unwrap().tokens;
+        for size in [1, 4, 1, 3] {
+            let step = stepped.resume(&options(size), |_| true).unwrap();
+            assert_eq!(step.finish, FinishReason::MaxTokens);
+            assert_eq!(step.tokens.len(), size);
+            got.extend(step.tokens);
+        }
+        assert_eq!(got, expected.tokens);
+        assert_eq!(stepped.history(), whole.history());
+        assert_eq!(stepped.cache().len(), whole.cache().len());
+    }
+}
+
+#[test]
+fn resume_sees_every_token_and_can_be_stopped_and_resumed_again() {
+    let cfg = config(4, 2, true);
+    let engine = engine_of(&model(&cfg, 0.3, 62));
+    let mut session = Session::new(&engine, SamplerConfig::greedy()).unwrap();
+    session.generate(&[1, 2], &options(2), |_| true).unwrap();
+    let mut seen = Vec::new();
+    let stopped = session
+        .resume(&options(10), |t| {
+            seen.push(t);
+            seen.len() < 3
+        })
+        .unwrap();
+    assert_eq!(stopped.finish, FinishReason::Stopped);
+    assert_eq!(seen, stopped.tokens);
+    assert_eq!(seen.len(), 3);
+    // A stopped call leaves its last token waiting, so it can go on.
+    assert!(session.resume(&options(2), |_| true).is_ok());
+}
+
+#[test]
+fn resume_with_no_token_waiting_is_an_error_that_changes_nothing() {
+    let cfg = config(4, 2, true);
+    let engine = engine_of(&model(&cfg, 0.3, 63));
+    let mut session = Session::new(&engine, SamplerConfig::greedy()).unwrap();
+    // Nothing produced yet.
+    assert!(session
+        .resume(&options(3), |_| true)
+        .unwrap_err()
+        .to_string()
+        .contains("no token is waiting"));
+    // A call that produced nothing leaves nothing waiting.
+    session.generate(&[1, 2, 3], &options(0), |_| true).unwrap();
+    assert!(session.resume(&options(3), |_| true).is_err());
+    assert_eq!((session.history().len(), session.cache().len()), (3, 3));
+    // A call that ended on a stop token leaves nothing waiting either.
+    let mut probe = Session::new(&engine, SamplerConfig::greedy()).unwrap();
+    let first = probe.generate(&[1, 2, 3], &options(1), |_| true).unwrap().tokens[0];
+    let mut session = Session::new(&engine, SamplerConfig::greedy()).unwrap();
+    let ended = session
+        .generate(
+            &[1, 2, 3],
+            &GenerateOptions { max_new_tokens: 5, stop_tokens: vec![first] },
+            |_| true,
+        )
+        .unwrap();
+    assert_eq!(ended.finish, FinishReason::StopToken(first));
+    assert!(session.resume(&options(3), |_| true).is_err());
+}
+
+#[test]
+fn resume_on_a_full_cache_is_an_error_that_changes_nothing() {
+    let cfg = config(4, 2, true);
+    let engine = engine_of(&model(&cfg, 0.3, 64));
+    let mut session = Session::new(&engine, SamplerConfig::greedy()).unwrap();
+    let prompt = tokens(cfg.max_seq_len - 2, cfg.vocab_size, 12);
+    let done = session.generate(&prompt, &options(50), |_| true).unwrap();
+    assert_eq!(done.finish, FinishReason::ContextFull);
+    let (history, cache) = (session.history().to_vec(), session.cache().len());
+    assert!(session.resume(&options(5), |_| true).is_err());
+    assert_eq!((session.history().to_vec(), session.cache().len()), (history, cache));
+}

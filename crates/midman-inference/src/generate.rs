@@ -108,11 +108,46 @@ impl<'a> Session<'a> {
         &mut self,
         prompt: &[u32],
         options: &GenerateOptions,
-        mut on_token: F,
+        on_token: F,
     ) -> Result<Generation> {
         if prompt.is_empty() {
             return Err(Error::invalid("generate: the prompt is empty"));
         }
+        self.run(prompt, options, on_token)
+    }
+
+    /// Continues from where the last call stopped, with no new prompt: feeds the token the
+    /// model chose last and produces tokens as [`Session::generate`] does. Calling `generate`
+    /// with a prompt and then `resume` again and again writes exactly what one `generate`
+    /// with the sum of the limits would have written; this is how a caller writes in small
+    /// steps (to keep a page responsive, or to stop between them) without a callback.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if no token is waiting: the session has produced none, the last call
+    /// produced none, or it ended on a stop token (which is never added), or if the cache is
+    /// full. A failed call changes nothing.
+    pub fn resume<F: FnMut(u32) -> bool>(
+        &mut self,
+        options: &GenerateOptions,
+        on_token: F,
+    ) -> Result<Generation> {
+        if self.pending.is_none() {
+            return Err(Error::invalid(
+                "resume: no token is waiting (nothing was produced, or the last call ended on a stop token)",
+            ));
+        }
+        self.run(&[], options, on_token)
+    }
+
+    /// The loop of [`Session::generate`] and [`Session::resume`]: feeds the token waiting (if
+    /// any) and `prompt`, then produces tokens.
+    fn run<F: FnMut(u32) -> bool>(
+        &mut self,
+        prompt: &[u32],
+        options: &GenerateOptions,
+        mut on_token: F,
+    ) -> Result<Generation> {
         let mut feed: Vec<u32> = self.pending.iter().copied().collect();
         feed.extend_from_slice(prompt);
         let mut logits = self.engine.forward(&mut self.cache, &feed)?;

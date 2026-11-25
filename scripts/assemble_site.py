@@ -8,6 +8,7 @@
   web/home/*            -> out/                 (the landing page)
   web/shared/           -> out/shared/
   web/lab/              -> out/lab/             (without tests)
+  web/chat/             -> out/chat/            (without tests; its worker loads the engine from lab/)
   web/tests/            -> out/tests/           (without tests)
   web/benchmarks/       -> out/benchmarks/      (without tests)
   <book>                -> out/docs/            (the built mdBook)
@@ -42,7 +43,7 @@ def assemble(web: Path, book: Path, wasm: Path, data: Path, out: Path) -> list[s
             problems.append(f"missing engine build: {wasm / name}")
     if not (book / "index.html").is_file():
         problems.append(f"missing built docs: {book / 'index.html'}")
-    for part in ("home", "shared", "lab", "tests", "benchmarks"):
+    for part in ("home", "shared", "lab", "chat", "tests", "benchmarks"):
         if not (web / part).is_dir():
             problems.append(f"missing web/{part}")
     if problems:
@@ -53,7 +54,7 @@ def assemble(web: Path, book: Path, wasm: Path, data: Path, out: Path) -> list[s
     out.mkdir(parents=True)
     copy_tree(web / "home", out)
     copy_tree(web / "shared", out / "shared")
-    for part in ("lab", "tests", "benchmarks"):
+    for part in ("lab", "chat", "tests", "benchmarks"):
         copy_tree(web / part, out / part)
     shutil.copytree(book, out / "docs")
     for name in REQUIRED_WASM:

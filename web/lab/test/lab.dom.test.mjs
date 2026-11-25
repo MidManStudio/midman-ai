@@ -67,7 +67,7 @@ async function trainPage(options) {
 test("the page starts with the engine's own numbers", { skip }, async () => {
   const p = await page();
   assert.match(p.text("status"), /ABI 1/);
-  assert.equal(p.$("preset").options.length, 7, "six presets and custom");
+  assert.equal(p.$("preset").options.length, 8, "seven presets and custom");
   assert.equal(p.text("calc-total"), "117,056", "the smoke preset's exact count");
   assert.equal(p.text("calc-head"), "16");
   assert.equal(p.text("calc-fits"), "yes");

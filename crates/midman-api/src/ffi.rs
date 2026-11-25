@@ -32,9 +32,10 @@
 //! same orders are listed by [`midman_describe`].
 
 use crate::json::JsonWriter;
-use crate::{config_report, rope_table, Hyper, Lab, LabConfig, MAX_PARAMS, MAX_TOKENS};
+use crate::{config_report, rope_table, Hyper, Lab, LabConfig, Runner, MAX_PARAMS, MAX_TOKENS};
 use midman_foundation::{Error, Result};
 use midman_model_config::{ModelConfig, Preset};
+use midman_runtime::{LoadedModel, Request};
 use std::alloc::{alloc, dealloc, Layout};
 use std::cell::RefCell;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -59,9 +60,19 @@ pub const ERR_INDEX: i32 = -4;
 pub const ERR_OTHER: i32 = -5;
 /// A panic was caught inside the library.
 pub const ERR_PANIC: i32 = -99;
+/// [`midman_write_step`] and [`midman_write_stop`]: the text has ended; there is nothing more to
+/// write. (The same number as [`STATUS_STOPPED`], which means something else for a lab.)
+pub const STATUS_FINISHED: i32 = 1;
+/// The most bytes of a `weights.safetensors` that [`midman_model_load`] takes.
+pub const MAX_WEIGHTS_BYTES: usize = 512 * 1024 * 1024;
+/// The most bytes of a tokenizer, a prompt or a suffix.
+pub const MAX_TEXT_BYTES: usize = 1024 * 1024;
+/// The most seed a request can carry: an `f64` holds whole numbers exactly up to 2^53.
+const MAX_SEED: f64 = 9_007_199_254_740_992.0;
 
 const CONFIG_LEN: usize = 10;
 const HYPER_LEN: usize = 8;
+const REQUEST_LEN: usize = 10;
 /// Alignment of buffers from [`midman_alloc`], enough for `f64`.
 const ALLOC_ALIGN: usize = 8;
 
@@ -77,6 +88,18 @@ const CONFIG_FIELDS: [&str; CONFIG_LEN] = [
     "norm_eps",
     "tie_embeddings",
 ];
+const REQUEST_FIELDS: [&str; REQUEST_LEN] = [
+    "max_new",
+    "temperature",
+    "top_k",
+    "top_p",
+    "repetition_penalty",
+    "repetition_window",
+    "seed",
+    "special",
+    "keep_special",
+    "has_suffix",
+];
 const HYPER_FIELDS: [&str; HYPER_LEN] = [
     "max_lr",
     "min_lr",
@@ -91,6 +114,7 @@ const HYPER_FIELDS: [&str; HYPER_LEN] = [
 #[derive(Default)]
 struct State {
     labs: Vec<Option<Lab>>,
+    runners: Vec<Option<Runner>>,
     text: Vec<u8>,
     floats: Vec<f32>,
     error: Vec<u8>,
@@ -247,6 +271,73 @@ fn lab_mut(state: &mut State, handle: u32) -> Result<&mut Lab> {
         .ok_or_else(|| argument(format!("{handle} is not a live lab handle")))
 }
 
+fn runner_mut(state: &mut State, handle: u32) -> Result<&mut Runner> {
+    (handle as usize)
+        .checked_sub(1)
+        .and_then(|i| state.runners.get_mut(i))
+        .and_then(Option::as_mut)
+        .ok_or_else(|| argument(format!("{handle} is not a live model handle")))
+}
+
+fn runner_ref(state: &State, handle: u32) -> Result<&Runner> {
+    (handle as usize)
+        .checked_sub(1)
+        .and_then(|i| state.runners.get(i))
+        .and_then(Option::as_ref)
+        .ok_or_else(|| argument(format!("{handle} is not a live model handle")))
+}
+
+/// Reads `len` bytes the caller promises are readable at `ptr` (a null `ptr` is fine for
+/// `len` 0).
+///
+/// # Safety
+///
+/// `ptr` must be null or point to `len` initialized bytes that stay valid and unmodified for
+/// the returned lifetime.
+unsafe fn read_bytes<'a>(ptr: *const u8, len: usize, limit: usize, what: &str) -> Result<&'a [u8]> {
+    if len > limit {
+        return Err(argument(format!("{what} is {len} bytes; the limit is {limit}")));
+    }
+    if len == 0 {
+        return Ok(&[]);
+    }
+    if ptr.is_null() {
+        return Err(argument(format!("{what} is a null pointer")));
+    }
+    // SAFETY: the pointer is non-null and the caller guarantees `len` readable bytes (see this
+    // function's contract); bytes have no alignment requirement.
+    Ok(unsafe { std::slice::from_raw_parts(ptr, len) })
+}
+
+fn read_text<'a>(ptr: *const u8, len: usize, what: &str) -> Result<&'a str> {
+    // SAFETY: this is only called from exported functions whose contract is that `ptr` points
+    // to `len` readable bytes.
+    let bytes = unsafe { read_bytes(ptr, len, MAX_TEXT_BYTES, what)? };
+    std::str::from_utf8(bytes).map_err(|_| argument(format!("{what} is not UTF-8 text")))
+}
+
+fn request_from(values: &[f64], prompt: &str, suffix: Option<&str>) -> Result<Request> {
+    let count = |i: usize| as_count(values[i], REQUEST_FIELDS[i]);
+    let finite = |i: usize| as_finite_f32(values[i], REQUEST_FIELDS[i]);
+    let seed = values[6];
+    if !(seed.is_finite() && seed >= 0.0 && seed.fract() == 0.0 && seed <= MAX_SEED) {
+        return Err(argument(format!("seed must be a whole number from 0 to 2^53, got {seed}")));
+    }
+    Ok(Request {
+        prompt: prompt.to_string(),
+        suffix: suffix.map(str::to_string),
+        max_new: count(0)?,
+        temperature: finite(1)?,
+        top_k: count(2)?,
+        top_p: finite(3)?,
+        repetition_penalty: finite(4)?,
+        repetition_window: count(5)?,
+        seed: seed as u64,
+        special: values[7] != 0.0,
+        keep_special: values[8] != 0.0,
+    })
+}
+
 // ---------------------------------------------------------------- memory
 
 /// The version of this ABI, [`ABI_VERSION`].
@@ -346,9 +437,16 @@ pub extern "C" fn midman_describe() -> i32 {
             w.string(name);
         }
         w.end_array();
+        w.key("request_fields").begin_array();
+        for name in REQUEST_FIELDS {
+            w.string(name);
+        }
+        w.end_array();
         w.key("limits").begin_object();
         w.key("max_params").integer(MAX_PARAMS);
         w.key("max_tokens").integer(MAX_TOKENS as u64);
+        w.key("max_weights_bytes").integer(MAX_WEIGHTS_BYTES as u64);
+        w.key("max_text_bytes").integer(MAX_TEXT_BYTES as u64);
         w.end_object();
         w.key("presets").begin_array();
         for preset in Preset::ALL {
@@ -642,6 +740,172 @@ pub extern "C" fn midman_lab_destroy(handle: u32) -> i32 {
     run(|state| {
         lab_ref(state, handle)?;
         state.labs[handle as usize - 1] = None;
+        Ok(STATUS_OK)
+    })
+}
+
+// ---------------------------------------------------------- trained models
+
+/// Loads a trained model: the bytes of its `weights.safetensors` and the UTF-8 text of its
+/// `tokenizer.txt`. `preset` is the index of its shape in [`Preset::ALL`], or -1 to work it
+/// out from the weights. Returns a handle (1 or more), or 0 if the model could not be loaded,
+/// with the reason in the error buffer. Both buffers can be freed as soon as this returns.
+///
+/// # Safety
+///
+/// `weights` must point to `weights_len` and `tokenizer` to `tokenizer_len` readable bytes
+/// (either may be null if its length is 0, which is then refused as not a model).
+#[no_mangle]
+pub unsafe extern "C" fn midman_model_load(
+    weights: *const u8,
+    weights_len: u32,
+    tokenizer: *const u8,
+    tokenizer_len: u32,
+    preset: i32,
+) -> u32 {
+    let status = run(|state| {
+        // SAFETY: the caller guarantees the two buffers (see this function's contract).
+        let weights =
+            unsafe { read_bytes(weights, weights_len as usize, MAX_WEIGHTS_BYTES, "the weights")? };
+        let tokenizer = read_text(tokenizer, tokenizer_len as usize, "the tokenizer")?;
+        let preset = match preset {
+            -1 => None,
+            index => Some(
+                usize::try_from(index)
+                    .ok()
+                    .and_then(|i| Preset::ALL.get(i))
+                    .copied()
+                    .ok_or_else(|| argument(format!("{index} is not a preset index or -1")))?,
+            ),
+        };
+        let runner = Runner::new(LoadedModel::from_bytes(weights, tokenizer, preset)?);
+        let slot = match state.runners.iter().position(Option::is_none) {
+            Some(free) => free,
+            None => {
+                state.runners.push(None);
+                state.runners.len() - 1
+            }
+        };
+        state.runners[slot] = Some(runner);
+        Ok(slot as i32 + 1)
+    });
+    if status > 0 {
+        status as u32
+    } else {
+        0
+    }
+}
+
+/// Describes a loaded model as JSON in the text result: `preset`, `parameters`, `vocab_size`,
+/// `window` (tokens of text it can hold) and `fim` (whether its tokenizer has the three
+/// fill-in-the-middle tokens).
+#[no_mangle]
+pub extern "C" fn midman_model_info(handle: u32) -> i32 {
+    run(|state| {
+        let info = runner_ref(state, handle)?.info();
+        let mut w = JsonWriter::new();
+        w.begin_object();
+        w.key("preset").string(info.preset.name());
+        w.key("parameters").integer(info.parameters as u64);
+        w.key("vocab_size").integer(info.vocab_size as u64);
+        w.key("window").integer(info.window as u64);
+        w.key("fim").boolean(info.fim);
+        w.end_object();
+        put_text(state, w.finish());
+        Ok(STATUS_OK)
+    })
+}
+
+/// Starts writing a text, replacing any text being written with this model. `settings` is 10
+/// `f64` values: `max_new`, `temperature`, `top_k`, `top_p`, `repetition_penalty`,
+/// `repetition_window`, `seed` (a whole number up to 2^53), `special`, `keep_special` and
+/// `has_suffix` (the last three are 0 or non-zero). `prompt` is UTF-8 text to continue; if
+/// `has_suffix` is non-zero, `suffix` is the text after the gap and the model fills the gap
+/// (fill-in-the-middle). Nothing is written until [`midman_write_step`].
+///
+/// # Safety
+///
+/// `settings` must point to 10 readable, 8-byte-aligned `f64` values, and `prompt` and
+/// `suffix` to `prompt_len` and `suffix_len` readable bytes (null if the length is 0).
+#[no_mangle]
+pub unsafe extern "C" fn midman_write_start(
+    handle: u32,
+    settings: *const f64,
+    prompt: *const u8,
+    prompt_len: u32,
+    suffix: *const u8,
+    suffix_len: u32,
+) -> i32 {
+    run(|state| {
+        // SAFETY: the caller guarantees the settings array (see this function's contract).
+        let values = unsafe { read_f64s(settings, REQUEST_LEN, "settings")? };
+        let prompt = read_text(prompt, prompt_len as usize, "the prompt")?;
+        let suffix = if values[9] != 0.0 {
+            Some(read_text(suffix, suffix_len as usize, "the suffix")?)
+        } else {
+            None
+        };
+        let request = request_from(values, prompt, suffix)?;
+        runner_mut(state, handle)?.start(&request)?;
+        Ok(STATUS_OK)
+    })
+}
+
+/// Writes up to `max_tokens` more tokens of the text started with [`midman_write_start`]. The
+/// text they made (UTF-8, possibly empty) is the text result. Returns [`STATUS_OK`] if there
+/// is more to come and [`STATUS_FINISHED`] if the text has ended (call
+/// [`midman_write_report`] for why); once it has ended, a step writes nothing and returns
+/// [`STATUS_FINISHED`] again.
+#[no_mangle]
+pub extern "C" fn midman_write_step(handle: u32, max_tokens: u32) -> i32 {
+    run(|state| {
+        let step = runner_mut(state, handle)?.step(max_tokens as usize)?;
+        state.text = step.text.into_bytes();
+        Ok(if step.finish.is_some() { STATUS_FINISHED } else { STATUS_OK })
+    })
+}
+
+/// Ends the text being written where it is. The text result is the last bit of text, if a
+/// token was waiting for the rest of a character. Returns [`STATUS_FINISHED`].
+#[no_mangle]
+pub extern "C" fn midman_write_stop(handle: u32) -> i32 {
+    run(|state| {
+        let step = runner_mut(state, handle)?.stop()?;
+        state.text = step.text.into_bytes();
+        Ok(STATUS_FINISHED)
+    })
+}
+
+/// How the text stands, as JSON in the text result: `finish` (null while it goes on, then
+/// `max_tokens`, `end_of_text`, `context_full` or `stopped`), `prompt_tokens`,
+/// `dropped_tokens` (cut from the prompt to fit the window) and `new_tokens`.
+#[no_mangle]
+pub extern "C" fn midman_write_report(handle: u32) -> i32 {
+    run(|state| {
+        let report = runner_ref(state, handle)?.report()?;
+        let mut w = JsonWriter::new();
+        w.begin_object();
+        w.key("finish");
+        match report.finish {
+            Some(finish) => w.string(finish.as_str()),
+            None => w.null(),
+        };
+        w.key("prompt_tokens").integer(report.prompt_tokens as u64);
+        w.key("dropped_tokens").integer(report.dropped_tokens as u64);
+        w.key("new_tokens").integer(report.new_tokens as u64);
+        w.end_object();
+        put_text(state, w.finish());
+        Ok(STATUS_OK)
+    })
+}
+
+/// Frees a loaded model and its text. The handle is then invalid (and its number may be given
+/// to the next model).
+#[no_mangle]
+pub extern "C" fn midman_model_destroy(handle: u32) -> i32 {
+    run(|state| {
+        runner_mut(state, handle)?;
+        state.runners[handle as usize - 1] = None;
         Ok(STATUS_OK)
     })
 }

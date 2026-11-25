@@ -33,6 +33,10 @@ class Assemble(unittest.TestCase):
         touch(self.web / "lab" / "engine.js")
         touch(self.web / "lab" / "test" / "engine.test.mjs")
         touch(self.web / "lab" / "test" / "support.mjs")
+        touch(self.web / "chat" / "index.html", "chat")
+        touch(self.web / "chat" / "worker.js")
+        touch(self.web / "chat" / "test" / "host.test.mjs")
+        touch(self.web / "chat" / "test" / "support.mjs")
         touch(self.web / "tests" / "index.html")
         touch(self.web / "tests" / "test" / "fixtures" / "ci-results.json")
         touch(self.web / "benchmarks" / "index.html")
@@ -59,6 +63,8 @@ class Assemble(unittest.TestCase):
             [
                 "_headers",
                 "benchmarks/index.html",
+                "chat/index.html",
+                "chat/worker.js",
                 "data/ci-results.json",
                 "docs/index.html",
                 "index.html",
@@ -77,6 +83,7 @@ class Assemble(unittest.TestCase):
         self.run_assemble()
         self.assertFalse(any("test" in f.split("/")[-1].replace("tests", "") and f.endswith(".mjs") for f in self.files()))
         self.assertFalse((self.out / "lab" / "test").exists())
+        self.assertFalse((self.out / "chat" / "test").exists())
         self.assertFalse((self.out / "tests" / "test").exists())
         self.assertFalse((self.out / "benchmarks" / "test").exists())
 
@@ -93,8 +100,10 @@ class Assemble(unittest.TestCase):
         self.assertEqual(len(self.run_assemble()), 1, "only the book is reported; lab/ still exists as a directory")
         import shutil
         shutil.rmtree(self.web / "benchmarks")
+        shutil.rmtree(self.web / "chat")
         problems = self.run_assemble()
         self.assertTrue(any("web/benchmarks" in p for p in problems))
+        self.assertTrue(any("web/chat" in p for p in problems))
         self.assertTrue(any("built docs" in p for p in problems))
 
     def test_missing_data_is_fine(self):

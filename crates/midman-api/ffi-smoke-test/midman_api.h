@@ -60,6 +60,7 @@ extern "C" {
 // ---- Status codes ----------------------------------------------------------
 #define MIDMAN_OK            0    // The call succeeded.
 #define MIDMAN_STOPPED       1    // midman_lab_step stopped before every requested step.
+#define MIDMAN_FINISHED      1    // midman_write_step or midman_write_stop: the text has ended.
 #define MIDMAN_ERR_ARGUMENT -1    // A null pointer, an invalid handle, a number out of range.
 #define MIDMAN_ERR_CONFIG   -2    // A model configuration problem.
 #define MIDMAN_ERR_SHAPE    -3    // Tensor shapes did not fit.
@@ -70,6 +71,7 @@ extern "C" {
 // ---- Array layouts ---------------------------------------------------------
 #define MIDMAN_CONFIG_LEN 10      // doubles in a model config
 #define MIDMAN_HYPER_LEN   8      // doubles in a hyperparameter array
+#define MIDMAN_REQUEST_LEN 10     // doubles in the settings of midman_write_start
 
 enum midman_config_field {
     MIDMAN_CONFIG_VOCAB_SIZE = 0,
@@ -95,10 +97,27 @@ enum midman_hyper_field {
     MIDMAN_HYPER_BETA2
 };
 
+// The settings of midman_write_start, in this order. `seed` is a whole number up to 2^53;
+// `special`, `keep_special` and `has_suffix` are 0 or non-zero.
+enum midman_request_field {
+    MIDMAN_REQUEST_MAX_NEW = 0,
+    MIDMAN_REQUEST_TEMPERATURE,
+    MIDMAN_REQUEST_TOP_K,
+    MIDMAN_REQUEST_TOP_P,
+    MIDMAN_REQUEST_REPETITION_PENALTY,
+    MIDMAN_REQUEST_REPETITION_WINDOW,
+    MIDMAN_REQUEST_SEED,
+    MIDMAN_REQUEST_SPECIAL,
+    MIDMAN_REQUEST_KEEP_SPECIAL,
+    MIDMAN_REQUEST_HAS_SUFFIX
+};
+
 MIDMAN_STATIC_ASSERT((int)MIDMAN_CONFIG_TIE_EMBEDDINGS == MIDMAN_CONFIG_LEN - 1,
                      "midman_api.h: enum midman_config_field must have MIDMAN_CONFIG_LEN entries");
 MIDMAN_STATIC_ASSERT((int)MIDMAN_HYPER_BETA2 == MIDMAN_HYPER_LEN - 1,
                      "midman_api.h: enum midman_hyper_field must have MIDMAN_HYPER_LEN entries");
+MIDMAN_STATIC_ASSERT((int)MIDMAN_REQUEST_HAS_SUFFIX == MIDMAN_REQUEST_LEN - 1,
+                     "midman_api.h: enum midman_request_field must have MIDMAN_REQUEST_LEN entries");
 
 // ---- Memory ----------------------------------------------------------------
 
@@ -192,6 +211,55 @@ int32_t midman_lab_embedding(uint32_t handle);
 
 // Destroys a lab and frees its memory. The handle becomes invalid.
 int32_t midman_lab_destroy(uint32_t handle);
+
+// ---- Trained models --------------------------------------------------------
+// A trained model is loaded from the bytes of its weights.safetensors and the text of
+// its tokenizer.txt, and writes text a few tokens at a time, so the caller keeps
+// control between steps (to show text as it comes, or to stop). Model handles are
+// separate from lab handles. Limits: the weights up to 512 MiB, any text up to 1 MiB
+// (midman_describe() reports both).
+
+// Loads a model and returns its handle (1 or more), or 0 on failure with the reason in
+// the error buffer. `weights` is `weights_len` bytes; `tokenizer` is `tokenizer_len`
+// bytes of UTF-8 text. `preset` is the index of the model's shape in the presets
+// midman_describe() lists, or -1 to work it out from the weights. Both buffers can be
+// freed as soon as this returns.
+uint32_t midman_model_load(const uint8_t *weights, uint32_t weights_len,
+                           const uint8_t *tokenizer, uint32_t tokenizer_len,
+                           int32_t preset);
+
+// Describes a loaded model. Text result: {"preset":..,"parameters":..,"vocab_size":..,
+// "window":..,"fim":true|false}. `window` is the tokens of text it can hold at once;
+// `fim` says whether its tokenizer has the three fill-in-the-middle tokens.
+int32_t midman_model_info(uint32_t handle);
+
+// Starts writing a text, replacing any being written with this model. `settings` is
+// MIDMAN_REQUEST_LEN readable, 8-byte-aligned doubles (see enum midman_request_field).
+// `prompt` is `prompt_len` bytes of UTF-8 text to continue. If has_suffix is non-zero,
+// `suffix` is `suffix_len` bytes of text after the gap and the model fills the gap
+// (fill-in-the-middle). A pointer may be NULL if its length is 0. Nothing is written
+// until midman_write_step.
+int32_t midman_write_start(uint32_t handle, const double *settings,
+                           const uint8_t *prompt, uint32_t prompt_len,
+                           const uint8_t *suffix, uint32_t suffix_len);
+
+// Writes up to `max_tokens` more tokens (at least 1). The text they made (UTF-8, maybe
+// empty) is the text result. Returns MIDMAN_OK if there is more to come and
+// MIDMAN_FINISHED if the text has ended (midman_write_report says why); after the end a
+// step writes nothing and returns MIDMAN_FINISHED again.
+int32_t midman_write_step(uint32_t handle, uint32_t max_tokens);
+
+// Ends the text where it is. The text result is the last bit of text, if a token was
+// waiting for the rest of a character. Returns MIDMAN_FINISHED.
+int32_t midman_write_stop(uint32_t handle);
+
+// How the text stands. Text result: {"finish":null|"max_tokens"|"end_of_text"|
+// "context_full"|"stopped","prompt_tokens":..,"dropped_tokens":..,"new_tokens":..}.
+// `dropped_tokens` were cut from the prompt to make it fit the window.
+int32_t midman_write_report(uint32_t handle);
+
+// Frees a model and its text. The handle becomes invalid.
+int32_t midman_model_destroy(uint32_t handle);
 
 #ifdef __cplusplus
 }

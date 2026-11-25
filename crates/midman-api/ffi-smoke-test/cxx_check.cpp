@@ -13,7 +13,8 @@
 #include "midman_api.h"
 
 static_assert(MIDMAN_CONFIG_LEN == 10 && MIDMAN_HYPER_LEN == 8, "array lengths");
-static_assert(MIDMAN_ERR_PANIC == -99 && MIDMAN_STOPPED == 1, "status codes");
+static_assert(MIDMAN_ERR_PANIC == -99 && MIDMAN_STOPPED == 1 && MIDMAN_FINISHED == 1, "status codes");
+static_assert(MIDMAN_REQUEST_LEN == 10, "request settings length");
 
 static int failures = 0;
 
@@ -45,6 +46,14 @@ int main() {
     CHECK(midman_lab_step(lab, 2) == MIDMAN_OK && midman_floats_len() == 6, "it runs two steps");
     CHECK(midman_lab_destroy(lab) == MIDMAN_OK, "and is destroyed");
     CHECK(midman_lab_step(lab, 1) == MIDMAN_ERR_ARGUMENT, "its handle is then an error");
+
+    // The model functions link from C++ too, and their handles are checked.
+    static const double settings[MIDMAN_REQUEST_LEN] = {20.0, 0.8, 40.0, 0.95, 1.0, 64.0, 1.0, 0.0, 0.0, 0.0};
+    CHECK(midman_model_load(nullptr, 0, nullptr, 0, -1) == 0, "an empty model is refused");
+    CHECK(midman_model_info(0) == MIDMAN_ERR_ARGUMENT, "model handle 0 is an error");
+    CHECK(midman_write_start(7, settings, nullptr, 0, nullptr, 0) == MIDMAN_ERR_ARGUMENT, "so is writing with it");
+    CHECK(midman_write_step(7, 1) == MIDMAN_ERR_ARGUMENT && midman_write_stop(7) == MIDMAN_ERR_ARGUMENT, "and stepping");
+    CHECK(midman_write_report(7) == MIDMAN_ERR_ARGUMENT && midman_model_destroy(7) == MIDMAN_ERR_ARGUMENT, "and the rest");
 
     std::printf("\n=== %d check(s) failed ===\n", failures);
     return failures == 0 ? 0 : 1;
