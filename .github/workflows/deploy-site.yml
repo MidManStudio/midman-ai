@@ -1,11 +1,13 @@
 # .github/workflows/deploy-site.yml
 #
-# Publishes the site (landing page, lab, docs, tests, benchmarks) to Cloudflare Pages.
+# Publishes the site (landing page, lab, chat, docs, tests, benchmarks) to Cloudflare Pages.
 #
 # Manual dispatch only, on purpose: it never runs on a push. A deploy is a decision.
 #
 # What it does, in order: builds the WebAssembly engine (a SIMD build and a plain build),
-# runs the tests that guard it (native, in a headless DOM, and for the helper scripts),
+# runs the tests that guard it (native, in Node against the real build, in a headless DOM, and
+# for the helper scripts; the chat page's tests use a small random model that a Rust example
+# writes, with the text the native build writes for it, so the two builds are compared),
 # builds the docs book with a pinned mdBook, pulls the latest CI, benchmark and smoke-test
 # results (training and data) from earlier runs, assembles dist/, and deploys it. Missing results never block a
 # deploy; the pages say that none are published yet.
@@ -94,6 +96,10 @@ jobs:
           set -o pipefail
           cargo test -p midman-api 2>&1 | tee api-test-raw.txt
 
+      - name: Make the chat page's test model
+        if: inputs.run_tests
+        run: cargo run --release -p midman-api --example chat_fixture -- build/chat-fixture
+
       - name: Install the test-only DOM library
         if: inputs.run_tests
         run: npm install --no-save --no-audit --no-fund jsdom
@@ -103,6 +109,7 @@ jobs:
         env:
           MIDMAN_WASM: build/midman_api.wasm
           MIDMAN_WASM_SIMD: build/midman_api.simd.wasm
+          MIDMAN_CHAT_FIXTURE: build/chat-fixture
           REQUIRE_DOM: '1'
         run: |
           set -o pipefail
@@ -110,6 +117,12 @@ jobs:
             web/lab/test/engine.test.mjs \
             web/lab/test/charts.test.mjs \
             web/lab/test/lab.dom.test.mjs \
+            web/chat/test/model.test.mjs \
+            web/chat/test/host.test.mjs \
+            web/chat/test/chat.dom.test.mjs \
+            web/chat/test/zip.test.mjs \
+            web/chat/test/files.test.mjs \
+            web/chat/test/session.test.mjs \
             web/benchmarks/test/render.test.mjs \
             web/tests/test/render.test.mjs 2>&1 | tee node-test-raw.txt
           python3 -m unittest discover -s scripts -p 'test_*.py'
