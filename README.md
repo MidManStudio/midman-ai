@@ -23,7 +23,7 @@ Status as of 2026-10-31. Working means it has code, tests and a document in `doc
 | `midman-checkpoint` | Weights in the standard safetensors format; the state of a training run is stored in the same format | 🟢 Working |
 | `midman-tokenizer` | Byte-level BPE with a trainer, special tokens and a code-and-shell pre-tokenizer | 🟢 Working |
 | `midman-data` | License policy, source manifest, secret scrubber, exact and near-duplicate removal, quality filters, token shards, batcher | 🟡 In progress (ingestion works on 501 sources; quality filters and near-duplicate detection exist and are off by default) |
-| `midman-api` | Safe Rust API and a C ABI, also compiled to WebAssembly for the website | 🟢 Working |
+| `midman-api` | Safe Rust API and a C ABI, also compiled to WebAssembly for the website (the lab, and the chat page that runs a trained model in the browser) | 🟢 Working |
 | `benches/midman-bench` | Benchmarks with plain C twins as baselines | 🟢 Working |
 | `midman-training` | The training loop: steps, held-out loss, a state that can be saved and resumed | 🟡 In progress (one thread; no gradient accumulation) |
 | `midman-inference` | Text generation from a trained checkpoint: key/value-cache decoding, sampling (temperature, top-k, top-p, repetition penalty), streaming text, a `generate` example and the Generate workflow | 🟢 Working (one thread; no batching) |
@@ -52,7 +52,7 @@ midman-checkpoint    (uses foundation, tensor)
 midman-model         (uses foundation, model-config, nn, tensor)
 midman-data          (uses foundation, tokenizer)
 midman-training      (uses foundation, tensor, nn, model, model-config, optim, checkpoint, data)
-midman-api           (uses foundation, model, model-config, nn, optim, tensor)
+midman-api           (uses foundation, model, model-config, nn, optim, runtime, tensor)
 midman-inference     (uses foundation, model-config, checkpoint)
 midman-sandbox       (uses foundation)
 midman-tools         (uses foundation, sandbox)
