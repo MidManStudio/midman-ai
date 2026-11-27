@@ -26,4 +26,6 @@ midman-checkpoint   = { path = "../midman-checkpoint" }
 midman-data         = { path = "../midman-data" }
 
 [dev-dependencies]
-midman-quant = { path = "../midman-quant" }
+midman-quant     = { path = "../midman-quant" }
+# For the examples: the bytes of each token of a vocabulary.
+midman-tokenizer = { path = "../midman-tokenizer" }

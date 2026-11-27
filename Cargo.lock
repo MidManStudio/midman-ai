@@ -492,6 +492,7 @@ dependencies = [
  "midman-optim",
  "midman-quant",
  "midman-tensor",
+ "midman-tokenizer",
 ]
 
 [[package]]

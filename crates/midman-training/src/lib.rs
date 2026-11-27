@@ -42,11 +42,16 @@
 //! # }
 //! ```
 
+mod classes;
 mod config;
 mod quant_report;
 mod state;
 mod trainer;
 
+pub use classes::{
+    classify, evaluate_classes, render_markdown as render_class_markdown,
+    render_tsv as render_class_tsv, ClassLoss, ClassReport, ClassTable, STANDARD_CLASSES,
+};
 pub use config::TrainConfig;
 pub use quant_report::{detect_preset, parse_bits, render_markdown, render_tsv, Row};
 pub use state::{load_state, progress_of, state_to_file, Progress, STATE_FORMAT, STATE_VERSION};

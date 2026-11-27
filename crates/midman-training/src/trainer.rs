@@ -62,7 +62,38 @@ pub fn evaluate_model(
     batch_size: usize,
     max_batches: usize,
 ) -> Result<EvalReport> {
-    let vocab_size = u32::try_from(model.config().vocab_size).map_err(|_| {
+    let plan = eval_plan(model.config().vocab_size, data, batch_size, max_batches)?;
+    let mut total = 0.0f64;
+    for b in 0..plan.batches {
+        let (inputs, targets) = eval_batch(data, &plan, b)?;
+        let loss = model.loss(&inputs, &targets, plan.batch, plan.seq)?;
+        total += f64::from(loss.item()?);
+    }
+    Ok(EvalReport {
+        loss: (total / plan.batches as f64) as f32,
+        batches: plan.batches,
+        tokens: (plan.rows * plan.seq) as u64,
+    })
+}
+
+/// How an evaluation walks through its data: the batches, and the rows they hold.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct EvalPlan {
+    pub(crate) batch: usize,
+    pub(crate) batches: usize,
+    pub(crate) rows: usize,
+    pub(crate) seq: usize,
+}
+
+/// Checks that `data` can be evaluated by a model with `vocab_size` tokens and works out the
+/// batches. Shared by every evaluation, so that they all look at the same sequences.
+pub(crate) fn eval_plan(
+    vocab_size: usize,
+    data: &Sequences,
+    batch_size: usize,
+    max_batches: usize,
+) -> Result<EvalPlan> {
+    let vocab_size = u32::try_from(vocab_size).map_err(|_| {
         Error::invalid("the model's vocabulary is larger than a token id".to_string())
     })?;
     if data.vocab_size() != Some(vocab_size) {
@@ -79,24 +110,28 @@ pub fn evaluate_model(
     // A batch is the given size, or all there is if the data holds fewer sequences.
     let batch = batch_size.min(data.len());
     let batches = max_batches.min(data.len() / batch);
-    let rows = batches * batch;
-    let mut total = 0.0f64;
-    for b in 0..batches {
-        let mut inputs = Vec::with_capacity(batch * seq);
-        let mut targets = Vec::with_capacity(batch * seq);
-        for r in 0..batch {
-            // Even steps through the sequences: row `k` of `rows` is sequence `k * len / rows`.
-            let at = (b * batch + r) * data.len() / rows;
-            let window = data.window(at).ok_or_else(|| {
-                Error::invalid(format!("the evaluation data has no sequence {at}"))
-            })?;
-            inputs.extend(window[..seq].iter().map(|&t| t as usize));
-            targets.extend(window[1..].iter().map(|&t| t as usize));
-        }
-        let loss = model.loss(&inputs, &targets, batch, seq)?;
-        total += f64::from(loss.item()?);
+    Ok(EvalPlan { batch, batches, rows: batches * batch, seq })
+}
+
+/// The inputs and the targets (the inputs shifted by one) of batch `b` of a plan.
+pub(crate) fn eval_batch(
+    data: &Sequences,
+    plan: &EvalPlan,
+    b: usize,
+) -> Result<(Vec<usize>, Vec<usize>)> {
+    let seq = plan.seq;
+    let mut inputs = Vec::with_capacity(plan.batch * seq);
+    let mut targets = Vec::with_capacity(plan.batch * seq);
+    for r in 0..plan.batch {
+        // Even steps through the sequences: row `k` of `rows` is sequence `k * len / rows`.
+        let at = (b * plan.batch + r) * data.len() / plan.rows;
+        let window = data
+            .window(at)
+            .ok_or_else(|| Error::invalid(format!("the evaluation data has no sequence {at}")))?;
+        inputs.extend(window[..seq].iter().map(|&t| t as usize));
+        targets.extend(window[1..].iter().map(|&t| t as usize));
     }
-    Ok(EvalReport { loss: (total / batches as f64) as f32, batches, tokens: (rows * seq) as u64 })
+    Ok((inputs, targets))
 }
 
 /// A model, an optimizer, a schedule and a batcher, and the step they are at.
