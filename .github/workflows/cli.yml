@@ -7,8 +7,10 @@
 #      each with --json so the numbers can be read back;
 #   2. starts `midman-server`, calls /health, /v1/info and /v1/generate (whole and streamed)
 #      with curl, and stops it;
-#   3. writes the summary (the model, the speed, the texts, the HTTP answers) and uploads the
-#      raw outputs.
+#   3. measures how well the model predicts each kind of token (closing braces, closing
+#      parentheses, opening braces, whitespace, words, the rest) on the run's held-out sets;
+#   4. writes the summary (the model, the speed, the texts, the HTTP answers, the table) and
+#      uploads the raw outputs.
 #
 # This is the check that the apps work on a real model, not the random one of their tests. A
 # model after a short Train run writes text that looks like code and says nothing: what is
@@ -45,6 +47,18 @@ on:
         description: 'Also start the server and call it with curl'
         type: boolean
         default: true
+      classes:
+        description: 'Also measure the loss and the top-1 accuracy by kind of token (closing braces and so on) on the run''s held-out sets'
+        type: boolean
+        default: true
+      seq:
+        description: 'Tokens in a sequence for that measurement (256 is what Train uses by default; it cannot be more than the model''s window)'
+        type: string
+        default: '256'
+      eval_batches:
+        description: 'Batches of 8 sequences for that measurement (16 is what Train uses by default, so the all row compares; 64 for a long run)'
+        type: string
+        default: '16'
 
 permissions:
   contents: read
@@ -66,6 +80,9 @@ jobs:
       SEED: ${{ inputs.seed }}
       FILL: ${{ inputs.fill }}
       SERVE: ${{ inputs.serve }}
+      CLASSES: ${{ inputs.classes }}
+      SEQ: ${{ inputs.seq }}
+      EVAL_BATCHES: ${{ inputs.eval_batches }}
 
     steps:
       - name: Checkout
@@ -89,6 +106,16 @@ jobs:
           fi
           whole max_new "$MAX_NEW"
           whole seed "$SEED"
+          whole seq "$SEQ"
+          whole eval_batches "$EVAL_BATCHES"
+          if [ "$SEQ" -lt 2 ] || [ "$SEQ" -gt 8192 ]; then
+            echo "::error title=midman-ai CLI::seq is $SEQ, not from 2 to 8192"
+            exit 1
+          fi
+          if [ "$EVAL_BATCHES" -lt 1 ] || [ "$EVAL_BATCHES" -gt 1000 ]; then
+            echo "::error title=midman-ai CLI::eval_batches is $EVAL_BATCHES, not from 1 to 1000"
+            exit 1
+          fi
           if [ "$MAX_NEW" -lt 1 ] || [ "$MAX_NEW" -gt 512 ]; then
             echo "::error title=midman-ai CLI::max_new is $MAX_NEW, not from 1 to 512 (the server's limit)"
             exit 1
@@ -215,9 +242,24 @@ jobs:
             find train-run -type f
             exit 1
           fi
-          echo "weights=$weights" >> "$GITHUB_OUTPUT"
-          echo "tokenizer=$tokenizer" >> "$GITHUB_OUTPUT"
+          # The held-out sets Train saved (shards/held-<set>), for the measurement by kind of token.
+          sets=""
+          args=""
+          for dir in $(find train-run -type d -name 'held-*' -path '*shards*' | sort); do
+            if ls "$dir"/*.mmtokens > /dev/null 2>&1; then
+              name=${dir##*/held-}
+              sets="$sets $name"
+              args="$args --eval-set $name=$dir"
+            fi
+          done
+          {
+            echo "weights=$weights"
+            echo "tokenizer=$tokenizer"
+            echo "sets=${sets# }"
+            echo "args=${args# }"
+          } >> "$GITHUB_OUTPUT"
           ls -l "$weights" "$tokenizer"
+          echo "held-out sets:${sets:- none}"
 
       - name: Build the apps
         run: |
@@ -265,6 +307,26 @@ jobs:
           echo "usage error exits $usage (want 2), missing file exits $missing (want 3)"
           test "$usage" -eq 2
           test "$missing" -eq 3
+
+      - name: Loss by kind of token
+        if: ${{ inputs.classes }}
+        env:
+          WEIGHTS: ${{ steps.files.outputs.weights }}
+          TOKENIZER: ${{ steps.files.outputs.tokenizer }}
+          SET_ARGS: ${{ steps.files.outputs.args }}
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          if [ -z "$SET_ARGS" ]; then
+            echo "::warning title=midman-ai CLI::the artifact has no held-out sets (shards/held-*), so there is nothing to measure the loss on. It was made before train.yml saved them: run Train again."
+            exit 0
+          fi
+          # SET_ARGS is words made by this workflow from directory names it found: no spaces.
+          # shellcheck disable=SC2086
+          cargo run -q --release --locked -p midman-training --example class_eval -- \
+            --weights "$WEIGHTS" --tokenizer "$TOKENIZER" \
+            --seq "$SEQ" --batch 8 --eval-batches "$EVAL_BATCHES" \
+            $SET_ARGS --out out/class-eval 2>&1 | tee out/class-eval.log
 
       - name: Run the server
         if: ${{ inputs.serve }}
@@ -345,6 +407,11 @@ jobs:
               echo
               echo '```'
               echo
+            fi
+            if [ -f out/class-eval/class-eval.md ]; then
+              echo "How well the model predicts each kind of token, on the run's held-out sets (a token is predicted from the ones before it; **loss** is in nats, lower is better; **top-1** is how often the model's first choice was right). The \`all\` row is the loss that Train printed for the same set when the number of held-out batches is the same:"
+              echo
+              cat out/class-eval/class-eval.md
             fi
             if [ -f out/http-codes.txt ]; then
               echo "Server: health, info, page, generate, stream, bad request answered \`$(cat out/http-codes.txt)\` (want 200 200 200 200 200 400)."
