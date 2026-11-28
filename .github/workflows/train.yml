@@ -425,6 +425,15 @@ jobs:
         id: train
         if: steps.shards.outcome == 'success' && (inputs.resume_run_id == '' || steps.previous.outcome == 'success')
         continue-on-error: true
+        env:
+          # Keep freed memory in the process. By default glibc hands large freed tensors back to
+          # the operating system and the next allocation takes page faults to get them again
+          # (1.43 million faults against 0.23 million in five steps of Mini, docs/midman-tensor.md,
+          # section kernels_avx.rs and tensor.rs). The mmap threshold is the setting that matters,
+          # 32 MiB is the largest value glibc accepts. Speed only, the numbers do not change.
+          MALLOC_MMAP_THRESHOLD_: "33554432"
+          MALLOC_TRIM_THRESHOLD_: "4294967295"
+          MALLOC_TOP_PAD_: "268435456"
         run: |
           set -o pipefail
           echo "=== train ===" | tee -a ingest-raw.txt
