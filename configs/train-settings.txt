@@ -1,0 +1,42 @@
+# configs/train-settings.txt
+#
+# Settings for the Train workflow, one `name = value` per line. Edit this file on GitHub,
+# commit, then run the workflow "midman-ai Train from settings" (it asks for nothing else):
+# it checks every value, shows the table in the job summary and starts Train with them.
+#
+# - The names are the inputs of train.yml. A line starting with # is a comment (a # after a
+#   value is part of the value). A name left out takes the workflow's own default, shown below
+#   in the commented lines (remove the # to change one).
+# - To continue a run that stopped, give its run id to the launcher (its resume_run_id box),
+#   not here, and leave every other setting as it was.
+# - Settings below are for the first long run of the Mini preset (3.4M parameters). The number
+#   of steps is made for about 98 million tokens (steps x batch x seq); each run is about 5
+#   hours, and auto_continue 2 lets it start two more by itself. The learning rate is the one
+#   of Train run 14 (Tiny); it has not been tried on Mini.
+
+baseline_note = Mini first long run, settings file
+preset = mini
+vocab = 4096
+minutes = 300
+steps = 48000
+batch = 8
+seq = 256
+max_lr = 2e-3
+threads = 0
+fast_math = true
+fim_rate = 0.5
+quality_filter = true
+near_dup = true
+min_code_kb = 100
+reserve = code:shell=10 code:own=5 docs:own=5
+eval_batches = 64
+auto_continue = 2
+
+# Not set above, so the defaults of train.yml apply:
+# manifest = data/manifest.txt
+# seed = 1
+# code_mb = 200
+# docs_mb = 30
+# max_source_share = 0.05
+# holdout_percent = 5
+# resume_run_id =
