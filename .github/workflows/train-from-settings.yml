@@ -1,0 +1,70 @@
+# .github/workflows/train-from-settings.yml
+#
+# midman-ai Train from settings: starts the Train workflow with the settings of a file, so that
+# its 24 inputs do not have to be typed on a phone.
+#
+# What it does:
+#   1. reads the settings file (configs/train-settings.txt unless another path is given);
+#   2. checks every value with the rules of the workflow and of scripts/ingest.py, and reports
+#      all the mistakes together in the job summary;
+#   3. starts train.yml (scripts/train_settings.py, with the GitHub CLI) with every input: the
+#      value of the file, or the workflow's own default for a name the file leaves out.
+#
+# check_only true does steps 1 and 2 and shows the table and the command, and starts nothing.
+# resume_run_id continues an earlier run: give it the id and leave the file as it was.
+# Notes: docs/ci-and-workflows.md, section train-from-settings.yml.
+
+name: midman-ai Train from settings
+
+on:
+  workflow_dispatch:
+    inputs:
+      settings_file:
+        description: 'Settings file in the repository: one "name = value" per line (see configs/train-settings.txt)'
+        type: string
+        default: configs/train-settings.txt
+      resume_run_id:
+        description: 'Id of an earlier Train run to continue (empty: the file decides, normally a new run)'
+        type: string
+        default: ''
+      check_only:
+        description: 'Check the file and show the settings without starting Train'
+        type: choice
+        default: 'false'
+        options:
+          - 'false'
+          - 'true'
+
+# actions: write is for starting the Train workflow, as train.yml does for its continuations.
+permissions:
+  contents: read
+  actions: write
+
+jobs:
+  start:
+    name: check the settings and start Train
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      SETTINGS_FILE: ${{ inputs.settings_file }}
+      RESUME_RUN_ID: ${{ inputs.resume_run_id }}
+      CHECK_ONLY: ${{ inputs.check_only }}
+      GH_TOKEN: ${{ github.token }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Check the settings and start Train
+        run: |
+          set -eu
+          args=(--file "$SETTINGS_FILE" --markdown "$GITHUB_STEP_SUMMARY")
+          if [ -n "$RESUME_RUN_ID" ]; then
+            args+=(--resume-run-id "$RESUME_RUN_ID")
+          fi
+          if [ "$CHECK_ONLY" != true ]; then
+            args+=(--dispatch)
+          fi
+          python3 scripts/train_settings.py "${args[@]}"
