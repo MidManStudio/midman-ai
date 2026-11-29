@@ -8,7 +8,7 @@
 //! ```text
 //! cargo run --release -p midman-training --example train -- \
 //!     --shards DIR --out DIR --preset tiny --steps 20000 --batch 8 --seq 256 \
-//!     [--eval-shards DIR] [--minutes M] [--resume] [--seed N] [--max-lr X] [--min-lr X] \
+//!     [--eval-shards DIR] [--minutes M] [--resume [--anneal-steps N]] [--seed N] [--max-lr X] [--min-lr X] \
 //!     [--warmup N] [--weight-decay X] [--clip X] [--save-every N] [--eval-every N] \
 //!     [--eval-batches N] [--log-every N] [--threads N] [--fast-math] [--eval-set NAME=DIR]...
 //! ```
@@ -37,6 +37,12 @@
 //! `--minutes` stops the run when that much time has passed, after saving; the schedule is
 //! still the one for `--steps`, so a run that stopped early continues with `--resume` and
 //! the same settings. `--resume` fails if there is no state to continue.
+//!
+//! `--anneal-steps N` (only with `--resume`) finishes a run that stopped before its schedule
+//! reached the end: from the step the saved state is at, the learning rate falls along a
+//! straight line from what the schedule gives there to `--min-lr` over N steps, and the run
+//! ends N steps on. Give the settings the run started with, and the same N each time the
+//! decay itself is continued (the state remembers where it began).
 
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
@@ -50,7 +56,7 @@ use midman_model::MidManModel;
 use midman_model_config::Preset;
 use midman_training::{TrainConfig, Trainer};
 
-const USAGE: &str = "usage: train --shards DIR --out DIR --preset NAME --steps N --batch N --seq N [--eval-shards DIR] [--minutes M] [--resume] [--seed N] [--max-lr X] [--min-lr X] [--warmup N] [--weight-decay X] [--clip X] [--save-every N] [--eval-every N] [--eval-batches N] [--log-every N] [--threads N] [--fast-math] [--eval-set NAME=DIR]...";
+const USAGE: &str = "usage: train --shards DIR --out DIR --preset NAME --steps N --batch N --seq N [--eval-shards DIR] [--minutes M] [--resume [--anneal-steps N]] [--seed N] [--max-lr X] [--min-lr X] [--warmup N] [--weight-decay X] [--clip X] [--save-every N] [--eval-every N] [--eval-batches N] [--log-every N] [--threads N] [--fast-math] [--eval-set NAME=DIR]...";
 
 struct Args {
     shards: PathBuf,
@@ -62,6 +68,7 @@ struct Args {
     seq: usize,
     minutes: Option<f64>,
     resume: bool,
+    anneal_steps: Option<u64>,
     seed: u64,
     max_lr: Option<f32>,
     min_lr: Option<f32>,
@@ -94,6 +101,7 @@ fn parse_args() -> Result<Args, String> {
         seq: 0,
         minutes: None,
         resume: false,
+        anneal_steps: None,
         seed: 0,
         max_lr: None,
         min_lr: None,
@@ -128,6 +136,15 @@ fn parse_args() -> Result<Args, String> {
             "--batch" => batch = Some(value.parse().map_err(|_| bad("a number"))?),
             "--seq" => seq = Some(value.parse().map_err(|_| bad("a number"))?),
             "--minutes" => found.minutes = Some(value.parse().map_err(|_| bad("a number"))?),
+            "--anneal-steps" => {
+                let steps: u64 = value.parse().map_err(|_| bad("a number"))?;
+                if steps == 0 {
+                    return Err(
+                        "--anneal-steps must be above zero (leave it out for no decay)".to_string()
+                    );
+                }
+                found.anneal_steps = Some(steps);
+            }
             "--seed" => found.seed = value.parse().map_err(|_| bad("a number"))?,
             "--max-lr" => found.max_lr = Some(value.parse().map_err(|_| bad("a number"))?),
             "--min-lr" => found.min_lr = Some(value.parse().map_err(|_| bad("a number"))?),
@@ -168,6 +185,11 @@ fn parse_args() -> Result<Args, String> {
     found.steps = steps.ok_or_else(|| need("--steps"))?;
     found.batch = batch.ok_or_else(|| need("--batch"))?;
     found.seq = seq.ok_or_else(|| need("--seq"))?;
+    if found.anneal_steps.is_some() && !found.resume {
+        return Err(
+            "--anneal-steps needs --resume: it finishes a run that has been started".to_string()
+        );
+    }
     if found.save_every == 0 || found.log_every == 0 || found.eval_every == 0 {
         return Err("--save-every, --eval-every and --log-every must be above zero".to_string());
     }
@@ -313,6 +335,18 @@ fn run(args: &Args) -> Result<(), String> {
     if args.resume {
         trainer.resume(&state_path).map_err(|e| format!("cannot resume: {e}"))?;
         eprintln!("train: resumed at step {}", trainer.step_count());
+        if let Some(steps) = args.anneal_steps {
+            trainer.anneal(steps).map_err(|e| format!("cannot anneal: {e}"))?;
+        }
+        if let Some(anneal) = trainer.annealing() {
+            eprintln!(
+                "train: finishing with a decay from step {} over {} steps, learning rate {:.3e} to {:.3e}",
+                anneal.start(),
+                anneal.steps(),
+                anneal.from_lr(),
+                anneal.to_lr()
+            );
+        }
     } else if !train_log.exists() {
         append(&train_log, "step\tloss\tgrad_norm\tlr\ttokens\tseconds")?;
     }
@@ -343,7 +377,9 @@ fn run(args: &Args) -> Result<(), String> {
                 (step - steps_at_start) as f64 * (args.batch * args.seq) as f64 / seconds.max(1e-9);
             eprintln!(
                 "step {step}/{} loss {mean:.4} grad {:.3} lr {:.2e} {rate:.0} tok/s {seconds:.0}s",
-                args.steps, report.grad_norm, report.lr
+                trainer.end_step(),
+                report.grad_norm,
+                report.lr
             );
             append(
                 &train_log,
@@ -379,7 +415,7 @@ fn run(args: &Args) -> Result<(), String> {
         "train: {} at step {} of {}, {} tokens, {:.0}s; state in {}",
         if stopped_early { "stopped on the time budget" } else { "finished" },
         trainer.step_count(),
-        args.steps,
+        trainer.end_step(),
         trainer.tokens_seen(),
         started.elapsed().as_secs_f64(),
         args.out.display()
@@ -391,7 +427,7 @@ fn run(args: &Args) -> Result<(), String> {
         summary,
         "steps {}\ntotal_steps {}\ntokens {}\nfinished {}",
         trainer.step_count(),
-        args.steps,
+        trainer.end_step(),
         trainer.tokens_seen(),
         !stopped_early
     )

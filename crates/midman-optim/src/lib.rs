@@ -40,4 +40,4 @@ mod schedule;
 
 pub use adamw::AdamW;
 pub use clip::{clip_global_norm, gather_gradients, global_norm};
-pub use schedule::WarmupCosine;
+pub use schedule::{LinearAnneal, WarmupCosine};

@@ -162,6 +162,7 @@ class DefaultsTests(unittest.TestCase):
         self.assertEqual(found["fast_math"], ("false", ("false", "true")))
         self.assertEqual(found["reserve"], ("", ()))
         self.assertEqual(found["resume_run_id"], ("", ()))
+        self.assertEqual(found["anneal_steps"], ("0", ()))
 
     def test_a_workflow_without_inputs_is_refused(self):
         with self.assertRaises(ts.SettingsError):
@@ -283,6 +284,18 @@ class CheckTests(unittest.TestCase):
         self.assertTrue(problems_of(resume_run_id="abcdefghij"))
         self.assertTrue(problems_of(resume_run_id="\u0661\u0662\u0663\u0664\u0665\u0666\u0667\u0668\u0669"))
 
+    def test_a_decay_needs_a_run_to_finish(self):
+        self.assertEqual(problems_of(anneal_steps="0"), [])
+        self.assertEqual(problems_of(anneal_steps="3000", resume_run_id="45737836181"), [])
+        found = problems_of(anneal_steps="3000")
+        self.assertEqual(len(found), 1)
+        self.assertIn("resume_run_id is empty", found[0])
+        # A value that is not a number is one mistake, not two.
+        for bad in ("x", "-1", "1.5", ""):
+            found = problems_of(anneal_steps=bad, resume_run_id="45737836181")
+            self.assertEqual(len(found), 1, bad)
+            self.assertIn("anneal_steps", found[0])
+
     def test_more_than_300_minutes_is_a_warning_not_a_problem(self):
         problems, warnings = ts.check(resolved(minutes="300"), defaults())
         self.assertEqual((problems, warnings), ([], []))
@@ -369,6 +382,21 @@ class MainTests(Repo):
             status, out, _ = self.run_main("--dispatch", env=env)
         self.assertEqual(status, 0)
         self.assertIn("https://example.test/a/b/actions/workflows/train.yml", out)
+
+    def test_a_decay_is_passed_with_the_resume_id_of_the_launcher(self):
+        self.write(GOOD + "anneal_steps = 3000\n")
+        with mock.patch("chain.start") as start:
+            status, _, err = self.run_main("--dispatch", "--resume-run-id", "45737836181")
+        self.assertEqual((status, err), (0, ""))
+        argv = start.call_args[0][0]
+        self.assertIn("anneal_steps=3000", argv)
+        self.assertIn("resume_run_id=45737836181", argv)
+        # Without a run to finish nothing is started.
+        with mock.patch("chain.start") as start:
+            status, _, err = self.run_main("--dispatch")
+        self.assertEqual(status, 1)
+        start.assert_not_called()
+        self.assertIn("resume_run_id is empty", err)
 
     def test_the_resume_id_of_the_launcher_is_passed(self):
         self.write(GOOD)

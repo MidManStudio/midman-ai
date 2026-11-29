@@ -9,6 +9,10 @@
 #   in the commented lines (remove the # to change one).
 # - To continue a run that stopped, give its run id to the launcher (its resume_run_id box),
 #   not here, and leave every other setting as it was.
+# - To finish a run that stopped before its schedule ended, give its run id the same way and
+#   set anneal_steps below (say 3000): from the step it stopped at, the learning rate falls in
+#   a straight line to its minimum over that many steps and the run ends there. Keep the other
+#   settings as the run had them, and the same anneal_steps if the decay is continued.
 # - Settings below are for the first long run of the Mini preset (3.4M parameters). The number
 #   of steps is made for about 98 million tokens (steps x batch x seq); each run is about 5
 #   hours, and auto_continue 2 lets it start two more by itself. The learning rate is the one
@@ -40,3 +44,4 @@ auto_continue = 2
 # max_source_share = 0.05
 # holdout_percent = 5
 # resume_run_id =
+# anneal_steps = 0

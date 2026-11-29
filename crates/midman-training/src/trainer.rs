@@ -11,7 +11,7 @@ use midman_data::{Batcher, Sequences};
 use midman_foundation::{Error, Result};
 use midman_model::MidManModel;
 use midman_nn::Module;
-use midman_optim::{clip_global_norm, gather_gradients, AdamW, WarmupCosine};
+use midman_optim::{clip_global_norm, gather_gradients, AdamW, LinearAnneal, WarmupCosine};
 use std::collections::BTreeMap;
 use std::path::Path;
 
@@ -19,6 +19,12 @@ use std::path::Path;
 const SEQUENCES_KEY: &str = "data.sequences";
 /// The metadata key that holds the vocabulary size.
 const VOCAB_KEY: &str = "data.vocab_size";
+/// The metadata keys of a run that is finishing with a decay (see [`Trainer::anneal`]): the
+/// step it began at, the number of steps it takes, and the rate it began at. All three are
+/// there or none is.
+const ANNEAL_START_KEY: &str = "anneal.start";
+const ANNEAL_STEPS_KEY: &str = "anneal.steps";
+const ANNEAL_FROM_KEY: &str = "anneal.from_lr";
 
 /// What one training step did.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -139,6 +145,7 @@ pub struct Trainer {
     model: MidManModel,
     optimizer: AdamW,
     schedule: WarmupCosine,
+    anneal: Option<LinearAnneal>,
     batcher: Batcher,
     config: TrainConfig,
     step: u64,
@@ -153,6 +160,7 @@ impl std::fmt::Debug for Trainer {
             .field("epoch", &self.batcher.epoch())
             .field("position", &self.batcher.position())
             .field("sequences", &self.sequences)
+            .field("anneal", &self.anneal)
             .field("config", &self.config)
             .finish_non_exhaustive()
     }
@@ -197,7 +205,17 @@ impl Trainer {
         let optimizer = config.optimizer()?;
         let schedule = config.schedule()?;
         let batcher = Batcher::new(data, config.batch_size, config.seed)?;
-        Ok(Trainer { model, optimizer, schedule, batcher, config, step: 0, vocab_size, sequences })
+        Ok(Trainer {
+            model,
+            optimizer,
+            schedule,
+            anneal: None,
+            batcher,
+            config,
+            step: 0,
+            vocab_size,
+            sequences,
+        })
     }
 
     /// Steps taken so far.
@@ -205,9 +223,60 @@ impl Trainer {
         self.step
     }
 
-    /// Whether the steps the settings asked for have all been taken.
+    /// Whether the steps the run was asked for have all been taken: `total_steps` of the
+    /// settings, or the end of the decay if the run is finishing with one.
     pub fn done(&self) -> bool {
-        self.step >= self.config.total_steps
+        self.step >= self.end_step()
+    }
+
+    /// The step the run ends at: `total_steps` of the settings, or the end of the decay if
+    /// the run is finishing with one (see [`Trainer::anneal`]).
+    pub fn end_step(&self) -> u64 {
+        match &self.anneal {
+            Some(anneal) => anneal.end_step(),
+            None => self.config.total_steps,
+        }
+    }
+
+    /// The decay the run is finishing with, if any.
+    pub fn annealing(&self) -> Option<LinearAnneal> {
+        self.anneal
+    }
+
+    /// Finishes the run with a decay: from here, the learning rate falls along a straight
+    /// line from what the schedule gives at this step to `min_lr` over `steps` steps, and
+    /// the run ends there.
+    ///
+    /// It is for a run that stopped before its schedule reached the end (a time budget), or
+    /// that has to be ended wherever it is. Call it after [`Trainer::resume`]. A state saved
+    /// during a decay brings the decay back with it, and then `steps` must be the same.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the run is already decaying over another number of steps, or if
+    /// the decay is refused (see [`LinearAnneal::new`]; a run still in warmup, where the rate
+    /// is below `min_lr`, cannot be decayed).
+    pub fn anneal(&mut self, steps: u64) -> Result<()> {
+        if let Some(existing) = self.anneal {
+            if existing.steps() != steps {
+                return Err(Error::invalid(format!(
+                    "the run is already finishing with a decay over {} steps, not {steps}",
+                    existing.steps()
+                )));
+            }
+            return Ok(());
+        }
+        let from_lr = self.schedule.lr(self.step);
+        self.anneal = Some(LinearAnneal::new(self.step, steps, from_lr, self.config.min_lr)?);
+        Ok(())
+    }
+
+    /// The learning rate of the step with zero-based index `step`.
+    fn lr_at(&self, step: u64) -> f32 {
+        match &self.anneal {
+            Some(anneal) if step >= anneal.start() => anneal.lr(step),
+            _ => self.schedule.lr(step),
+        }
     }
 
     /// Tokens trained on so far.
@@ -284,10 +353,10 @@ impl Trainer {
             )));
         }
         let mut grads = loss.backward()?;
+        let lr = self.lr_at(self.step);
         let mut params = self.model.parameters_mut();
         let mut gradients = gather_gradients(&params, &mut grads)?;
         let grad_norm = clip_global_norm(&mut gradients, self.config.clip_norm)?;
-        let lr = self.schedule.lr(self.step);
         self.optimizer.step(&mut params, &gradients, lr)?;
         Ok((value, grad_norm, lr))
     }
@@ -329,6 +398,11 @@ impl Trainer {
         let mut extra = BTreeMap::new();
         extra.insert(SEQUENCES_KEY.to_string(), self.sequences.to_string());
         extra.insert(VOCAB_KEY.to_string(), self.vocab_size.to_string());
+        if let Some(anneal) = &self.anneal {
+            extra.insert(ANNEAL_START_KEY.to_string(), anneal.start().to_string());
+            extra.insert(ANNEAL_STEPS_KEY.to_string(), anneal.steps().to_string());
+            extra.insert(ANNEAL_FROM_KEY.to_string(), anneal.from_lr().to_string());
+        }
         state_to_file(&params, &self.optimizer, self.progress(), &self.config, &extra)
     }
 
@@ -345,13 +419,21 @@ impl Trainer {
     /// data from `path`. Nothing changes unless all of it can be loaded.
     ///
     /// The file has to come from a run with these settings, on this model, over data with
-    /// the same number of sequences and the same vocabulary.
+    /// the same number of sequences and the same vocabulary. If it was saved during a decay
+    /// (see [`Trainer::anneal`]) the decay continues where it was.
     ///
     /// # Errors
     ///
     /// Returns an error if the file cannot be read, is not a state file, was saved with other
-    /// settings or for another model or data, or is not complete.
+    /// settings or for another model or data, is not complete, holds a decay that is not
+    /// whole or does not fit the run, or if this trainer has been given a decay already
+    /// (resume first).
     pub fn resume(&mut self, path: impl AsRef<Path>) -> Result<()> {
+        if self.anneal.is_some() {
+            return Err(Error::invalid(
+                "resume has to come before anneal: this run has a decay already".to_string(),
+            ));
+        }
         let file = TensorFile::load(path)?;
         let progress = progress_of(&file)?;
         for (key, now) in
@@ -376,9 +458,11 @@ impl Trainer {
                 self.batcher.batches_per_epoch()
             )));
         }
+        let anneal = anneal_of(&file, self.config.min_lr, progress.step)?;
         let mut params = self.model.parameters_mut();
         let loaded = load_state(&file, &mut params, &mut self.optimizer, &self.config)?;
         self.step = loaded.step;
+        self.anneal = anneal;
         self.batcher.seek(loaded.epoch, loaded.position)
     }
 
@@ -394,6 +478,38 @@ impl Trainer {
         metadata.insert("tokens_seen".to_string(), self.tokens_seen().to_string());
         save_parameters(path, &self.model.parameters(), &metadata)
     }
+}
+
+/// The decay saved in a state file, if there is one: all three entries or none.
+fn anneal_of(file: &TensorFile, min_lr: f32, step: u64) -> Result<Option<LinearAnneal>> {
+    let metadata = file.metadata();
+    let keys = [ANNEAL_START_KEY, ANNEAL_STEPS_KEY, ANNEAL_FROM_KEY];
+    if keys.iter().all(|key| !metadata.contains_key(*key)) {
+        return Ok(None);
+    }
+    let get = |key: &str| {
+        metadata.get(key).ok_or_else(|| {
+            Error::invalid(format!("the saved run has a decay but no `{key}` entry for it"))
+        })
+    };
+    let number = |key: &str| -> Result<u64> {
+        let text = get(key)?;
+        text.parse().map_err(|_| {
+            Error::invalid(format!("the saved run's `{key}` is `{text}`, not a number"))
+        })
+    };
+    let start = number(ANNEAL_START_KEY)?;
+    let steps = number(ANNEAL_STEPS_KEY)?;
+    let text = get(ANNEAL_FROM_KEY)?;
+    let from_lr: f32 = text.parse().map_err(|_| {
+        Error::invalid(format!("the saved run's `{ANNEAL_FROM_KEY}` is `{text}`, not a number"))
+    })?;
+    if step < start {
+        return Err(Error::invalid(format!(
+            "the saved run is at step {step}, before its decay begins at step {start}"
+        )));
+    }
+    LinearAnneal::new(start, steps, from_lr, min_lr).map(Some)
 }
 
 #[cfg(test)]

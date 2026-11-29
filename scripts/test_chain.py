@@ -40,7 +40,7 @@ def settings(**changes):
         "MAX_SOURCE_SHARE": "0.05", "HOLDOUT_PERCENT": "5", "EVAL_BATCHES": "64", "THREADS": "0",
         "FAST_MATH": "true", "FIM_RATE": "0", "QUALITY_FILTER": "true", "NEAR_DUP": "true",
         "MIN_CODE_KB": "100", "RESERVE": "code:shell=10 code:own=5 docs:own=5", "AUTO_CONTINUE": "3",
-        "RESUME_RUN_ID": "41179163062",
+        "RESUME_RUN_ID": "41179163062", "ANNEAL_STEPS": "3000",
         # Not settings; the job has them and the script must not read them as inputs.
         "GITHUB_REPOSITORY": "MidManStudio/midman-ai", "GITHUB_REF_NAME": "main",
     }
@@ -80,6 +80,9 @@ class PlanTests(unittest.TestCase):
         # It resumes this run (not the one this run itself resumed), with one link fewer.
         self.assertEqual(got["resume_run_id"], "42009734159")
         self.assertEqual(got["auto_continue"], "2")
+        # A decay is continued with the same number of steps, so that the state's decay and the
+        # run's agree (the state refuses another number).
+        self.assertEqual(got["anneal_steps"], "3000")
         self.assertIn("step 81 of 2000", result[1])
         self.assertIn("resumes run 42009734159", result[1])
         self.assertIn("2 more", result[1])

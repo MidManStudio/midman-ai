@@ -54,6 +54,8 @@ Test status when this was written: 26 unit tests and 1 doctest. Checked with `fm
 
 **Tests:** Unit tests for values at nine steps against a separate float64 calculation, that warmup rises and the decay never rises, a schedule with no warmup, and bad arguments.
 
+`LinearAnneal` (drop 35) is a straight-line decay for finishing a run that has stopped before its schedule ended: `new(start, steps, from_lr, to_lr)`, and `lr(step)` is `from_lr` up to `start`, the straight line to `to_lr` at `start + steps`, then `to_lr`. It is a function of the step alone, so a run stopped and continued inside the decay follows the same line. It is refused for zero steps, for `start + steps` that overflows, and for a rate that rises or is not finite or below zero. Decisions: a straight line and not a cosine because the point is to finish from wherever the run is, and a line is the simplest decay that reaches the end at a known step (the literature on decaying from a stable rate reports good results for several shapes; the shape here is chosen, not measured on this model); a decay to the same rate is allowed (a run that had finished can be given steps at the floor). Tests: five unit tests (flat before the start and after the end, the line against a float64 calculation at five steps, never rising, the equal-rate and zero-rate cases, and the bad arguments).
+
 ## CI and Workflows
 Covered by the workspace workflows in `docs/ci-and-workflows.md`. This crate has no workflow of its own. Its benchmarks live in `docs/midman-bench.md`.
 
@@ -71,3 +73,4 @@ Covered by the workspace workflows in `docs/ci-and-workflows.md`. This crate has
 ### `schedule.rs`
 - **Clippy `excessive_precision` on test constants.** Trailing-zero literals such as `0.000_250_000` are written in scientific notation instead (`2.5e-4`), which no clippy version has an opinion about.
 - **Mutation run.** A warmup off by one and an un-halved cosine were both caught by the tests as first written.
+- **Mutation run of `LinearAnneal` (drop 35).** Eight changes (zero steps, overflow, a rising decay, a negative end rate, the progress off by one, the line going up, the end step off by one, the floor starting a step late); seven caught. The survivor, the floor starting a step late, changes the value at one step by at most one rounding, because the line already gives `to_lr` at the end step; I did not look for values where the two differ.

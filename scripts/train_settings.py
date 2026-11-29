@@ -38,7 +38,7 @@ WHOLE = {
     "vocab": (1, None), "minutes": (1, None), "steps": (1, None), "batch": (1, None),
     "seq": (1, None), "seed": (0, None), "code_mb": (0, None), "docs_mb": (0, None),
     "holdout_percent": (1, 50), "eval_batches": (1, None), "threads": (0, None),
-    "min_code_kb": (0, None), "auto_continue": (0, chain.MAX_CHAIN),
+    "min_code_kb": (0, None), "auto_continue": (0, chain.MAX_CHAIN), "anneal_steps": (0, None),
 }
 
 # The longest note the summary shows without turning into a paragraph.
@@ -209,6 +209,9 @@ def check(values, defaults, root=None):
     resume = values["resume_run_id"]
     if resume and (not (resume.isascii() and resume.isdigit()) or len(resume) < 9):
         problems.append("resume_run_id is `%s`, it must be a run id (9 digits or more, the number at the end of the run's address), not a run number" % resume)
+    anneal = _whole(values["anneal_steps"])
+    if anneal and not resume:
+        problems.append("anneal_steps is %d but resume_run_id is empty: a decay finishes a run that has been started, so give the id of the run to finish (the resume_run_id box of the launcher)" % anneal)
     minutes = _whole(values["minutes"])
     if minutes is not None and minutes > MINUTES_WARN:
         warnings.append("minutes is %d: the rest of the job takes a quarter of an hour or more and a job may run 360, so the last state may be lost" % minutes)
