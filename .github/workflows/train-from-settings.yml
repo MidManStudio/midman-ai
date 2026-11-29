@@ -1,7 +1,7 @@
 # .github/workflows/train-from-settings.yml
 #
 # midman-ai Train from settings: starts the Train workflow with the settings of a file, so that
-# its 24 inputs do not have to be typed on a phone.
+# its 25 inputs do not have to be typed on a phone.
 #
 # What it does:
 #   1. reads the settings file (configs/train-settings.txt unless another path is given);
