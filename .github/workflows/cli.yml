@@ -2,14 +2,20 @@
 #
 # midman-ai CLI: runs the command line and the server on a trained model, on a real runner.
 # It takes the artifact of a Train run (weights.safetensors and tokenizer.txt), builds
-# `midman` and `midman-server` in release mode, and then:
+# `midman`, `midman-server` and `midman-trainer` in release mode, and then:
 #   1. `midman info`, `generate` (three seeds), a fill-in-the-middle `generate`, and `repl`,
 #      each with --json so the numbers can be read back;
 #   2. starts `midman-server`, calls /health, /v1/info and /v1/generate (whole and streamed)
 #      with curl, and stops it;
 #   3. measures how well the model predicts each kind of token (closing braces, closing
 #      parentheses, opening braces, whitespace, words, the rest) on the run's held-out sets;
-#   4. writes the summary (the model, the speed, the texts, the HTTP answers, the table) and
+#   4. the compile rate (`midman-trainer compile-rate`, unless the input says not): the model
+#      writes the body of 12 short Rust functions several times, and each body is compiled with
+#      rustc and its unit test run in a bubblewrap sandbox; the count of those that parse,
+#      compile and pass goes to the summary. The checking is checked first (`--self-check`:
+#      reference bodies must pass, bad ones must fail), because a rate of zero means nothing if
+#      the judge is broken;
+#   5. writes the summary (the model, the speed, the texts, the HTTP answers, the tables) and
 #      uploads the raw outputs.
 #
 # This is the check that the apps work on a real model, not the random one of their tests. A
@@ -59,6 +65,14 @@ on:
         description: 'Batches of 8 sequences for that measurement (16 is what Train uses by default, so the all row compares; 64 for a long run)'
         type: string
         default: '16'
+      compile_rate:
+        description: 'Also have the model write short Rust functions and count how many parse, compile and pass their unit tests (compiled and run in a bubblewrap sandbox; a few minutes)'
+        type: boolean
+        default: true
+      compile_samples:
+        description: 'Bodies written for each of the 12 functions for that measurement (4 makes 48 in all; more makes the rates less noisy)'
+        type: string
+        default: '4'
 
 permissions:
   contents: read
@@ -83,6 +97,8 @@ jobs:
       CLASSES: ${{ inputs.classes }}
       SEQ: ${{ inputs.seq }}
       EVAL_BATCHES: ${{ inputs.eval_batches }}
+      COMPILE_RATE: ${{ inputs.compile_rate }}
+      COMPILE_SAMPLES: ${{ inputs.compile_samples }}
 
     steps:
       - name: Checkout
@@ -108,12 +124,17 @@ jobs:
           whole seed "$SEED"
           whole seq "$SEQ"
           whole eval_batches "$EVAL_BATCHES"
+          whole compile_samples "$COMPILE_SAMPLES"
           if [ "$SEQ" -lt 2 ] || [ "$SEQ" -gt 8192 ]; then
             echo "::error title=midman-ai CLI::seq is $SEQ, not from 2 to 8192"
             exit 1
           fi
           if [ "$EVAL_BATCHES" -lt 1 ] || [ "$EVAL_BATCHES" -gt 1000 ]; then
             echo "::error title=midman-ai CLI::eval_batches is $EVAL_BATCHES, not from 1 to 1000"
+            exit 1
+          fi
+          if [ "$COMPILE_SAMPLES" -lt 1 ] || [ "$COMPILE_SAMPLES" -gt 999 ]; then
+            echo "::error title=midman-ai CLI::compile_samples is $COMPILE_SAMPLES, not from 1 to 999"
             exit 1
           fi
           if [ "$MAX_NEW" -lt 1 ] || [ "$MAX_NEW" -gt 512 ]; then
@@ -264,7 +285,7 @@ jobs:
       - name: Build the apps
         run: |
           set -euo pipefail
-          cargo build --release --locked -p midman-cli -p midman-server 2>&1 | tee build.log
+          cargo build --release --locked -p midman-cli -p midman-server -p midman-trainer 2>&1 | tee build.log
           ls -l target/release/midman target/release/midman-server
 
       - name: Run the command line
@@ -327,6 +348,28 @@ jobs:
             --weights "$WEIGHTS" --tokenizer "$TOKENIZER" \
             --seq "$SEQ" --batch 8 --eval-batches "$EVAL_BATCHES" \
             $SET_ARGS --out out/class-eval 2>&1 | tee out/class-eval.log
+
+      - name: Compile rate
+        if: ${{ inputs.compile_rate }}
+        continue-on-error: true
+        env:
+          WEIGHTS: ${{ steps.files.outputs.weights }}
+          TOKENIZER: ${{ steps.files.outputs.tokenizer }}
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          # bubblewrap is what keeps the model's code away from the runner; it worked on an
+          # ordinary runner in sandbox.yml without lifting any restriction.
+          sudo apt-get install -y -qq bubblewrap > /dev/null
+          trainer=target/release/midman-trainer
+          # The checking is checked first: if the judge is wrong this fails and no rate is made.
+          "$trainer" compile-rate --self-check | tee out/compile-rate-self-check.txt
+          "$trainer" compile-rate --weights "$WEIGHTS" --tokenizer "$TOKENIZER" \
+            --samples "$COMPILE_SAMPLES" --seed "$SEED" \
+            --tsv out/compile-rate.tsv --markdown out/compile-rate.md \
+            --json > out/compile-rate.json 2> out/compile-rate.err
+          tail -n 3 out/compile-rate.err
+          jq -r '"closed \(.closed) of \(.samples), parsed \(.parsed), compiled \(.compiled), passed \(.passed)"' out/compile-rate.json
 
       - name: Run the server
         if: ${{ inputs.serve }}
@@ -412,6 +455,21 @@ jobs:
               echo "How well the model predicts each kind of token, on the run's held-out sets (a token is predicted from the ones before it; **loss** is in nats, lower is better; **top-1** is how often the model's first choice was right). The \`all\` row is the loss that Train printed for the same set when the number of held-out batches is the same:"
               echo
               cat out/class-eval/class-eval.md
+            fi
+            if [ -f out/compile-rate.md ]; then
+              echo "Compile rate: the model writes the body of 12 short Rust functions (a comment and a signature are given), $COMPILE_SAMPLES times each. **closed**: its braces closed within 160 new tokens; **parsed**: rustc found no syntax error in it; **compiled**: rustc accepted it; **passed**: the function's unit test passed (compiled and run in a bubblewrap sandbox). A rate of zero means something only because the checking was checked first:"
+              echo
+              echo "Self-check: $(tail -n 1 out/compile-rate-self-check.txt)"
+              echo
+              cat out/compile-rate.md
+              echo
+            elif [ -f out/compile-rate-self-check.txt ]; then
+              echo "Compile rate: the self-check of the checking failed, so no rate was measured:"
+              echo
+              echo '```'
+              cat out/compile-rate-self-check.txt
+              echo '```'
+              echo
             fi
             if [ -f out/http-codes.txt ]; then
               echo "Server: health, info, page, generate, stream, bad request answered \`$(cat out/http-codes.txt)\` (want 200 200 200 200 200 400)."
