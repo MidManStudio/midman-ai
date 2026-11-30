@@ -2,10 +2,30 @@
 name        = "midman-trainer"
 version     = "0.0.1"
 edition     = "2021"
-description = "Training entry point for MidMan model runs."
+description = "Training-side tools for MidMan. First tool: compile-rate, how much of the Rust a trained model writes parses, compiles and passes its tests."
 
 [lints]
 workspace = true
 
+[lib]
+name = "midman_trainer"
+
+[[bin]]
+name = "midman-trainer"
+path = "src/main.rs"
+
 [dependencies]
-# Intentionally empty. The crate dependency graph is not settled yet.
+midman-model-config = { path = "../../crates/midman-model-config" }
+midman-runtime      = { path = "../../crates/midman-runtime" }
+# The sandbox the model's code is compiled and run in.
+midman-sandbox      = { path = "../../crates/midman-sandbox" }
+# Only its strict JSON value and writer, so the reports are written one way everywhere.
+midman-tools        = { path = "../../crates/midman-tools" }
+
+[dev-dependencies]
+# A small random model and a bytes-only vocabulary stand in for a trained run in the tests.
+midman-checkpoint = { path = "../../crates/midman-checkpoint" }
+midman-foundation = { path = "../../crates/midman-foundation" }
+midman-model      = { path = "../../crates/midman-model" }
+midman-nn         = { path = "../../crates/midman-nn" }
+midman-tokenizer  = { path = "../../crates/midman-tokenizer" }

@@ -2,10 +2,13 @@
 // NOTICE: Full documentation, design decisions, and fix history for this file
 // live in docs/midman-trainer.md, section "main.rs"
 // ============================================================================
-//! midman-trainer: Training entry point for MidMan model runs.
-//!
-//! Stub binary with no implementation yet. See `docs/midman-trainer.md`.
+//! The `midman-trainer` program: reads the command line and exits with the code the run gives.
 
-fn main() {
-    println!("midman-trainer: stub, no implementation yet");
+use std::io::{stderr, stdout};
+use std::process::ExitCode;
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let code = midman_trainer::run(&args, &mut stdout().lock(), &mut stderr().lock());
+    ExitCode::from(code)
 }

@@ -478,6 +478,17 @@ dependencies = [
 [[package]]
 name = "midman-trainer"
 version = "0.0.1"
+dependencies = [
+ "midman-checkpoint",
+ "midman-foundation",
+ "midman-model",
+ "midman-model-config",
+ "midman-nn",
+ "midman-runtime",
+ "midman-sandbox",
+ "midman-tokenizer",
+ "midman-tools",
+]
 
 [[package]]
 name = "midman-training"

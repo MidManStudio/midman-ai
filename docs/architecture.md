@@ -52,7 +52,7 @@ The workspace keeps three systems separate but interoperable:
 | --- | --- |
 | `midman-cli` | Command-line entry point for MidMan: describe a trained model, write text with it, or talk to it line by line (`docs/midman-cli.md`). |
 | `midman-server` | Local HTTP server for MidMan: a streaming API and a one-page chat (`docs/midman-server.md`). |
-| `midman-trainer` | Training entry point for MidMan model runs. |
+| `midman-trainer` | Training-side tools; the first is `compile-rate`, which measures how much of the Rust a model writes parses, compiles and passes its tests. |
 
 ## Status
 Real code exists in seven crates and one benchmark package. The rest are stubs.

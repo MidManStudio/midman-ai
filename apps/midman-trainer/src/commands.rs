@@ -1,0 +1,375 @@
+// ============================================================================
+// NOTICE: Full documentation, design decisions, and fix history for this file
+// live in docs/midman-trainer.md, section "commands.rs"
+// ============================================================================
+//! The commands, each writing to the streams it is given.
+
+use crate::args::{parse, Command, Flags};
+use crate::error::TrainerError;
+use crate::eval::{
+    evaluate, render_markdown, render_text, render_tsv, summarize, to_value, Sample, Settings,
+};
+use crate::judge::{self_check, Judge};
+use midman_runtime::LoadedModel;
+use midman_sandbox::Backend;
+use midman_tools::json::{to_json, Value};
+use std::io::Write;
+use std::path::Path;
+
+/// The version of the JSON reports' shape.
+const SCHEMA: i64 = 1;
+
+/// Seconds a command in the sandbox may take, unless `--timeout` says otherwise.
+const DEFAULT_TIMEOUT: u64 = 30;
+
+/// Runs the command line (without the program name) and returns the exit code.
+///
+/// Text goes to `out` (or with `--json` one JSON document on one line); progress and errors go
+/// to `err`.
+pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> u8 {
+    let json_asked = args.iter().any(|a| a == "--json");
+    let parsed = match parse(args) {
+        Ok(parsed) => parsed,
+        Err(e) => return fail("trainer", json_asked, &e, out, err),
+    };
+    let result = match parsed.command {
+        Command::Help => help(parsed.json, out).map(|()| 0),
+        Command::Version => version(parsed.json, out).map(|()| 0),
+        Command::CompileRate => compile_rate(&parsed.flags, parsed.json, out, err),
+    };
+    match result {
+        Ok(code) => code,
+        Err(e) => fail(parsed.command.name(), parsed.json, &e, out, err),
+    }
+}
+
+fn fail(
+    command: &str,
+    json: bool,
+    error: &TrainerError,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> u8 {
+    if json {
+        let report = Value::Object(vec![
+            ("schema".to_string(), Value::Int(SCHEMA)),
+            ("command".to_string(), text(command)),
+            ("ok".to_string(), Value::Bool(false)),
+            (
+                "error".to_string(),
+                Value::Object(vec![
+                    ("kind".to_string(), text(error.kind.name())),
+                    ("message".to_string(), text(&error.message)),
+                ]),
+            ),
+        ]);
+        let _ = writeln!(out, "{}", to_json(&report));
+    } else {
+        let _ = writeln!(err, "midman-trainer {command}: {}", error.message);
+    }
+    error.kind.code()
+}
+
+fn text(s: &str) -> Value {
+    Value::String(s.to_string())
+}
+
+fn int(n: usize) -> Value {
+    Value::Int(i64::try_from(n).unwrap_or(i64::MAX))
+}
+
+/// A report: the three fields every report starts with, then the command's own.
+fn report(command: &str, ok: bool, fields: Vec<(String, Value)>) -> Value {
+    let mut members = vec![
+        ("schema".to_string(), Value::Int(SCHEMA)),
+        ("command".to_string(), text(command)),
+        ("ok".to_string(), Value::Bool(ok)),
+    ];
+    members.extend(fields);
+    Value::Object(members)
+}
+
+fn emit(out: &mut dyn Write, value: &Value) -> Result<(), TrainerError> {
+    writeln!(out, "{}", to_json(value)).map_err(write_error)
+}
+
+fn write_error(e: std::io::Error) -> TrainerError {
+    TrainerError::failed(format!("cannot write the output: {e}"))
+}
+
+fn help(json: bool, out: &mut dyn Write) -> Result<(), TrainerError> {
+    if json {
+        let commands = Value::Array(
+            [
+                (
+                    "compile-rate",
+                    "how much of the Rust a model writes parses, compiles and passes its tests",
+                ),
+                ("help", "list the commands"),
+                ("version", "print the version"),
+            ]
+            .iter()
+            .map(|(name, what)| {
+                Value::Object(vec![
+                    ("name".to_string(), text(name)),
+                    ("does".to_string(), text(what)),
+                ])
+            })
+            .collect(),
+        );
+        return emit(out, &report("help", true, vec![("commands".to_string(), commands)]));
+    }
+    let mut page =
+        String::from("midman-trainer: tools for the training side of MidMan\n\nCommands:\n");
+    page.push_str("  compile-rate   have a model write short Rust functions and count how many parse, compile and pass\n");
+    page.push_str(
+        "                 their unit tests (the code is compiled and run in a sandbox)\n",
+    );
+    page.push_str("  help           this page\n  version        print the version\n\n");
+    page.push_str("compile-rate flags:\n");
+    page.push_str(
+        "  --weights FILE        weights.safetensors of a Train run (needed unless --self-check)\n",
+    );
+    page.push_str(
+        "  --tokenizer FILE      tokenizer.txt of the same run (needed unless --self-check)\n",
+    );
+    page.push_str(
+        "  --preset NAME         the model's shape, if it cannot be worked out from the weights\n",
+    );
+    page.push_str(
+        "  --samples N           bodies written for each of the tasks (default 4, at most 999)\n",
+    );
+    page.push_str("  --max-new N           new tokens at most for a body (default 160)\n");
+    page.push_str("  --temperature X --top-k N --top-p X   sampling (defaults 0.8, 40, 0.95)\n");
+    page.push_str("  --seed N              first seed (default 1); sample k of task t uses seed + 1000 t + k\n");
+    page.push_str("  --backend NAME        bubblewrap (default: also runs the unit tests) or plain (compile only; the\n");
+    page.push_str("                        plain backend is not an isolation boundary, so it never runs the model's code)\n");
+    page.push_str("  --rustc FILE          the rustc to use (default: the one on the path)\n");
+    page.push_str("  --timeout SECONDS     for each compile or test run (default 30)\n");
+    page.push_str(
+        "  --tsv FILE            write every sample, with its body, as a tab-separated table\n",
+    );
+    page.push_str("  --markdown FILE       write the summary as Markdown\n");
+    page.push_str("  --self-check          do not use a model: check the checking (reference bodies must pass, bad ones fail)\n");
+    page.push_str("  --json                one JSON document on one line instead of text\n\n");
+    page.push_str("Exit codes: 0 done, 1 the thing asked failed, 2 usage error, 3 the environment is wrong.\n");
+    out.write_all(page.as_bytes()).map_err(write_error)
+}
+
+fn version(json: bool, out: &mut dyn Write) -> Result<(), TrainerError> {
+    let version = env!("CARGO_PKG_VERSION");
+    if json {
+        return emit(out, &report("version", true, vec![("version".to_string(), text(version))]));
+    }
+    writeln!(out, "midman-trainer {version}").map_err(write_error)
+}
+
+/// The settings of the measurement from the flags, checked.
+fn settings_of(flags: &Flags) -> Result<Settings, TrainerError> {
+    let defaults = Settings::default();
+    let settings = Settings {
+        samples: flags.samples.unwrap_or(defaults.samples),
+        max_new: flags.max_new.unwrap_or(defaults.max_new),
+        temperature: flags.temperature.unwrap_or(defaults.temperature),
+        top_k: flags.top_k.unwrap_or(defaults.top_k),
+        top_p: flags.top_p.unwrap_or(defaults.top_p),
+        seed: flags.seed.unwrap_or(defaults.seed),
+    };
+    if !(1..=999).contains(&settings.samples) {
+        return Err(TrainerError::usage(format!(
+            "--samples is {}, not from 1 to 999",
+            settings.samples
+        )));
+    }
+    if !(1..=1024).contains(&settings.max_new) {
+        return Err(TrainerError::usage(format!(
+            "--max-new is {}, not from 1 to 1024",
+            settings.max_new
+        )));
+    }
+    if !(settings.temperature.is_finite() && settings.temperature > 0.0) {
+        return Err(TrainerError::usage(format!(
+            "--temperature is {}, not a number above 0",
+            settings.temperature
+        )));
+    }
+    if settings.top_k == 0 {
+        return Err(TrainerError::usage("--top-k is 0, not at least 1"));
+    }
+    if !(settings.top_p > 0.0 && settings.top_p <= 1.0) {
+        return Err(TrainerError::usage(format!(
+            "--top-p is {}, not above 0 and at most 1",
+            settings.top_p
+        )));
+    }
+    Ok(settings)
+}
+
+fn read(path: &Path, what: &str) -> Result<Vec<u8>, TrainerError> {
+    std::fs::read(path).map_err(|e| {
+        TrainerError::environment(format!("cannot read the {what} {}: {e}", path.display()))
+    })
+}
+
+fn load_model(flags: &Flags) -> Result<LoadedModel, TrainerError> {
+    let weights = flags.weights.as_deref().ok_or_else(|| {
+        TrainerError::usage("--weights is needed (or --self-check, which uses no model)")
+    })?;
+    let tokenizer = flags.tokenizer.as_deref().ok_or_else(|| {
+        TrainerError::usage("--tokenizer is needed (or --self-check, which uses no model)")
+    })?;
+    let weights = read(weights, "weights")?;
+    let tokenizer = String::from_utf8(read(tokenizer, "tokenizer")?)
+        .map_err(|_| TrainerError::environment("the tokenizer file is not UTF-8 text"))?;
+    LoadedModel::from_bytes(&weights, &tokenizer, flags.preset)
+        .map_err(|e| TrainerError::failed(format!("cannot load the model: {e}")))
+}
+
+fn backend_name(backend: Backend) -> &'static str {
+    match backend {
+        Backend::Bubblewrap => "bubblewrap",
+        Backend::Plain => "plain",
+    }
+}
+
+fn compile_rate(
+    flags: &Flags,
+    json: bool,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> Result<u8, TrainerError> {
+    let settings = settings_of(flags)?;
+    let timeout = flags.timeout.unwrap_or(DEFAULT_TIMEOUT);
+    if !(1..=600).contains(&timeout) {
+        return Err(TrainerError::usage(format!("--timeout is {timeout}, not from 1 to 600")));
+    }
+    let backend = flags.backend.unwrap_or(Backend::Bubblewrap);
+    if flags.self_check {
+        let judge = Judge::new(flags.rustc.as_deref(), backend, timeout)
+            .map_err(TrainerError::environment)?;
+        return self_check_command(&judge, json, out);
+    }
+    // The files are read before the sandbox is made, so a wrong path is reported first.
+    let model = load_model(flags)?;
+    let judge =
+        Judge::new(flags.rustc.as_deref(), backend, timeout).map_err(TrainerError::environment)?;
+    let info = model.info();
+    let mut done = 0usize;
+    let mut progress = |sample: &Sample| {
+        done += 1;
+        if !json {
+            let _ = writeln!(
+                err,
+                "{:>4} {} #{}: {} new tokens, closed {}, parsed {}, compiled {}, passed {}",
+                done,
+                sample.task,
+                sample.index,
+                sample.new_tokens,
+                sample.closed,
+                sample.judgement.parsed,
+                sample.judgement.compiled,
+                sample.judgement.passed.map_or_else(|| "-".to_string(), |p| p.to_string()),
+            );
+        }
+    };
+    let samples =
+        evaluate(&model, &judge, &settings, &mut progress).map_err(TrainerError::failed)?;
+    let summary = summarize(&samples, judge.runs_tests());
+    if let Some(path) = &flags.tsv {
+        std::fs::write(path, render_tsv(&samples)).map_err(|e| {
+            TrainerError::environment(format!("cannot write {}: {e}", path.display()))
+        })?;
+    }
+    if let Some(path) = &flags.markdown {
+        std::fs::write(path, render_markdown(&summary, &settings)).map_err(|e| {
+            TrainerError::environment(format!("cannot write {}: {e}", path.display()))
+        })?;
+    }
+    if json {
+        let mut fields = vec![
+            (
+                "model".to_string(),
+                Value::Object(vec![
+                    ("preset".to_string(), text(info.preset.name())),
+                    ("parameters".to_string(), int(info.parameters)),
+                    ("vocab_size".to_string(), int(info.vocab_size)),
+                    ("window".to_string(), int(info.window)),
+                ]),
+            ),
+            ("backend".to_string(), text(backend_name(judge.backend()))),
+            (
+                "settings".to_string(),
+                Value::Object(vec![
+                    ("samples".to_string(), int(settings.samples)),
+                    ("max_new".to_string(), int(settings.max_new)),
+                    ("temperature".to_string(), Value::Float(f64::from(settings.temperature))),
+                    ("top_k".to_string(), int(settings.top_k)),
+                    ("top_p".to_string(), Value::Float(f64::from(settings.top_p))),
+                    (
+                        "seed".to_string(),
+                        Value::Int(i64::try_from(settings.seed).unwrap_or(i64::MAX)),
+                    ),
+                ]),
+            ),
+        ];
+        if let Value::Object(members) = to_value(&summary, &samples) {
+            fields.extend(members);
+        }
+        return emit(out, &report("compile-rate", true, fields)).map(|()| 0);
+    }
+    let header = format!(
+        "{} ({} parameters), backend {}\n",
+        info.preset.name(),
+        info.parameters,
+        backend_name(judge.backend())
+    );
+    out.write_all(header.as_bytes()).map_err(write_error)?;
+    out.write_all(render_text(&summary, &settings).as_bytes()).map_err(write_error)?;
+    Ok(0)
+}
+
+/// Runs the self-check; the exit code is 1 if a check failed (the report is written first).
+fn self_check_command(judge: &Judge, json: bool, out: &mut dyn Write) -> Result<u8, TrainerError> {
+    let checks = self_check(judge).map_err(TrainerError::environment)?;
+    let failed = checks.iter().filter(|c| !c.ok).count();
+    if json {
+        let list = Value::Array(
+            checks
+                .iter()
+                .map(|c| {
+                    Value::Object(vec![
+                        ("name".to_string(), text(&c.name)),
+                        ("ok".to_string(), Value::Bool(c.ok)),
+                        ("detail".to_string(), text(&c.detail)),
+                    ])
+                })
+                .collect(),
+        );
+        let fields = vec![
+            ("backend".to_string(), text(backend_name(judge.backend()))),
+            ("tests_run".to_string(), Value::Bool(judge.runs_tests())),
+            ("checks".to_string(), list),
+            ("failed".to_string(), int(failed)),
+        ];
+        emit(out, &report("compile-rate", failed == 0, fields))?;
+    } else {
+        let mut page = String::new();
+        for c in &checks {
+            page.push_str(&format!(
+                "{}  {}  ({})\n",
+                if c.ok { "ok  " } else { "FAIL" },
+                c.name,
+                c.detail
+            ));
+        }
+        page.push_str(&format!(
+            "self-check on the {} backend: {} of {} checks passed{}\n",
+            backend_name(judge.backend()),
+            checks.len() - failed,
+            checks.len(),
+            if judge.runs_tests() { "" } else { " (tests are not run with this backend)" }
+        ));
+        out.write_all(page.as_bytes()).map_err(write_error)?;
+    }
+    Ok(u8::from(failed > 0))
+}
