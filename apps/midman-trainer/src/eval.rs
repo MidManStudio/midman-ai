@@ -15,7 +15,7 @@ use crate::judge::{Judge, Judgement};
 use crate::scan::close_of;
 use crate::scan::Scanner;
 use crate::tasks::{Task, TASKS};
-use midman_runtime::{LoadedModel, Request};
+use midman_runtime::{Finish, LoadedModel, Request};
 use midman_tools::json::Value;
 
 /// How the model writes, and how many times.
@@ -33,11 +33,22 @@ pub struct Settings {
     pub top_p: f32,
     /// The first seed; sample `k` of task `t` uses `seed + 1000 t + k`.
     pub seed: u64,
+    /// Never let the model end the text (see `Request::no_end`): it writes until the function
+    /// closes or the limit, so a model that stops early is asked what it writes when it cannot.
+    pub no_end: bool,
 }
 
 impl Default for Settings {
     fn default() -> Settings {
-        Settings { samples: 4, max_new: 160, temperature: 0.8, top_k: 40, top_p: 0.95, seed: 1 }
+        Settings {
+            samples: 4,
+            max_new: 160,
+            temperature: 0.8,
+            top_k: 40,
+            top_p: 0.95,
+            seed: 1,
+            no_end: false,
+        }
     }
 }
 
@@ -59,6 +70,10 @@ pub struct Sample {
     pub new_tokens: usize,
     /// Whether the function's braces closed within the limit.
     pub closed: bool,
+    /// How the writing stopped: `closed` (the function closed and the writing was stopped
+    /// there), or why the model stopped without closing it: `end_of_text` (it ended the text),
+    /// `max_tokens` (the limit) or `context_full` (the window).
+    pub finish: &'static str,
     /// The verdicts (all failing, with a first error saying why, if it did not close).
     pub judgement: Judgement,
     /// The body, up to the closing brace if it closed.
@@ -66,7 +81,7 @@ pub struct Sample {
 }
 
 /// Has the model write the rest of the task's function. Stops writing at the brace that closes
-/// it. Returns the body, whether it closed, and the number of new tokens.
+/// it. Returns the body, whether it closed, the number of new tokens and why the model stopped.
 ///
 /// # Errors
 ///
@@ -75,14 +90,24 @@ pub fn write_body(
     model: &LoadedModel,
     task: &Task,
     request: &Request,
-) -> Result<(String, bool, usize), String> {
+) -> Result<(String, bool, usize, Finish), String> {
     debug_assert_eq!(request.prompt, task.prompt);
     let mut scanner = Scanner::new(1);
     let mut body = String::new();
     let output = model
         .generate(request, |piece| take_piece(&mut scanner, &mut body, piece))
         .map_err(|e| e.to_string())?;
-    Ok((body, scanner.closed(), output.new_tokens))
+    Ok((body, scanner.closed(), output.new_tokens, output.finish))
+}
+
+/// How a sample stopped, for the reports: `closed` if the function closed (and the writing was
+/// stopped there), otherwise why the model stopped.
+fn finish_name(closed: bool, stopped: Finish) -> &'static str {
+    if closed {
+        "closed"
+    } else {
+        stopped.as_str()
+    }
 }
 
 /// Adds a piece of the model's text to the body, up to the brace that closes the function.
@@ -146,12 +171,22 @@ pub fn evaluate(
                 top_k: settings.top_k,
                 top_p: settings.top_p,
                 seed,
+                no_end: settings.no_end,
                 ..Request::default()
             };
-            let (body, closed, new_tokens) = write_body(model, task, &request)?;
+            let (body, closed, new_tokens, stopped) = write_body(model, task, &request)?;
+            let finish = finish_name(closed, stopped);
             let judgement = judge_body(judge, task, &body, closed, new_tokens)?;
-            let sample =
-                Sample { task: task.name, index, seed, new_tokens, closed, judgement, body };
+            let sample = Sample {
+                task: task.name,
+                index,
+                seed,
+                new_tokens,
+                closed,
+                finish,
+                judgement,
+                body,
+            };
             progress(&sample);
             samples.push(sample);
         }
@@ -195,6 +230,12 @@ pub struct Summary {
     pub tests_run: bool,
     /// How many closed samples `rustc` found a syntax error in.
     pub syntax_errors: usize,
+    /// Samples that did not close because the model ended the text first.
+    pub ended_early: usize,
+    /// Samples that did not close within the token limit.
+    pub hit_limit: usize,
+    /// Samples that did not close before the window was full.
+    pub window_full: usize,
     /// The error codes of samples that parsed but did not compile, most frequent first (then by
     /// code), with how many samples gave each.
     pub error_codes: Vec<(String, usize)>,
@@ -208,6 +249,7 @@ pub fn summarize(samples: &[Sample], tests_run: bool) -> Summary {
     let mut per_task: Vec<(String, Rates)> = Vec::new();
     let mut codes: Vec<(String, usize)> = Vec::new();
     let mut syntax_errors = 0;
+    let (mut ended_early, mut hit_limit, mut window_full) = (0, 0, 0);
     let mut tokens = 0usize;
     for sample in samples {
         total.add(sample);
@@ -223,6 +265,14 @@ pub fn summarize(samples: &[Sample], tests_run: bool) -> Summary {
         if sample.closed && !sample.judgement.parsed {
             syntax_errors += 1;
         }
+        if !sample.closed {
+            match sample.finish {
+                "end_of_text" => ended_early += 1,
+                "max_tokens" => hit_limit += 1,
+                "context_full" => window_full += 1,
+                _ => {}
+            }
+        }
         if sample.judgement.parsed && !sample.judgement.compiled {
             for code in &sample.judgement.codes {
                 match codes.iter_mut().find(|(c, _)| c == code) {
@@ -235,7 +285,17 @@ pub fn summarize(samples: &[Sample], tests_run: bool) -> Summary {
     codes.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     let mean_new_tokens =
         if samples.is_empty() { 0.0 } else { tokens as f64 / samples.len() as f64 };
-    Summary { total, per_task, tests_run, syntax_errors, error_codes: codes, mean_new_tokens }
+    Summary {
+        total,
+        per_task,
+        tests_run,
+        syntax_errors,
+        ended_early,
+        hit_limit,
+        window_full,
+        error_codes: codes,
+        mean_new_tokens,
+    }
 }
 
 fn percent(part: usize, whole: usize) -> f64 {
@@ -254,12 +314,13 @@ fn line(label: &str, part: usize, whole: usize, note: &str) -> String {
 pub fn render_text(summary: &Summary, settings: &Settings) -> String {
     let t = &summary.total;
     let mut out = format!(
-        "samples {} ({} tasks x {}), {} new tokens at most, mean {:.1}\n",
+        "samples {} ({} tasks x {}), {} new tokens at most, mean {:.1}{}\n",
         t.n,
         summary.per_task.len(),
         settings.samples,
         settings.max_new,
-        summary.mean_new_tokens
+        summary.mean_new_tokens,
+        if settings.no_end { ", end of text not allowed" } else { "" }
     );
     out.push_str(&line("closed", t.closed, t.n, "the function's braces closed within the limit"));
     out.push_str(&line("parsed", t.parsed, t.n, "rustc found no syntax error"));
@@ -271,7 +332,11 @@ pub fn render_text(summary: &Summary, settings: &Settings) -> String {
     };
     out.push_str(&line("passed", t.passed, t.n, note));
     out.push_str(&format!(
-        "\nsyntax errors in {} of {} closed samples\n",
+        "\nnot closed: {} ended the text early, {} hit the token limit, {} filled the window\n",
+        summary.ended_early, summary.hit_limit, summary.window_full
+    ));
+    out.push_str(&format!(
+        "syntax errors in {} of {} closed samples\n",
         summary.syntax_errors, t.closed
     ));
     if summary.error_codes.is_empty() {
@@ -298,12 +363,13 @@ pub fn render_text(summary: &Summary, settings: &Settings) -> String {
 pub fn render_markdown(summary: &Summary, settings: &Settings) -> String {
     let t = &summary.total;
     let mut out = format!(
-        "{} samples ({} tasks x {}), at most {} new tokens each (mean {:.1}).\n\n| | samples | share |\n|---|---|---|\n",
+        "{} samples ({} tasks x {}), at most {} new tokens each (mean {:.1}){}.\n\n| | samples | share |\n|---|---|---|\n",
         t.n,
         summary.per_task.len(),
         settings.samples,
         settings.max_new,
-        summary.mean_new_tokens
+        summary.mean_new_tokens,
+        if settings.no_end { "; the model was not allowed to end the text" } else { "" }
     );
     for (label, part) in
         [("closed", t.closed), ("parsed", t.parsed), ("compiled", t.compiled), ("passed", t.passed)]
@@ -314,7 +380,11 @@ pub fn render_markdown(summary: &Summary, settings: &Settings) -> String {
         out.push_str("\nTests were not run (the plain backend does not run them), so `passed` is 0 by construction.\n");
     }
     out.push_str(&format!(
-        "\nSyntax errors in {} of {} closed samples.",
+        "\nNot closed: {} ended the text early, {} hit the token limit, {} filled the window.",
+        summary.ended_early, summary.hit_limit, summary.window_full
+    ));
+    out.push_str(&format!(
+        " Syntax errors in {} of {} closed samples.",
         summary.syntax_errors, t.closed
     ));
     if !summary.error_codes.is_empty() {
@@ -356,7 +426,7 @@ fn tsv_text(text: &str, limit: usize) -> String {
 /// Every sample on one line of a tab-separated table, with the body escaped and cut short.
 pub fn render_tsv(samples: &[Sample]) -> String {
     let mut out = String::from(
-        "task\tsample\tseed\tnew_tokens\tclosed\tparsed\tcompiled\tpassed\tfirst_error\tbody\n",
+        "task\tsample\tseed\tnew_tokens\tfinish\tclosed\tparsed\tcompiled\tpassed\tfirst_error\tbody\n",
     );
     for s in samples {
         let passed = match s.judgement.passed {
@@ -365,11 +435,12 @@ pub fn render_tsv(samples: &[Sample]) -> String {
             None => "-",
         };
         out.push_str(&format!(
-            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
             s.task,
             s.index,
             s.seed,
             s.new_tokens,
+            s.finish,
             s.closed,
             s.judgement.parsed,
             s.judgement.compiled,
@@ -405,6 +476,9 @@ pub fn to_value(summary: &Summary, samples: &[Sample]) -> Value {
     let mut members = rates_json(&summary.total);
     members.push(("tests_run".to_string(), Value::Bool(summary.tests_run)));
     members.push(("syntax_errors".to_string(), int(summary.syntax_errors)));
+    members.push(("ended_early".to_string(), int(summary.ended_early)));
+    members.push(("hit_limit".to_string(), int(summary.hit_limit)));
+    members.push(("window_full".to_string(), int(summary.window_full)));
     members.push(("mean_new_tokens".to_string(), Value::Float(summary.mean_new_tokens)));
     members.push((
         "error_codes".to_string(),
@@ -447,6 +521,7 @@ pub fn to_value(summary: &Summary, samples: &[Sample]) -> Value {
                         ("seed".to_string(), Value::Int(i64::try_from(s.seed).unwrap_or(i64::MAX))),
                         ("new_tokens".to_string(), int(s.new_tokens)),
                         ("closed".to_string(), Value::Bool(s.closed)),
+                        ("finish".to_string(), Value::String(s.finish.to_string())),
                         ("parsed".to_string(), Value::Bool(s.judgement.parsed)),
                         ("compiled".to_string(), Value::Bool(s.judgement.compiled)),
                         ("passed".to_string(), s.judgement.passed.map_or(Value::Null, Value::Bool)),
@@ -480,6 +555,7 @@ mod tests {
             seed: 1,
             new_tokens: tokens,
             closed,
+            finish: if closed { "closed" } else { "end_of_text" },
             judgement: Judgement {
                 parsed,
                 compiled,
@@ -618,18 +694,92 @@ mod tests {
         let tsv = render_tsv(&samples);
         let lines: Vec<&str> = tsv.lines().collect();
         assert_eq!(lines.len(), 7);
-        assert_eq!(lines[0].split('\t').count(), 10);
+        assert_eq!(lines[0].split('\t').count(), 11);
+        assert_eq!(lines[0].split('\t').nth(4), Some("finish"));
         for l in &lines {
-            assert_eq!(l.split('\t').count(), 10, "{l}");
+            assert_eq!(l.split('\t').count(), 11, "{l}");
         }
         let first: Vec<&str> = lines[1].split('\t').collect();
-        assert_eq!(&first[..8], ["add", "0", "1", "10", "true", "true", "true", "true"]);
-        assert_eq!(first[8], "tab\\there");
-        assert!(first[9].starts_with("x\\ty\\nzzz"));
+        assert_eq!(&first[..9], ["add", "0", "1", "10", "closed", "true", "true", "true", "true"]);
+        assert_eq!(first[9], "tab\\there");
+        assert!(first[10].starts_with("x\\ty\\nzzz"));
         // The first 400 characters are kept, and the tab and the line break in them take two each.
-        assert_eq!(first[9].chars().count(), 402);
-        assert_eq!(lines[3].split('\t').nth(7), Some("-"));
-        assert_eq!(lines[2].split('\t').nth(7), Some("false"));
+        assert_eq!(first[10].chars().count(), 402);
+        assert_eq!(lines[3].split('\t').nth(8), Some("-"));
+        assert_eq!(lines[2].split('\t').nth(8), Some("false"));
+        // A sample that did not close says how it stopped.
+        assert_eq!(lines[5].split('\t').nth(4), Some("end_of_text"));
+    }
+
+    /// A sample that did not close, stopped the way `finish` says.
+    fn unclosed(finish: &'static str, index: usize) -> Sample {
+        let mut s = sample("add", index, false, (false, false, None), &[], 160);
+        s.finish = finish;
+        s
+    }
+
+    #[test]
+    fn samples_that_did_not_close_are_counted_by_how_they_stopped() {
+        let mut samples = mixed();
+        // `mixed` has one that ended the text early; add two more, a limit and a full window.
+        samples.push(unclosed("end_of_text", 7));
+        samples.push(unclosed("max_tokens", 8));
+        samples.push(unclosed("max_tokens", 9));
+        samples.push(unclosed("max_tokens", 10));
+        samples.push(unclosed("context_full", 11));
+        let summary = summarize(&samples, true);
+        assert_eq!((summary.ended_early, summary.hit_limit, summary.window_full), (2, 3, 1));
+        // A sample that closed is not counted whatever its finish says.
+        let mut closed = mixed();
+        closed[0].finish = "end_of_text";
+        assert_eq!(summarize(&closed, true).ended_early, 1);
+        // Counts add up: closed plus the three ways of not closing is every sample.
+        let t = summary.total;
+        assert_eq!(t.closed + summary.ended_early + summary.hit_limit + summary.window_full, t.n);
+        let text = render_text(&summary, &Settings::default());
+        assert!(
+            text.contains(
+                "not closed: 2 ended the text early, 3 hit the token limit, 1 filled the window"
+            ),
+            "{text}"
+        );
+        let md = render_markdown(&summary, &Settings::default());
+        assert!(
+            md.contains(
+                "Not closed: 2 ended the text early, 3 hit the token limit, 1 filled the window."
+            ),
+            "{md}"
+        );
+        let json = parse(&midman_tools::json::to_json(&to_value(&summary, &samples))).unwrap();
+        assert_eq!(json.get("ended_early").and_then(Value::as_i64), Some(2));
+        assert_eq!(json.get("hit_limit").and_then(Value::as_i64), Some(3));
+        assert_eq!(json.get("window_full").and_then(Value::as_i64), Some(1));
+        let results = json.get("results").and_then(Value::as_array).unwrap();
+        assert_eq!(results[0].get("finish").and_then(Value::as_str), Some("closed"));
+        assert_eq!(results[6].get("finish").and_then(Value::as_str), Some("end_of_text"));
+        assert_eq!(results[8].get("finish").and_then(Value::as_str), Some("max_tokens"));
+    }
+
+    #[test]
+    fn a_closed_sample_is_closed_whatever_stopped_the_model_and_others_say_why() {
+        for stopped in [Finish::Stopped, Finish::EndOfText, Finish::MaxTokens, Finish::ContextFull]
+        {
+            assert_eq!(finish_name(true, stopped), "closed");
+        }
+        assert_eq!(finish_name(false, Finish::EndOfText), "end_of_text");
+        assert_eq!(finish_name(false, Finish::MaxTokens), "max_tokens");
+        assert_eq!(finish_name(false, Finish::ContextFull), "context_full");
+        assert_eq!(finish_name(false, Finish::Stopped), "stopped");
+    }
+
+    #[test]
+    fn the_reports_say_when_the_end_of_text_was_not_allowed() {
+        let summary = summarize(&mixed(), true);
+        let held = Settings { no_end: true, ..Settings::default() };
+        assert!(render_text(&summary, &held).contains(", end of text not allowed"));
+        assert!(!render_text(&summary, &Settings::default()).contains("not allowed"));
+        assert!(render_markdown(&summary, &held).contains("not allowed to end the text"));
+        assert!(!render_markdown(&summary, &Settings::default()).contains("not allowed"));
     }
 
     #[test]

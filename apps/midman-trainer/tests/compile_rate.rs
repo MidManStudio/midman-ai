@@ -109,6 +109,11 @@ fn a_run_counts_every_sample_and_the_counts_are_consistent() {
     // Each step is a subset of the one before it, and no tests were run.
     assert!(n >= closed && closed >= parsed && parsed >= compiled, "{report:?}");
     assert_eq!(passed, 0);
+    // Every sample either closed or stopped for one of three reasons.
+    let stopped =
+        count(&report, "ended_early") + count(&report, "hit_limit") + count(&report, "window_full");
+    assert_eq!(closed + stopped, n, "{report:?}");
+    assert_eq!(settings.get("no_end").and_then(Value::as_bool), Some(false));
     let tasks = report.get("tasks").and_then(Value::as_array).unwrap();
     assert_eq!(tasks.len(), TASKS.len());
     assert_eq!(tasks.iter().map(|t| count(t, "samples")).sum::<i64>(), n);
@@ -137,6 +142,32 @@ fn a_run_counts_every_sample_and_the_counts_are_consistent() {
     }
     let rate = report.get("closed_rate").and_then(Value::as_f64).unwrap();
     assert!((rate - closed as f64 / n as f64).abs() < 1e-12);
+}
+
+#[test]
+fn no_end_keeps_the_model_from_ending_the_text_so_samples_close_or_hit_the_limit() {
+    let (code, out, err) =
+        rate(&["--samples", "2", "--max-new", "24", "--backend", "plain", "--no-end", "--json"]);
+    assert_eq!((code, err.as_str()), (0, ""), "{out}");
+    let report = json(&out);
+    assert_eq!(report.get("settings").unwrap().get("no_end").and_then(Value::as_bool), Some(true));
+    let n = (TASKS.len() * 2) as i64;
+    assert_eq!(count(&report, "samples"), n);
+    // The model cannot end the text, so every sample that did not close ran into a limit.
+    assert_eq!(count(&report, "ended_early"), 0);
+    assert_eq!(
+        count(&report, "closed") + count(&report, "hit_limit") + count(&report, "window_full"),
+        n
+    );
+    for result in report.get("results").and_then(Value::as_array).unwrap() {
+        let finish = result.get("finish").and_then(Value::as_str).unwrap();
+        assert!(["closed", "max_tokens", "context_full"].contains(&finish), "{finish}");
+    }
+    // The text report says so too.
+    let (code, out, _) =
+        rate(&["--samples", "1", "--max-new", "12", "--backend", "plain", "--no-end"]);
+    assert_eq!(code, 0);
+    assert!(out.contains("end of text not allowed"), "{out}");
 }
 
 #[test]
@@ -181,20 +212,23 @@ fn the_table_and_the_markdown_are_written_and_the_text_report_goes_to_standard_o
     assert!(out.contains("task            n  closed"), "{out}");
     // Progress goes to standard error, one line for each sample.
     assert_eq!(err.lines().count(), TASKS.len() * 2, "{err}");
-    assert!(err.lines().all(|l| l.contains("new tokens, closed")), "{err}");
+    assert!(
+        err.lines().all(|l| l.contains("new tokens, closed") && l.contains(", finish ")),
+        "{err}"
+    );
     let table = std::fs::read_to_string(&tsv).unwrap();
     assert_eq!(table.lines().count(), TASKS.len() * 2 + 1);
     // The seeds are the first seed plus 1000 for each task plus the number of the sample.
     let seeds: Vec<&str> = table.lines().skip(1).map(|l| l.split('\t').nth(2).unwrap()).collect();
     assert_eq!(&seeds[..4], ["1", "2", "1001", "1002"]);
     // Each sample is written with its own seed: for some task the two bodies differ.
-    let bodies: Vec<&str> = table.lines().skip(1).map(|l| l.split('\t').nth(9).unwrap()).collect();
+    let bodies: Vec<&str> = table.lines().skip(1).map(|l| l.split('\t').nth(10).unwrap()).collect();
     assert!(
         bodies.chunks(2).any(|pair| pair[0] != pair[1]),
         "every task wrote the same body twice: the samples share a seed"
     );
     assert!(table.starts_with("task\tsample\tseed\t"));
-    assert!(table.lines().skip(1).all(|l| l.split('\t').count() == 10));
+    assert!(table.lines().skip(1).all(|l| l.split('\t').count() == 11));
     let markdown = std::fs::read_to_string(&md).unwrap();
     assert!(
         markdown.contains("| compiled |") && markdown.contains("| task | n | closed |"),

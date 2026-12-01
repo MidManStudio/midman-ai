@@ -57,6 +57,7 @@ impl Command {
                 "tsv",
                 "markdown",
                 "self-check",
+                "no-end",
             ],
         }
     }
@@ -80,6 +81,7 @@ pub struct Flags {
     pub tsv: Option<PathBuf>,
     pub markdown: Option<PathBuf>,
     pub self_check: bool,
+    pub no_end: bool,
 }
 
 /// A parsed command line.
@@ -94,7 +96,7 @@ pub struct Parsed {
 }
 
 /// Flags that are on or off, with no value.
-const SWITCHES: [&str; 1] = ["self-check"];
+const SWITCHES: [&str; 2] = ["self-check", "no-end"];
 
 fn number<T: std::str::FromStr>(flag: &str, value: &str) -> Result<T, TrainerError> {
     value
@@ -168,7 +170,11 @@ pub fn parse(args: &[String]) -> Result<Parsed, TrainerError> {
             if inline.is_some() {
                 return Err(TrainerError::usage(format!("--{name} takes no value")));
             }
-            flags.self_check = true;
+            if name == "no-end" {
+                flags.no_end = true;
+            } else {
+                flags.self_check = true;
+            }
             continue;
         }
         let value = match inline {
@@ -301,6 +307,20 @@ mod tests {
             parse_words(&["compile-rate", "--backend", "bubblewrap"]).unwrap().flags.backend,
             Some(Backend::Bubblewrap)
         );
+    }
+
+    #[test]
+    fn the_no_end_switch_is_on_when_given_and_takes_no_value() {
+        assert!(!parse_words(&["compile-rate"]).unwrap().flags.no_end);
+        let parsed = parse_words(&["compile-rate", "--no-end", "--self-check"]).unwrap();
+        assert!(parsed.flags.no_end && parsed.flags.self_check);
+        // Each switch sets its own flag and no other.
+        let only = parse_words(&["compile-rate", "--no-end"]).unwrap();
+        assert!(only.flags.no_end && !only.flags.self_check);
+        let other = parse_words(&["compile-rate", "--self-check"]).unwrap();
+        assert!(other.flags.self_check && !other.flags.no_end);
+        let err = parse_words(&["compile-rate", "--no-end=1"]).unwrap_err();
+        assert!(err.message.contains("takes no value"), "{}", err.message);
     }
 
     #[test]

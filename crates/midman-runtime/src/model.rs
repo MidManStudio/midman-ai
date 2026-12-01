@@ -191,13 +191,19 @@ impl LoadedModel {
     pub fn start(&self, request: &Request) -> Result<Writer<'_>> {
         request.validate()?;
         let (prompt, dropped_tokens) = self.prompt_tokens(request)?;
+        let mut banned = if request.keep_special { Vec::new() } else { self.banned.clone() };
+        if request.no_end {
+            // The end token is banned like the other special tokens, so it is never sampled
+            // (a vocabulary without one has nothing to ban).
+            banned.extend(self.end);
+        }
         let sampler = SamplerConfig {
             temperature: request.temperature,
             top_k: request.top_k,
             top_p: request.top_p,
             repetition_penalty: request.repetition_penalty,
             repetition_window: request.repetition_window,
-            banned: if request.keep_special { Vec::new() } else { self.banned.clone() },
+            banned,
             seed: request.seed,
         };
         let session = Session::new(&self.engine, sampler)?;

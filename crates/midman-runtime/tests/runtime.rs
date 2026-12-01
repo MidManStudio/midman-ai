@@ -431,3 +431,39 @@ fn a_text_that_ends_in_half_a_character_is_flushed_as_stop_flushes_it() {
     }
     assert!(halves > 0, "no text ended in half a character in 90 tries");
 }
+
+#[test]
+fn no_end_keeps_the_model_from_ending_the_text() {
+    let (model, _) = loaded();
+    let n = model.info().window / 2;
+    // A random model at a high temperature ends the text now and then: take a seed that does.
+    let base = Request { temperature: 1.5, top_k: 0, top_p: 1.0, ..request("x", n) };
+    let seed = (1..400u64)
+        .find(|&seed| {
+            model.generate(&Request { seed, ..base.clone() }, |_| true).unwrap().finish
+                == Finish::EndOfText
+        })
+        .expect("some seed ends the text within the window");
+    // The same request with the end token banned goes on to the limit, and never writes it.
+    let held = Request { seed, no_end: true, ..base.clone() };
+    let output = model.generate(&held, |_| true).unwrap();
+    assert_eq!((output.finish, output.new_tokens), (Finish::MaxTokens, n));
+    // Over many seeds it never ends the text.
+    for seed in 1..60u64 {
+        let output = model.generate(&Request { seed, ..held.clone() }, |_| true).unwrap();
+        assert_ne!(output.finish, Finish::EndOfText, "seed {seed}");
+    }
+    // With the flag off, as by default, the request is the request it was.
+    assert!(!Request::default().no_end);
+    let plain = model.generate(&Request { seed, ..base.clone() }, |_| true).unwrap();
+    assert_eq!(plain.finish, Finish::EndOfText);
+    // The callback can still stop it.
+    let mut pieces = 0;
+    let stopped = model
+        .generate(&held, |_| {
+            pieces += 1;
+            pieces < 3
+        })
+        .unwrap();
+    assert_eq!(stopped.finish, Finish::Stopped);
+}

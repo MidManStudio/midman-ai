@@ -33,6 +33,10 @@ pub struct Request {
     pub special: bool,
     /// Let the model write special tokens other than `<|endoftext|>`.
     pub keep_special: bool,
+    /// Never let the model end the text: `<|endoftext|>` is not written, so it goes on until
+    /// `max_new` tokens, a full window, or `on_text` returning `false`. For measurements that
+    /// need the model to keep writing; ordinary use lets it end.
+    pub no_end: bool,
 }
 
 impl Default for Request {
@@ -49,6 +53,7 @@ impl Default for Request {
             seed: 1,
             special: false,
             keep_special: false,
+            no_end: false,
         }
     }
 }

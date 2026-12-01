@@ -150,6 +150,8 @@ fn help(json: bool, out: &mut dyn Write) -> Result<(), TrainerError> {
         "  --tsv FILE            write every sample, with its body, as a tab-separated table\n",
     );
     page.push_str("  --markdown FILE       write the summary as Markdown\n");
+    page.push_str("  --no-end              never let the model end the text: it writes until the function closes or the limit,\n");
+    page.push_str("                        to tell a model that cannot write a function from one that stops too early\n");
     page.push_str("  --self-check          do not use a model: check the checking (reference bodies must pass, bad ones fail)\n");
     page.push_str("  --json                one JSON document on one line instead of text\n\n");
     page.push_str("Exit codes: 0 done, 1 the thing asked failed, 2 usage error, 3 the environment is wrong.\n");
@@ -174,6 +176,7 @@ fn settings_of(flags: &Flags) -> Result<Settings, TrainerError> {
         top_k: flags.top_k.unwrap_or(defaults.top_k),
         top_p: flags.top_p.unwrap_or(defaults.top_p),
         seed: flags.seed.unwrap_or(defaults.seed),
+        no_end: flags.no_end,
     };
     if !(1..=999).contains(&settings.samples) {
         return Err(TrainerError::usage(format!(
@@ -260,7 +263,7 @@ fn compile_rate(
         if !json {
             let _ = writeln!(
                 err,
-                "{:>4} {} #{}: {} new tokens, closed {}, parsed {}, compiled {}, passed {}",
+                "{:>4} {} #{}: {} new tokens, closed {}, parsed {}, compiled {}, passed {}, finish {}",
                 done,
                 sample.task,
                 sample.index,
@@ -269,6 +272,7 @@ fn compile_rate(
                 sample.judgement.parsed,
                 sample.judgement.compiled,
                 sample.judgement.passed.map_or_else(|| "-".to_string(), |p| p.to_string()),
+                sample.finish,
             );
         }
     };
@@ -309,6 +313,7 @@ fn compile_rate(
                         "seed".to_string(),
                         Value::Int(i64::try_from(settings.seed).unwrap_or(i64::MAX)),
                     ),
+                    ("no_end".to_string(), Value::Bool(settings.no_end)),
                 ]),
             ),
         ];
