@@ -12,7 +12,9 @@
 #   4. the compile rate (`midman-trainer compile-rate`, unless the input says not): the model
 #      writes the body of 12 short Rust functions several times, and each body is compiled with
 #      rustc and its unit test run in a bubblewrap sandbox; the count of those that parse,
-#      compile and pass goes to the summary. The checking is checked first (`--self-check`:
+#      compile and pass goes to the summary, and so does how the ones that did not close
+#      stopped (the model ended the text early, or ran into the limit), with a second run in
+#      which the model is not allowed to end the text. The checking is checked first (`--self-check`:
 #      reference bodies must pass, bad ones must fail), because a rate of zero means nothing if
 #      the judge is broken;
 #   5. writes the summary (the model, the speed, the texts, the HTTP answers, the tables) and
@@ -369,7 +371,16 @@ jobs:
             --tsv out/compile-rate.tsv --markdown out/compile-rate.md \
             --json > out/compile-rate.json 2> out/compile-rate.err
           tail -n 3 out/compile-rate.err
-          jq -r '"closed \(.closed) of \(.samples), parsed \(.parsed), compiled \(.compiled), passed \(.passed)"' out/compile-rate.json
+          jq -r '"closed \(.closed) of \(.samples), parsed \(.parsed), compiled \(.compiled), passed \(.passed); not closed: ended the text \(.ended_early), hit the limit \(.hit_limit)"' out/compile-rate.json
+          # The same again with the end of text not allowed. A small model often ends its text in
+          # the middle of a function; this asks what it writes when it cannot stop, which tells a
+          # model that cannot write a function from one that stops too soon.
+          "$trainer" compile-rate --weights "$WEIGHTS" --tokenizer "$TOKENIZER" \
+            --samples "$COMPILE_SAMPLES" --seed "$SEED" --no-end \
+            --tsv out/compile-rate-no-end.tsv --markdown out/compile-rate-no-end.md \
+            --json > out/compile-rate-no-end.json 2> out/compile-rate-no-end.err
+          tail -n 3 out/compile-rate-no-end.err
+          jq -r '"no end: closed \(.closed) of \(.samples), parsed \(.parsed), compiled \(.compiled), passed \(.passed)"' out/compile-rate-no-end.json
 
       - name: Run the server
         if: ${{ inputs.serve }}
@@ -463,6 +474,12 @@ jobs:
               echo
               cat out/compile-rate.md
               echo
+              if [ -f out/compile-rate-no-end.md ]; then
+                echo "The same with the end of text not allowed (the model cannot stop early, so a sample closes or runs into the limit):"
+                echo
+                cat out/compile-rate-no-end.md
+                echo
+              fi
             elif [ -f out/compile-rate-self-check.txt ]; then
               echo "Compile rate: the self-check of the checking failed, so no rate was measured:"
               echo
