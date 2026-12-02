@@ -335,6 +335,7 @@ fn request_from(values: &[f64], prompt: &str, suffix: Option<&str>) -> Result<Re
         seed: seed as u64,
         special: values[7] != 0.0,
         keep_special: values[8] != 0.0,
+        no_end: false,
     })
 }
 

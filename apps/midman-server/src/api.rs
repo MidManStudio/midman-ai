@@ -196,6 +196,7 @@ fn read_generate(body: &[u8], cap: usize) -> Result<(Request, bool), Refusal> {
         seed: whole(&body, "seed")?.unwrap_or(d.seed),
         special: flag(&body, "special")?,
         keep_special: flag(&body, "keep_special")?,
+        no_end: false,
     };
     Ok((request, flag(&body, "stream")?))
 }

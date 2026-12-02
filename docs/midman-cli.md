@@ -46,9 +46,9 @@ Flags: `--weights FILE` and `--tokenizer FILE` (the two files of a run; required
 - **The prompt can come from standard input once** (`--prompt-file -`); asking for both the prompt and the suffix from it is a usage error.
 - **`repl` has no history:** each line is a prompt of its own. The models are base models trained on code and docs; a conversation format is not decided (Q32).
 
-**Tests:** 1 unit test (the escapes of `repl`); the rest are in `tests/cli.rs`.
+**Tests:** 2 unit tests (the escapes of `repl`; the request built from no flags is the runtime's default, which may end the text); the rest are in `tests/cli.rs`.
 
-**Tests (mutation):** 17 changes to `args.rs`, `error.rs` and `commands.rs`, one at a time, each followed by all the tests of the crate. All were caught. (One change was first written so that it did not compile, which proves nothing: the first runs counted that as a catch; the harness now tells the two apart and the change was rewritten.)
+**Tests (mutation):** 17 changes to `args.rs`, `error.rs` and `commands.rs`, one at a time, each followed by all the tests of the crate. All were caught. A later change (the request's `no_end` set to true) was first not caught, and the unit test above was added for it. (One change was first written so that it did not compile, which proves nothing: the first runs counted that as a catch; the harness now tells the two apart and the change was rewritten.)
 
 ### `tests/cli.rs`
 **What it does:** 14 tests, in-process on a random model of the Smoke shape (the files are made once) and once as the real binary: `info` in text and JSON; `generate` writing the prompt then the text, repeatable, and with `--name=value`; the JSON report with its numbers; samples with the next seeds; a fill (the prefix, the middle and the suffix); a prompt from standard input and from a file; a long prompt cut and the report saying how much; ten kinds of usage error (each exits 2 and says what is wrong), and a usage error as a JSON report; a missing file (3), a file that is not a checkpoint and a tokenizer of another model (1); `repl` with a blank line, an escape and `/quit` (and the end of input), and `repl --json`; `help` in all its forms, `help --json` and the version; and the binary's exit codes and streams.

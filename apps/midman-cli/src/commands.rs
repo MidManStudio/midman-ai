@@ -205,6 +205,7 @@ fn request_from(flags: &Flags) -> Request {
         seed: flags.seed.unwrap_or(d.seed),
         special: flags.special,
         keep_special: flags.keep_special,
+        no_end: false,
     }
 }
 
@@ -466,7 +467,16 @@ fn repl(
 
 #[cfg(test)]
 mod tests {
-    use super::unescape;
+    use super::{request_from, unescape};
+    use crate::args::Flags;
+    use midman_runtime::Request;
+
+    #[test]
+    fn no_flags_give_the_runtime_default_which_may_end_the_text() {
+        let request = request_from(&Flags::default());
+        assert_eq!(request, Request::default());
+        assert!(!request.no_end);
+    }
 
     #[test]
     fn escapes_are_read_and_unknown_ones_stay() {
