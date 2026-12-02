@@ -14,7 +14,8 @@
 #      rustc and its unit test run in a bubblewrap sandbox; the count of those that parse,
 #      compile and pass goes to the summary, and so does how the ones that did not close
 #      stopped (the model ended the text early, or ran into the limit), with a second run in
-#      which the model is not allowed to end the text. The checking is checked first (`--self-check`:
+#      which the model is not allowed to end the text, and the same two greedy (temperature 0,
+#      one sample for each task). The checking is checked first (`--self-check`:
 #      reference bodies must pass, bad ones must fail), because a rate of zero means nothing if
 #      the judge is broken;
 #   5. writes the summary (the model, the speed, the texts, the HTTP answers, the tables) and
@@ -381,6 +382,22 @@ jobs:
             --json > out/compile-rate-no-end.json 2> out/compile-rate-no-end.err
           tail -n 3 out/compile-rate-no-end.err
           jq -r '"no end: closed \(.closed) of \(.samples), parsed \(.parsed), compiled \(.compiled), passed \(.passed)"' out/compile-rate-no-end.json
+          # Greedy (temperature 0): the setting a code model is usually scored at. Sampling at
+          # 0.8 is the least favourable setting for a small model, so a zero there could be
+          # the temperature and not the model. One sample for each task (every sample of a
+          # task would be the same text), as it is and with the end of text not allowed.
+          "$trainer" compile-rate --weights "$WEIGHTS" --tokenizer "$TOKENIZER" \
+            --samples 1 --seed "$SEED" --temperature 0 \
+            --tsv out/compile-rate-greedy.tsv --markdown out/compile-rate-greedy.md \
+            --json > out/compile-rate-greedy.json 2> out/compile-rate-greedy.err
+          tail -n 3 out/compile-rate-greedy.err
+          jq -r '"greedy: closed \(.closed) of \(.samples), parsed \(.parsed), compiled \(.compiled), passed \(.passed); not closed: ended the text \(.ended_early), hit the limit \(.hit_limit)"' out/compile-rate-greedy.json
+          "$trainer" compile-rate --weights "$WEIGHTS" --tokenizer "$TOKENIZER" \
+            --samples 1 --seed "$SEED" --temperature 0 --no-end \
+            --tsv out/compile-rate-greedy-no-end.tsv --markdown out/compile-rate-greedy-no-end.md \
+            --json > out/compile-rate-greedy-no-end.json 2> out/compile-rate-greedy-no-end.err
+          tail -n 3 out/compile-rate-greedy-no-end.err
+          jq -r '"greedy, no end: closed \(.closed) of \(.samples), parsed \(.parsed), compiled \(.compiled), passed \(.passed)"' out/compile-rate-greedy-no-end.json
 
       - name: Run the server
         if: ${{ inputs.serve }}
@@ -478,6 +495,18 @@ jobs:
                 echo "The same with the end of text not allowed (the model cannot stop early, so a sample closes or runs into the limit):"
                 echo
                 cat out/compile-rate-no-end.md
+                echo
+              fi
+              if [ -f out/compile-rate-greedy.md ]; then
+                echo "Greedy (temperature 0, the setting a code model is usually scored at; one sample for each task, because every sample of a task would be the same text):"
+                echo
+                cat out/compile-rate-greedy.md
+                echo
+              fi
+              if [ -f out/compile-rate-greedy-no-end.md ]; then
+                echo "Greedy with the end of text not allowed:"
+                echo
+                cat out/compile-rate-greedy-no-end.md
                 echo
               fi
             elif [ -f out/compile-rate-self-check.txt ]; then
