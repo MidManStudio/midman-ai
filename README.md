@@ -32,10 +32,10 @@ Status as of 2026-10-31. Working means it has code, tests and a document in `doc
 | `midman-tools` | The tools an agent may call: a strict JSON reader, checked schemas, a registry that dispatches calls, and a shell, four file tools, a patch tool (`git apply` placement) and a tool that runs mdix-scaffold, working in a sandbox workspace; terminal sessions as training text | 🟢 Working (Linux; no agent loop yet) |
 | `midman-agent` | The agent loop: a model, the tools, a task with checks that score the result, and the record of an episode | 🟢 Working (Linux; scripted models only, no trained model has run in it) |
 | `midman-ubel`, `midman-game` | Ubel Stratum and game-engine integration | 🔵 Planned |
-| `midman-runtime` | Loads a trained model from bytes and writes text with it (long prompts cut to fit the window, fill-in-the-middle, streaming): the one path of every app | 🟡 In progress (tested with a random model; no trained model has run through it) |
-| `apps/midman-cli` | `midman info`, `generate`, `repl`: write text with a trained model from the command line, with `--json` | 🟡 In progress (tested with a random model; `cli.yml` not run yet) |
-| `apps/midman-server` | A local HTTP server with a streaming API and a one-page chat to try a model from a browser | 🟡 In progress (tested with a random model; `cli.yml` not run yet) |
-| `apps/midman-trainer` | Trainer | 🔵 Planned |
+| `midman-runtime` | Loads a trained model from bytes and writes text with it (long prompts cut to fit the window, fill-in-the-middle, streaming): the one path of every app | 🟡 In progress (trained models have run through it, in `cli.yml` and on the chat page; the text they write is still poor) |
+| `apps/midman-cli` | `midman info`, `generate`, `repl`: write text with a trained model from the command line, with `--json` | 🟡 In progress (`cli.yml` has run it on a trained model) |
+| `apps/midman-server` | A local HTTP server with a streaming API and a one-page chat to try a model from a browser | 🟡 In progress (`cli.yml` has run it on a trained model) |
+| `apps/midman-trainer` | `midman-trainer compile-rate`: has a model write the bodies of 12 short Rust functions, then compiles each with rustc and runs its unit test in a sandbox, so what a model writes is measured (the training commands are still the `train` example) | 🟡 In progress (the checking is checked by a self-check; run on a GitHub runner by `cli.yml`) |
 
 Each crate has a document in `docs/` that holds what it does, the decisions behind it, its benchmarks and tests, and a list of fixes and open problems by file.
 
@@ -121,7 +121,7 @@ The corpus is built from public repositories listed in [`data/manifest.txt`](dat
 
 Documentation (Markdown and reStructuredText) is a separate kind from code and is sampled on its own. The manifest has 565 sources, of which 501 pass the policy (394 Rust and 107 shell), among them 20 documentation, exercise and own-repository sources added by hand on 2026-11-06 and 2026-11-07.
 
-No license has been chosen for this repository itself yet.
+This repository is proprietary: all rights reserved by MidManStudio, as the `License` file says.
 
 ## Training so far
 
