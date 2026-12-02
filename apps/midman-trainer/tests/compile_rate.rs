@@ -170,6 +170,46 @@ fn no_end_keeps_the_model_from_ending_the_text_so_samples_close_or_hit_the_limit
     assert!(out.contains("end of text not allowed"), "{out}");
 }
 
+/// The body of every sample, by task: what the tab-separated table holds in its last column.
+fn bodies_by_task(tsv: &str) -> Vec<(String, Vec<String>)> {
+    let mut out: Vec<(String, Vec<String>)> = Vec::new();
+    for line in tsv.lines().skip(1) {
+        let fields: Vec<&str> = line.split('\t').collect();
+        let (task, body) = (fields[0].to_string(), fields[fields.len() - 1].to_string());
+        match out.iter_mut().find(|(name, _)| *name == task) {
+            Some((_, list)) => list.push(body),
+            None => out.push((task, vec![body])),
+        }
+    }
+    out
+}
+
+#[test]
+fn temperature_zero_is_greedy_so_the_samples_of_a_task_are_the_same_text() {
+    let dir = &fixture().2;
+    let (zero, hot) = (dir.join("zero.tsv"), dir.join("hot.tsv"));
+    let (z, h) = (zero.display().to_string(), hot.display().to_string());
+    let common = ["--samples", "3", "--max-new", "30", "--backend", "plain", "--tsv"];
+    let mut args = common.to_vec();
+    args.extend([z.as_str(), "--temperature", "0"]);
+    let (code, _, err) = rate(&args);
+    assert_eq!(code, 0, "{err}");
+    let mut args = common.to_vec();
+    args.push(h.as_str());
+    let (code, _, _) = rate(&args);
+    assert_eq!(code, 0);
+    let greedy = bodies_by_task(&std::fs::read_to_string(&zero).unwrap());
+    assert_eq!(greedy.len(), TASKS.len());
+    for (task, list) in &greedy {
+        assert_eq!(list.len(), 3, "{task}");
+        assert!(list.iter().all(|b| b == &list[0]), "{task}: {list:?}");
+    }
+    // Control: at the default temperature the same model writes different texts for a task,
+    // so the equality above is not what any model gives.
+    let sampled = bodies_by_task(&std::fs::read_to_string(&hot).unwrap());
+    assert!(sampled.iter().any(|(_, list)| list.iter().any(|b| b != &list[0])));
+}
+
 #[test]
 fn the_same_seed_gives_the_same_report_and_another_seed_another_text() {
     let args = ["--samples", "1", "--max-new", "30", "--backend", "plain", "--json"];
@@ -357,7 +397,7 @@ fn usage_mistakes_exit_2_and_say_what_is_wrong() {
         (vec!["compile-rate", "--self-check", "--samples", "1000"], "--samples is 1000"),
         (vec!["compile-rate", "--self-check", "--max-new", "0"], "--max-new is 0"),
         (vec!["compile-rate", "--self-check", "--max-new", "5000"], "--max-new is 5000"),
-        (vec!["compile-rate", "--self-check", "--temperature", "0"], "--temperature is 0"),
+        (vec!["compile-rate", "--self-check", "--temperature", "-1"], "--temperature is -1"),
         (vec!["compile-rate", "--self-check", "--top-k", "0"], "--top-k is 0"),
         (vec!["compile-rate", "--self-check", "--top-p", "1.5"], "--top-p is 1.5"),
         (vec!["compile-rate", "--self-check", "--timeout", "0"], "--timeout is 0"),

@@ -140,7 +140,7 @@ fn help(json: bool, out: &mut dyn Write) -> Result<(), TrainerError> {
         "  --samples N           bodies written for each of the tasks (default 4, at most 999)\n",
     );
     page.push_str("  --max-new N           new tokens at most for a body (default 160)\n");
-    page.push_str("  --temperature X --top-k N --top-p X   sampling (defaults 0.8, 40, 0.95)\n");
+    page.push_str("  --temperature X --top-k N --top-p X   sampling (defaults 0.8, 40, 0.95; temperature 0 is greedy)\n");
     page.push_str("  --seed N              first seed (default 1); sample k of task t uses seed + 1000 t + k\n");
     page.push_str("  --backend NAME        bubblewrap (default: also runs the unit tests) or plain (compile only; the\n");
     page.push_str("                        plain backend is not an isolation boundary, so it never runs the model's code)\n");
@@ -190,9 +190,9 @@ fn settings_of(flags: &Flags) -> Result<Settings, TrainerError> {
             settings.max_new
         )));
     }
-    if !(settings.temperature.is_finite() && settings.temperature > 0.0) {
+    if !(settings.temperature.is_finite() && settings.temperature >= 0.0) {
         return Err(TrainerError::usage(format!(
-            "--temperature is {}, not a number above 0",
+            "--temperature is {}, not a number from 0 up (0 is greedy)",
             settings.temperature
         )));
     }
