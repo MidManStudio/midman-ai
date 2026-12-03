@@ -130,7 +130,7 @@ on:
         type: string
         default: '0'
       reserve:
-        description: "Shares of the sample that are given first, space separated KIND:NAME=PERCENT, for example 'code:shell=10 code:own=5 docs:own=5' (shell is a category, own is the user's own repositories; a share is taken from that name if it has that much and the rest of the sample is filled from the others; empty = none). Changes the sample and the held-out files"
+        description: "Shares of the sample that are given first, space separated KIND:NAME=PERCENT, for example 'code:shell=10 code:own=5 docs:own=5' (shell is a category, own is the user's own repositories; a share is taken from that name if it has that much and the rest of the sample is filled from the others; empty = none; the word code:synth=PERCENT, at most 90, is not a source: that share of the code megabytes is the in-house corpus of short Rust functions made by midman-trainer synth). Changes the sample and the held-out files"
         type: string
         default: ''
       auto_continue:
@@ -217,6 +217,29 @@ jobs:
             echo "::error title=midman-ai Train::anneal_steps is $ANNEAL_STEPS but resume_run_id is empty: a decay finishes a run that has been started, so give the id of the run to finish"
             exit 1
           fi
+          # code:synth=PERCENT in reserve is the share of the code megabytes that is the in-house
+          # corpus (short Rust functions made by midman-trainer synth), not a source group.
+          for word in $RESERVE; do
+            case "$word" in
+              code:synth=*)
+                synth_percent="${word#code:synth=}"
+                case "$synth_percent" in
+                  ''|*[!0-9]*)
+                    echo "::error title=midman-ai Train::reserve word '$word': the percent is not a whole number"
+                    exit 1
+                    ;;
+                esac
+                if [ "$synth_percent" -gt 90 ]; then
+                  echo "::error title=midman-ai Train::reserve word '$word': the in-house corpus may be at most 90 percent of the code"
+                  exit 1
+                fi
+                ;;
+              docs:synth=*)
+                echo "::error title=midman-ai Train::reserve word '$word': the in-house corpus is code, so the word is code:synth=PERCENT"
+                exit 1
+                ;;
+            esac
+          done
           if awk -v m="$MINUTES" 'BEGIN { exit !(m > 300) }'; then
             echo "::warning title=midman-ai Train::minutes is $MINUTES; the rest of the job takes a quarter of an hour or more and a job may run 360, so the last state may be lost"
           fi
@@ -300,10 +323,24 @@ jobs:
           echo "=== corpus ===" | tee -a ingest-raw.txt
           # The reserve input is a list of KIND:NAME=PERCENT words, each one option.
           read -r -a reserve_words <<< "$RESERVE"
+          # code:synth=PERCENT is not a group of the manifest: it asks for that share of the code
+          # megabytes to be the in-house corpus, made in the next steps, so the sample of
+          # scraped code is that much smaller.
           reserve_args=()
-          for word in "${reserve_words[@]}"; do reserve_args+=(--reserve "$word"); done
+          synth_percent=0
+          for word in "${reserve_words[@]}"; do
+            case "$word" in
+              code:synth=*) synth_percent="${word#code:synth=}" ;;
+              *) reserve_args+=(--reserve "$word") ;;
+            esac
+          done
+          echo "SYNTH_PERCENT=$synth_percent" >> "$GITHUB_ENV"
           for kind in code docs; do
-            if [ "$kind" = code ]; then mb="$CODE_MB"; else mb="$DOCS_MB"; fi
+            if [ "$kind" = code ]; then
+              mb=$(awk -v m="$CODE_MB" -v p="$synth_percent" 'BEGIN { printf "%g", m * (100 - p) / 100 }')
+            else
+              mb="$DOCS_MB"
+            fi
             python3 scripts/ingest.py files --manifest "$MANIFEST" --accepted usable.txt \
               --dest data-src --kind "$kind" --sample-mb "$mb" --sample-seed "$SEED" \
               --max-source-share "$MAX_SOURCE_SHARE" --min-code-kb "$MIN_CODE_KB" \
@@ -358,9 +395,42 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
           wc -l train-files.unfiltered.txt train-files.txt | tee -a ingest-raw.txt
 
+      # The in-house corpus: short, correct Rust functions made by a program from templates
+      # (midman-trainer synth) and checked by compiling a share of them. It is added after the
+      # filters (it is not scraped text: the filters are for that) and the vocabulary is trained
+      # on it too. Its held-out files make two sets of their own: synth-in (other functions of
+      # the same families) and synth-out (families the training files never have).
+      - name: Make the in-house corpus
+        id: synth
+        if: steps.filter.outcome == 'success'
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          echo "=== synth ===" | tee -a ingest-raw.txt
+          if [ "$SYNTH_PERCENT" = 0 ]; then
+            echo "synth: off (no code:synth in reserve)" | tee -a ingest-raw.txt
+            exit 0
+          fi
+          mb=$(awk -v m="$CODE_MB" -v p="$SYNTH_PERCENT" 'BEGIN { printf "%g", m * p / 100 }')
+          held=$(awk -v m="$mb" 'BEGIN { h = m / 50; if (h < 0.5) h = 0.5; if (h > 5) h = 5; printf "%g", h }')
+          cargo build -q --release --locked -p midman-trainer
+          status=0
+          ./target/release/midman-trainer synth --out synth --mb "$mb" --held-mb "$held" \
+            --seed "$SEED" --verify-percent 5 2>&1 | tee synth-report.txt | tee -a ingest-raw.txt || status=$?
+          cat synth/train.txt >> train-files.txt
+          wc -l synth/train.txt synth/held-in.txt synth/held-out.txt train-files.txt | tee -a ingest-raw.txt
+          {
+            echo "### midman-ai in-house corpus"
+            echo ""
+            echo '```'
+            cat synth-report.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit "$status"
+
       - name: Train the vocabulary
         id: tokenizer
-        if: steps.filter.outcome == 'success'
+        if: steps.synth.outcome == 'success'
         continue-on-error: true
         run: |
           set -o pipefail
@@ -404,6 +474,23 @@ jobs:
               echo "shards: no held-out files of $set" | tee -a ingest-raw.txt
               continue
             fi
+            mkdir -p "shards/held-$set"
+            cargo run -q --release --locked -p midman-data --example build_shards -- \
+              --tokenizer tokenizer.txt --out "shards/held-$set" --seq-len "$SEQ" --shard-tokens 4000000 \
+              < "held-$set.txt" 2>&1 | tee -a ingest-raw.txt
+            if ls "shards/held-$set"/*.mmtokens > /dev/null 2>&1; then
+              echo "$set" >> held-sets.txt
+            else
+              echo "shards: the held-out files of $set made no shard" | tee -a ingest-raw.txt
+            fi
+          done
+          # The in-house corpus's held-out files, when there is one: other functions of the same
+          # families (synth-in) and families the training files never have (synth-out).
+          for pair in synth-in:held-in synth-out:held-out; do
+            set=${pair%%:*}
+            list="synth/${pair#*:}.txt"
+            [ -s "$list" ] || continue
+            cp "$list" "held-$set.txt"
             mkdir -p "shards/held-$set"
             cargo run -q --release --locked -p midman-data --example build_shards -- \
               --tokenizer tokenizer.txt --out "shards/held-$set" --seq-len "$SEQ" --shard-tokens 4000000 \
@@ -516,7 +603,7 @@ jobs:
       - name: Say what happened
         if: always()
         env:
-          STEP_OUTCOMES: policy=${{ steps.policy.outcome }},fetch=${{ steps.fetch.outcome }},notices=${{ steps.notices.outcome }},corpus=${{ steps.corpus.outcome }},filter=${{ steps.filter.outcome }},tokenizer=${{ steps.tokenizer.outcome }},shards=${{ steps.shards.outcome }},previous=${{ steps.previous.outcome }},train=${{ steps.train.outcome }},summary=${{ steps.summary.outcome }}
+          STEP_OUTCOMES: policy=${{ steps.policy.outcome }},fetch=${{ steps.fetch.outcome }},notices=${{ steps.notices.outcome }},corpus=${{ steps.corpus.outcome }},filter=${{ steps.filter.outcome }},synth=${{ steps.synth.outcome }},tokenizer=${{ steps.tokenizer.outcome }},shards=${{ steps.shards.outcome }},previous=${{ steps.previous.outcome }},train=${{ steps.train.outcome }},summary=${{ steps.summary.outcome }}
         run: |
           {
             echo "### Steps"
@@ -544,6 +631,7 @@ jobs:
             policy-report.tsv
             notices.tsv
             corpus-report.txt
+            synth-report.txt
             filter-report.txt
             filter-rejects.tsv
           retention-days: 14
@@ -568,7 +656,7 @@ jobs:
       - name: Fail if a step failed
         if: always()
         env:
-          STEP_OUTCOMES: policy=${{ steps.policy.outcome }},fetch=${{ steps.fetch.outcome }},notices=${{ steps.notices.outcome }},corpus=${{ steps.corpus.outcome }},filter=${{ steps.filter.outcome }},tokenizer=${{ steps.tokenizer.outcome }},shards=${{ steps.shards.outcome }},train=${{ steps.train.outcome }},summary=${{ steps.summary.outcome }}
+          STEP_OUTCOMES: policy=${{ steps.policy.outcome }},fetch=${{ steps.fetch.outcome }},notices=${{ steps.notices.outcome }},corpus=${{ steps.corpus.outcome }},filter=${{ steps.filter.outcome }},synth=${{ steps.synth.outcome }},tokenizer=${{ steps.tokenizer.outcome }},shards=${{ steps.shards.outcome }},train=${{ steps.train.outcome }},summary=${{ steps.summary.outcome }}
           PREVIOUS: ${{ steps.previous.outcome }}
           CHAIN: ${{ steps.chain.outcome }}
         run: |
