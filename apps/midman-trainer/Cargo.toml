@@ -2,7 +2,7 @@
 name        = "midman-trainer"
 version     = "0.0.1"
 edition     = "2021"
-description = "Training-side tools for MidMan. First tool: compile-rate, how much of the Rust a trained model writes parses, compiles and passes its tests."
+description = "Training-side tools for MidMan: compile-rate (how much of the Rust a trained model writes parses, compiles and passes its tests) and synth (the in-house training corpus, made by a program and checked by compiling it)."
 
 [lints]
 workspace = true
@@ -15,6 +15,7 @@ name = "midman-trainer"
 path = "src/main.rs"
 
 [dependencies]
+midman-foundation   = { path = "../../crates/midman-foundation" }
 midman-model-config = { path = "../../crates/midman-model-config" }
 midman-runtime      = { path = "../../crates/midman-runtime" }
 # The sandbox the model's code is compiled and run in.
@@ -25,7 +26,6 @@ midman-tools        = { path = "../../crates/midman-tools" }
 [dev-dependencies]
 # A small random model and a bytes-only vocabulary stand in for a trained run in the tests.
 midman-checkpoint = { path = "../../crates/midman-checkpoint" }
-midman-foundation = { path = "../../crates/midman-foundation" }
 midman-model      = { path = "../../crates/midman-model" }
 midman-nn         = { path = "../../crates/midman-nn" }
 midman-tokenizer  = { path = "../../crates/midman-tokenizer" }

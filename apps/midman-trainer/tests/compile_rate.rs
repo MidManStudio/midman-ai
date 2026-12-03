@@ -455,7 +455,7 @@ fn help_and_version_are_text_or_json() {
     );
     let (_, out, _) = trainer(&["help", "--json"]);
     let commands = json(&out).get("commands").and_then(Value::as_array).unwrap().len();
-    assert_eq!(commands, 3);
+    assert_eq!(commands, 4);
     let (_, out, _) = trainer(&["--version"]);
     assert_eq!(out, format!("midman-trainer {}\n", env!("CARGO_PKG_VERSION")));
     let (_, out, _) = trainer(&["version", "--json"]);

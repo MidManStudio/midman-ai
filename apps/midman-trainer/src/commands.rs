@@ -10,11 +10,14 @@ use crate::eval::{
     evaluate, render_markdown, render_text, render_tsv, summarize, to_value, Sample, Settings,
 };
 use crate::judge::{self_check, Judge};
+use crate::synth::{generate, write_docs, Config, Doc};
+use crate::verify::{select, verify};
 use midman_runtime::LoadedModel;
 use midman_sandbox::Backend;
 use midman_tools::json::{to_json, Value};
 use std::io::Write;
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 /// The version of the JSON reports' shape.
 const SCHEMA: i64 = 1;
@@ -36,6 +39,7 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> u8 {
         Command::Help => help(parsed.json, out).map(|()| 0),
         Command::Version => version(parsed.json, out).map(|()| 0),
         Command::CompileRate => compile_rate(&parsed.flags, parsed.json, out, err),
+        Command::Synth => synth(&parsed.flags, parsed.json, out, err),
     };
     match result {
         Ok(code) => code,
@@ -105,6 +109,10 @@ fn help(json: bool, out: &mut dyn Write) -> Result<(), TrainerError> {
                     "compile-rate",
                     "how much of the Rust a model writes parses, compiles and passes its tests",
                 ),
+                (
+                    "synth",
+                    "make the in-house training corpus (short correct Rust) and check it by compiling it",
+                ),
                 ("help", "list the commands"),
                 ("version", "print the version"),
             ]
@@ -125,6 +133,8 @@ fn help(json: bool, out: &mut dyn Write) -> Result<(), TrainerError> {
     page.push_str(
         "                 their unit tests (the code is compiled and run in a sandbox)\n",
     );
+    page.push_str("  synth          make the in-house training corpus: short Rust functions written by a program from\n");
+    page.push_str("                 templates, compiled and run to show they are correct\n");
     page.push_str("  help           this page\n  version        print the version\n\n");
     page.push_str("compile-rate flags:\n");
     page.push_str(
@@ -154,6 +164,17 @@ fn help(json: bool, out: &mut dyn Write) -> Result<(), TrainerError> {
     page.push_str("                        to tell a model that cannot write a function from one that stops too early\n");
     page.push_str("  --self-check          do not use a model: check the checking (reference bodies must pass, bad ones fail)\n");
     page.push_str("  --json                one JSON document on one line instead of text\n\n");
+    page.push_str("synth flags:\n");
+    page.push_str("  --out DIR             where to write train/, held-in/, held-out/ and the lists train.txt, held-in.txt, held-out.txt\n");
+    page.push_str(
+        "  --mb X                about this many megabytes of training text (default 10)\n",
+    );
+    page.push_str("  --held-mb X           about this many megabytes in each of the two held-out sets (default 1)\n");
+    page.push_str("  --seed N              the seed (default 1); the same seed and sizes give the same corpus\n");
+    page.push_str("  --verify-percent N    compile and run this share of the files (default 5; 100 checks them all)\n");
+    page.push_str("  --max-failure-percent X   exit 1 if more than this share of the checked files fail (default 1)\n");
+    page.push_str("  --rustc FILE          the rustc to use (default: the one on the path)\n");
+    page.push_str("  --timeout SECONDS     for each compile or test run (default 300)\n\n");
     page.push_str("Exit codes: 0 done, 1 the thing asked failed, 2 usage error, 3 the environment is wrong.\n");
     out.write_all(page.as_bytes()).map_err(write_error)
 }
@@ -377,4 +398,201 @@ fn self_check_command(judge: &Judge, json: bool, out: &mut dyn Write) -> Result<
         out.write_all(page.as_bytes()).map_err(write_error)?;
     }
     Ok(u8::from(failed > 0))
+}
+
+/// Seconds a compile or a test run may take when the corpus is checked, unless `--timeout`
+/// says otherwise.
+const SYNTH_TIMEOUT: u64 = 300;
+
+fn in_range(name: &str, value: f64, lo: f64, hi: f64) -> Result<(), TrainerError> {
+    if value.is_finite() && (lo..=hi).contains(&value) {
+        Ok(())
+    } else {
+        Err(TrainerError::usage(format!("--{name} is {value}, not from {lo} to {hi}")))
+    }
+}
+
+/// One of the three sets of files, after the checking.
+struct SynthSet {
+    name: &'static str,
+    docs: Vec<Doc>,
+    checked: usize,
+    failed: usize,
+}
+
+fn synth(
+    flags: &Flags,
+    json: bool,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> Result<u8, TrainerError> {
+    let dir = flags
+        .out
+        .clone()
+        .ok_or_else(|| TrainerError::usage("synth needs --out DIR, where the files go"))?;
+    let mb = flags.mb.unwrap_or(10.0);
+    in_range("mb", mb, 0.01, 2000.0)?;
+    let held_mb = flags.held_mb.unwrap_or(1.0);
+    in_range("held-mb", held_mb, 0.01, 200.0)?;
+    let percent = flags.verify_percent.unwrap_or(5);
+    if percent > 100 {
+        return Err(TrainerError::usage(format!(
+            "--verify-percent is {percent}, not from 0 to 100"
+        )));
+    }
+    let max_failure = flags.max_failure_percent.unwrap_or(1.0);
+    in_range("max-failure-percent", max_failure, 0.0, 100.0)?;
+    let timeout = flags.timeout.unwrap_or(SYNTH_TIMEOUT);
+    if !(1..=3600).contains(&timeout) {
+        return Err(TrainerError::usage(format!("--timeout is {timeout}, not from 1 to 3600")));
+    }
+    let seed = flags.seed.unwrap_or(1);
+    let rustc = flags.rustc.as_deref().unwrap_or("rustc");
+    let started = Instant::now();
+    let megabyte = 1_000_000.0;
+    let config = Config {
+        seed,
+        train_bytes: (mb * megabyte) as usize,
+        held_in_bytes: (held_mb * megabyte) as usize,
+        held_out_bytes: (held_mb * megabyte) as usize,
+    };
+    let corpus = generate(&config);
+    if !json {
+        let _ = writeln!(
+            err,
+            "made {} functions in {:.1} s",
+            corpus.functions,
+            started.elapsed().as_secs_f64()
+        );
+    }
+    let work = dir.join("work");
+    let mut sets = Vec::new();
+    let (mut checked_all, mut failed_all, mut batches, mut compiles) = (0, 0, 0, 0);
+    let mut first_error: Option<String> = None;
+    for (name, docs) in [
+        ("train", corpus.train.clone()),
+        ("held-in", corpus.held_in.clone()),
+        ("held-out", corpus.held_out.clone()),
+    ] {
+        let picks = select(docs.len(), percent);
+        let (mut kept, mut failed) = (docs, 0);
+        if !picks.is_empty() {
+            let report =
+                verify(&kept, &picks, rustc, &work.join(name), Duration::from_secs(timeout))
+                    .map_err(TrainerError::environment)?;
+            if !json {
+                let _ = writeln!(
+                    err,
+                    "checked {} files of {name}: {} failed ({:.1} s so far)",
+                    report.checked,
+                    report.failed.len(),
+                    started.elapsed().as_secs_f64()
+                );
+            }
+            batches += report.batches;
+            compiles += report.compiles;
+            checked_all += report.checked;
+            failed = report.failed.len();
+            if first_error.is_none() {
+                first_error = report.first_error.clone();
+            }
+            kept = kept
+                .into_iter()
+                .enumerate()
+                .filter(|(i, _)| !report.failed.contains(i))
+                .map(|(_, doc)| doc)
+                .collect();
+        }
+        failed_all += failed;
+        sets.push(SynthSet { name, docs: kept, checked: picks.len(), failed });
+    }
+    let failure_percent =
+        if checked_all == 0 { 0.0 } else { failed_all as f64 * 100.0 / checked_all as f64 };
+    if failed_all == 0 {
+        let _ = std::fs::remove_dir_all(&work);
+    }
+    let mut files = Vec::new();
+    for set in &sets {
+        let list = dir.join(format!("{}.txt", set.name));
+        let bytes =
+            write_docs(&dir.join(set.name), &set.docs, &list).map_err(TrainerError::environment)?;
+        files.push((set.name, set.docs.len(), bytes));
+    }
+    let ok = failure_percent <= max_failure;
+    let functions_in = |name: &str| -> usize {
+        sets.iter()
+            .filter(|s| s.name == name)
+            .flat_map(|s| s.docs.iter())
+            .map(|d| d.functions)
+            .sum()
+    };
+    if json {
+        let set_value = |(name, count, bytes): &(&str, usize, usize)| {
+            Value::Object(vec![
+                ("name".to_string(), text(name)),
+                ("files".to_string(), int(*count)),
+                ("bytes".to_string(), int(*bytes)),
+                ("functions".to_string(), int(functions_in(name))),
+            ])
+        };
+        let families = crate::families::FAMILIES
+            .iter()
+            .zip(&corpus.per_family)
+            .map(|(family, n)| {
+                Value::Object(vec![
+                    ("name".to_string(), text(family.name)),
+                    ("held_out".to_string(), Value::Bool(family.held_out)),
+                    ("functions".to_string(), int(*n)),
+                ])
+            })
+            .collect();
+        let mut fields = vec![
+            ("seed".to_string(), int(usize::try_from(seed).unwrap_or(usize::MAX))),
+            ("sets".to_string(), Value::Array(files.iter().map(set_value).collect())),
+            ("functions".to_string(), int(corpus.functions)),
+            ("repeated".to_string(), int(corpus.repeated)),
+            ("task_copies".to_string(), int(corpus.task_copies)),
+            (
+                "verified".to_string(),
+                Value::Object(vec![
+                    ("percent".to_string(), int(percent as usize)),
+                    ("checked".to_string(), int(checked_all)),
+                    ("failed".to_string(), int(failed_all)),
+                    ("batches".to_string(), int(batches)),
+                    ("compiles".to_string(), int(compiles)),
+                    ("first_error".to_string(), first_error.as_deref().map_or(Value::Null, text)),
+                ]),
+            ),
+            ("families".to_string(), Value::Array(families)),
+        ];
+        fields.push(("out".to_string(), text(&dir.display().to_string())));
+        emit(out, &report("synth", ok, fields))?;
+    } else {
+        let mut page = format!("synth: seed {seed}\n");
+        for (name, count, bytes) in &files {
+            page.push_str(&format!(
+                "  {name:<9} {count} files, {:.2} MB, {} functions\n",
+                *bytes as f64 / megabyte,
+                functions_in(name)
+            ));
+        }
+        page.push_str(&format!(
+            "functions: {} made, {} written again after the retries ran out, {} left out as copies of a compile-rate task\n",
+            corpus.functions, corpus.repeated, corpus.task_copies
+        ));
+        let per_set: Vec<String> =
+            sets.iter().map(|s| format!("{} {}/{}", s.name, s.failed, s.checked)).collect();
+        page.push_str(&format!(
+            "checked {percent}% of the files ({checked_all}) in {batches} crates ({compiles} compiles): {failed_all} failed ({failure_percent:.2}%); by set {}\n",
+            per_set.join(", ")
+        ));
+        if let Some(message) = &first_error {
+            page.push_str(&format!("first failure: {message}\n"));
+        }
+        if !ok {
+            page.push_str(&format!("more than {max_failure}% failed: a family is wrong (the work is kept in {}/work)\n", dir.display()));
+        }
+        out.write_all(page.as_bytes()).map_err(write_error)?;
+    }
+    Ok(u8::from(!ok))
 }

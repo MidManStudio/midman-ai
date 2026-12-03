@@ -269,6 +269,23 @@ class CheckTests(unittest.TestCase):
         self.assertTrue(problems_of(reserve="shell=10"))
         self.assertTrue(problems_of(reserve="code:shell=10 code:shell=5"))
 
+    def test_the_in_house_corpus_is_a_code_share_of_at_most_ninety_percent(self):
+        self.assertEqual(problems_of(reserve="code:synth=50 code:shell=5 code:own=5 docs:own=5"), [])
+        self.assertEqual(problems_of(reserve="code:synth=0"), [])
+        self.assertEqual(problems_of(reserve="code:synth=90"), [])
+        self.assertEqual(len(problems_of(reserve="code:synth=91")), 1)
+        self.assertEqual(len(problems_of(reserve="code:synth=100")), 1)
+        self.assertEqual(len(problems_of(reserve="docs:synth=10")), 1)
+        self.assertEqual(len(problems_of(reserve="code:synth=x")), 1)
+        self.assertEqual(len(problems_of(reserve="code:synth=")), 1)
+        self.assertEqual(len(problems_of(reserve="code:synth=-5")), 1)
+        self.assertEqual(len(problems_of(reserve="code:synth=10 code:synth=20")), 1)
+        # The other words are still checked, whatever the share of the in-house corpus is.
+        self.assertTrue(problems_of(reserve="code:synth=50 code:nothing=5"))
+        self.assertTrue(problems_of(reserve="code:synth=50 code:shell=60 code:own=50"))
+        # The in-house share does not count against the sample's own reserves.
+        self.assertEqual(problems_of(reserve="code:synth=90 code:shell=60 code:own=40"), [])
+
     def test_the_note_has_a_limit(self):
         self.assertEqual(problems_of(baseline_note="x" * ts.NOTE_LIMIT), [])
         self.assertTrue(problems_of(baseline_note="x" * (ts.NOTE_LIMIT + 1)))

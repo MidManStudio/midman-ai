@@ -1,0 +1,51 @@
+# configs/train-settings-synth.txt
+#
+# Settings for the Train workflow with the in-house corpus: short, correct Rust functions made
+# by a program from templates (midman-trainer synth) and checked by compiling them. Run it as
+# configs/train-settings.txt is run: commit, then run "midman-ai Train from settings" with
+# settings_file configs/train-settings-synth.txt (check_only true first shows the table).
+#
+# What differs from configs/train-settings.txt (Mini, long run):
+# - reserve has code:synth=50: half of the code megabytes (code_mb) are the in-house corpus,
+#   the other half is scraped code as before (shell 5, own 5 of that half; docs unchanged).
+#   The in-house files are written the way the compile-rate prompts are (a comment line, a
+#   signature, a body), none of them is one of the 12 tasks, and a few families of functions
+#   are kept out of the training files for a held-out set (synth-out). The summary shows the
+#   loss on synth-in (other functions of the same families) and synth-out (families never
+#   seen) next to the scraped sets.
+# - steps 16000 make a schedule that ends inside one 300-minute run (about 33 million tokens),
+#   so the cosine finishes and the model is read at the end of its schedule. auto_continue 0.
+# - fim_rate 0.1: the compile-rate test writes the body of a function from the front, and half
+#   of the chunks rearranged (the 0.5 of the earlier runs) would take half of that practice.
+#
+# These values (the 50 percent, the 16000 steps, the 0.1) are choices made for a first try,
+# not measurements: change them here. The same Mini shape and learning rate as the run whose
+# compile rate was 0 of 48 let the two be compared.
+
+baseline_note = Mini on the in-house corpus (synth 50)
+preset = mini
+vocab = 4096
+minutes = 300
+steps = 16000
+batch = 8
+seq = 256
+max_lr = 2e-3
+threads = 0
+fast_math = true
+fim_rate = 0.1
+quality_filter = true
+near_dup = true
+min_code_kb = 100
+reserve = code:synth=50 code:shell=5 code:own=5 docs:own=5
+eval_batches = 64
+auto_continue = 0
+
+# Not set above, so the defaults of train.yml apply:
+# manifest = data/manifest.txt
+# seed = 1
+# code_mb = 200
+# docs_mb = 30
+# max_source_share = 0.05
+# holdout_percent = 5
+# resume_run_id =
+# anneal_steps = 0

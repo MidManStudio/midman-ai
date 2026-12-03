@@ -19,6 +19,8 @@ pub enum Command {
     Version,
     /// Measure how much of the Rust a model writes parses, compiles and passes its tests.
     CompileRate,
+    /// Make the in-house training corpus and check it by compiling it.
+    Synth,
 }
 
 impl Command {
@@ -28,11 +30,12 @@ impl Command {
             Command::Help => "help",
             Command::Version => "version",
             Command::CompileRate => "compile-rate",
+            Command::Synth => "synth",
         }
     }
 
     fn from_name(name: &str) -> Option<Command> {
-        [Command::Help, Command::Version, Command::CompileRate]
+        [Command::Help, Command::Version, Command::CompileRate, Command::Synth]
             .into_iter()
             .find(|c| c.name() == name)
     }
@@ -59,6 +62,16 @@ impl Command {
                 "self-check",
                 "no-end",
             ],
+            Command::Synth => &[
+                "out",
+                "mb",
+                "held-mb",
+                "seed",
+                "verify-percent",
+                "max-failure-percent",
+                "rustc",
+                "timeout",
+            ],
         }
     }
 }
@@ -82,6 +95,11 @@ pub struct Flags {
     pub markdown: Option<PathBuf>,
     pub self_check: bool,
     pub no_end: bool,
+    pub out: Option<PathBuf>,
+    pub mb: Option<f64>,
+    pub held_mb: Option<f64>,
+    pub verify_percent: Option<u32>,
+    pub max_failure_percent: Option<f64>,
 }
 
 /// A parsed command line.
@@ -219,6 +237,11 @@ pub fn parse(args: &[String]) -> Result<Parsed, TrainerError> {
             "rustc" => flags.rustc = Some(value),
             "tsv" => flags.tsv = Some(PathBuf::from(value)),
             "markdown" => flags.markdown = Some(PathBuf::from(value)),
+            "out" => flags.out = Some(PathBuf::from(value)),
+            "mb" => flags.mb = Some(number(name, &value)?),
+            "held-mb" => flags.held_mb = Some(number(name, &value)?),
+            "verify-percent" => flags.verify_percent = Some(number(name, &value)?),
+            "max-failure-percent" => flags.max_failure_percent = Some(number(name, &value)?),
             _ => unreachable!("every allowed flag is handled"),
         }
     }

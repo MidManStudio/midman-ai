@@ -42,6 +42,7 @@ WHOLE = {
 }
 
 # The longest note the summary shows without turning into a paragraph.
+MAX_SYNTH_PERCENT = 90
 NOTE_LIMIT = 200
 
 # The training step stops itself at this many minutes; the workflow warns above it.
@@ -200,8 +201,21 @@ def check(values, defaults, root=None):
         problems.append("manifest is `%s`, it must be a path inside the repository" % manifest)
     elif root is not None and not os.path.isfile(os.path.join(root, manifest)):
         problems.append("manifest `%s` is not a file of the repository" % manifest)
+    words = values["reserve"].split()
+    # code:synth=PERCENT is the in-house corpus, not a source group (train.yml splits it off).
+    synth = [word for word in words if word.partition(":")[2].startswith("synth=")]
+    for word in synth:
+        percent = word.partition("=")[2]
+        if not word.startswith("code:"):
+            problems.append("reserve word `%s`: the in-house corpus is code, so the word is code:synth=PERCENT" % word)
+        elif not (percent.isascii() and percent.isdigit()):
+            problems.append("reserve word `%s`: the percent is not a whole number" % word)
+        elif int(percent) > MAX_SYNTH_PERCENT:
+            problems.append("reserve word `%s`: the in-house corpus may be at most %d percent of the code" % (word, MAX_SYNTH_PERCENT))
+    if len(synth) > 1:
+        problems.append("reserve names the in-house corpus (synth) %d times" % len(synth))
     try:
-        ingest.parse_reserve(values["reserve"].split(), groups=("own",))
+        ingest.parse_reserve([word for word in words if word not in synth], groups=("own",))
     except ingest.IngestError as err:
         problems.append("reserve: " + str(err))
     if len(values["baseline_note"]) > NOTE_LIMIT:
