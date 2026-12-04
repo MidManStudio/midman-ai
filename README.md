@@ -36,6 +36,7 @@ Status as of 2026-10-31. Working means it has code, tests and a document in `doc
 | `apps/midman-cli` | `midman info`, `generate`, `repl`: write text with a trained model from the command line, with `--json` | 🟡 In progress (`cli.yml` has run it on a trained model) |
 | `apps/midman-server` | A local HTTP server with a streaming API and a one-page chat to try a model from a browser | 🟡 In progress (`cli.yml` has run it on a trained model) |
 | `apps/midman-trainer` | `compile-rate`: has a model write the bodies of 12 short Rust functions, then compiles each with rustc and runs its unit test in a sandbox, so what a model writes is measured. `synth`: makes the in-house training corpus, short Rust functions written by a program from templates and checked by compiling them (the training commands are still the `train` example) | 🟡 In progress (`compile-rate` is checked by a self-check and has run on a GitHub runner; `synth` is tested and not yet trained on) |
+| `apps/midman-gpu` | `probe`: times three hand-written CUDA kernels that multiply matrices, on the matrices of MidMan's models, next to the CPU kernel, on a free Kaggle GPU (`gpu-probe.yml`), to decide whether a GPU backend is worth building | 🟡 In progress (the kernels are checked on the CPU; nothing has run on a GPU yet) |
 
 Each crate has a document in `docs/` that holds what it does, the decisions behind it, its benchmarks and tests, and a list of fixes and open problems by file.
 
