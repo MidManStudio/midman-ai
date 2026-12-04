@@ -1,0 +1,144 @@
+# .github/workflows/gpu-probe.yml
+#
+# midman-ai GPU probe: what is a free GPU worth to MidMan? It sends `midman-gpu probe` to a free
+# Kaggle GPU (a T4 for about 30 hours a week), where the program is built with the `cuda`
+# feature, times three hand-written CUDA matrix-product kernels on the matrices of MidMan's own
+# models next to the CPU kernel the project trains with, checks every answer against a
+# reference, and sends the numbers back:
+#   1. checks that the Kaggle secrets are set (and says how to set them if not);
+#   2. `scripts/kaggle_gpu.py prepare` writes the kernel (a private script with a GPU and
+#      internet) for this commit; `kaggle kernels push` starts it; `scripts/kaggle_gpu.py
+#      wait` polls until it is done;
+#   3. `kaggle kernels output` brings back probe.json, status.json and the kernel's log;
+#      `scripts/kaggle_gpu.py summarize` writes the tables to the summary and fails the job if
+#      the probe did not run or a kernel was wrong;
+#   4. uploads what came back.
+#
+# Needs two repository secrets: KAGGLE_USERNAME, and KAGGLE_KEY (the key of a legacy
+# kaggle.json) or KAGGLE_API_TOKEN (a newer token). The Kaggle account must be phone-verified
+# (Kaggle gives GPUs and internet in notebooks only to verified accounts). Nothing here costs
+# money; the kernel's GPU time comes out of the account's weekly quota.
+#
+# Notes: docs/ci-and-workflows.md, section "gpu-probe.yml", docs/midman-gpu.md.
+
+name: midman-ai GPU probe
+
+on:
+  workflow_dispatch:
+    inputs:
+      shapes:
+        description: 'Only these shapes, comma separated (mini_attn, mini_up, mini_head, small_up, square_1024, square_2048, square_4096); empty = all'
+        type: string
+        default: ''
+      min_ms:
+        description: 'Time each measurement for at least this many milliseconds'
+        type: string
+        default: '300'
+      skip_cpu:
+        description: 'Do not time the CPU kernel (the comparison is then missing)'
+        type: boolean
+        default: false
+      timeout_minutes:
+        description: 'How long to wait for the Kaggle kernel (queue, build and run) before giving up'
+        type: string
+        default: '60'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: midman-ai-gpu-probe
+  cancel-in-progress: false
+
+jobs:
+  probe:
+    name: Probe on a Kaggle GPU
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      SHAPES: ${{ inputs.shapes }}
+      MIN_MS: ${{ inputs.min_ms }}
+      SKIP_CPU: ${{ inputs.skip_cpu }}
+      TIMEOUT_MINUTES: ${{ inputs.timeout_minutes }}
+      SLUG: midman-gpu-probe
+    steps:
+      - uses: actions/checkout@v7
+
+      # The secrets are given to this step only, and passed on (when they are set) through the
+      # job's environment: an empty KAGGLE_KEY or KAGGLE_API_TOKEN in the environment could
+      # take the place of the one that is set.
+      - name: Check the Kaggle secrets and the inputs
+        env:
+          KAGGLE_USERNAME: ${{ secrets.KAGGLE_USERNAME }}
+          KAGGLE_KEY: ${{ secrets.KAGGLE_KEY }}
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+        run: |
+          set -eu
+          if [ -z "$KAGGLE_USERNAME" ] || { [ -z "$KAGGLE_KEY" ] && [ -z "$KAGGLE_API_TOKEN" ]; }; then
+            echo "::error title=midman-ai GPU probe::set the repository secrets KAGGLE_USERNAME and KAGGLE_KEY (or KAGGLE_API_TOKEN): Kaggle > Settings > API, then GitHub > Settings > Secrets and variables > Actions"
+            exit 1
+          fi
+          case "$MIN_MS" in ''|*[!0-9]*) echo "::error title=midman-ai GPU probe::min_ms is not a whole number"; exit 1 ;; esac
+          case "$TIMEOUT_MINUTES" in ''|*[!0-9]*) echo "::error title=midman-ai GPU probe::timeout_minutes is not a whole number"; exit 1 ;; esac
+          case "$SHAPES" in *[!A-Za-z0-9_,]*) echo "::error title=midman-ai GPU probe::shapes has a character that is not a letter, digit, underscore or comma"; exit 1 ;; esac
+          args="--min-ms $MIN_MS"
+          if [ -n "$SHAPES" ]; then args="$args --shapes $SHAPES"; fi
+          if [ "$SKIP_CPU" = true ]; then args="$args --skip-cpu"; fi
+          echo "PROBE_ARGS=$args" >> "$GITHUB_ENV"
+          echo "KAGGLE_USERNAME=$KAGGLE_USERNAME" >> "$GITHUB_ENV"
+          if [ -n "$KAGGLE_KEY" ]; then echo "KAGGLE_KEY=$KAGGLE_KEY" >> "$GITHUB_ENV"; fi
+          if [ -n "$KAGGLE_API_TOKEN" ]; then echo "KAGGLE_API_TOKEN=$KAGGLE_API_TOKEN" >> "$GITHUB_ENV"; fi
+
+      - name: Install the Kaggle command line
+        run: |
+          set -eu
+          python3 -m pip install --quiet --user kaggle
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Prepare and start the kernel
+        id: start
+        run: |
+          set -eu
+          python3 scripts/kaggle_gpu.py prepare --dir kaggle-kernel --username "$KAGGLE_USERNAME" \
+            --slug "$SLUG" --repo "https://github.com/${GITHUB_REPOSITORY}.git" --ref "$GITHUB_SHA" \
+            --args "$PROBE_ARGS"
+          kaggle kernels push -p kaggle-kernel
+
+      - name: Wait for the kernel
+        run: |
+          set -eu
+          python3 scripts/kaggle_gpu.py wait --kernel "$KAGGLE_USERNAME/$SLUG" \
+            --timeout-minutes "$TIMEOUT_MINUTES" --poll-seconds 30
+
+      - name: Fetch the output and write the summary
+        if: always() && steps.start.conclusion != 'skipped'
+        run: |
+          mkdir -p kaggle-out
+          kaggle kernels output "$KAGGLE_USERNAME/$SLUG" -p kaggle-out || echo "no output to fetch"
+          ls -la kaggle-out || true
+          status=0
+          python3 scripts/kaggle_gpu.py summarize --out kaggle-out > summary.md || status=$?
+          cat summary.md >> "$GITHUB_STEP_SUMMARY"
+          if [ -f "kaggle-out/$SLUG.log" ]; then
+            {
+              echo ""
+              echo "<details><summary>Kernel log (last 120 lines)</summary>"
+              echo ""
+              echo '```'
+              tail -n 120 "kaggle-out/$SLUG.log"
+              echo '```'
+              echo "</details>"
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit "$status"
+
+      - name: Upload the outputs
+        if: always() && steps.start.conclusion != 'skipped'
+        uses: actions/upload-artifact@v7
+        with:
+          name: midman-ai-gpu-probe-${{ github.run_id }}
+          path: |
+            kaggle-out/
+            kaggle-kernel/
+          retention-days: 14
+          if-no-files-found: ignore
