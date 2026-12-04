@@ -1,7 +1,7 @@
 # CI and workflows
 
 ## Overview
-Seventeen GitHub Actions workflows and fifteen helper scripts cover formatting, linting, tests, docs, security scans, benchmarks, a training smoke test, a data pipeline smoke test, the C ABI, the ingestion of the corpus sources, the training of a model and the text a trained model writes, for the whole workspace. Eleven of the scripts have self-tests, most of them run against real captured output.
+Eighteen GitHub Actions workflows and sixteen helper scripts cover formatting, linting, tests, docs, security scans, benchmarks, a training smoke test, a data pipeline smoke test, the C ABI, the ingestion of the corpus sources, the training of a model and the text a trained model writes, for the whole workspace. Twelve of the scripts have self-tests, most of them run against real captured output.
 
 Every workflow is manual only (`workflow_dispatch`). There are no push or pull_request triggers, so every run is one you chose to start. Each run writes a job summary and uploads its raw logs and a JSON result as an artifact.
 
@@ -208,6 +208,22 @@ The changes of drop 17 (`auto_continue`, the shell reserve, the corpus block and
 - **Binaries are not uploaded:** a runner's binary is x86-64 Linux and the phone is not. The phone builds from source (`docs/midman-cli.md`).
 
 **Tests:** `actionlint` with shellcheck is clean on all sixteen workflows. The steps were run locally on a random model with the same `run:` text (the settings check, the command line, the server, the summary), and the find step with a fake `gh` that returns the twelve runs of the failed run, none with an artifact: it names the 17 days. **Not run on GitHub.** The one thing it needs is a Train run from the last 14 days.
+
+### `gpu-probe.yml`
+**What it does:** Sends `midman-gpu probe` (`docs/midman-gpu.md`) to a free Kaggle GPU and brings the numbers back: whether three hand-written CUDA matrix-product kernels, on the matrices of Mini and Small, are fast enough next to the CPU kernel for a GPU backend to be worth building. One job on `ubuntu-latest`: (1) checks that the secrets are set and the inputs are sane, and says how to set the secrets if not; (2) installs the Kaggle command line, `scripts/kaggle_gpu.py prepare` writes a private script kernel with a GPU and internet for this commit, and `kaggle kernels push` starts it; (3) `scripts/kaggle_gpu.py wait` polls its state every 30 seconds up to `timeout_minutes`; (4) `kaggle kernels output` brings back `probe.json`, `status.json` and the log, `scripts/kaggle_gpu.py summarize` writes the tables (best kernel for each shape, GFLOP/s, the CPU's, the speedup, every row with its error) and the last 120 lines of the log to the summary, and fails the job if the probe did not run or a kernel was wrong; (5) uploads what came back (14 days). On Kaggle the kernel script finds `libnvrtc`, installs Rust, clones the repository at the commit, builds `midman-gpu` with `--features cuda`, and runs the probe.
+
+**Inputs:** four. `shapes` (empty = all seven), `min_ms` (300), `skip_cpu` (false), `timeout_minutes` (60).
+
+**Secrets:** `KAGGLE_USERNAME`, and `KAGGLE_KEY` (a legacy `kaggle.json` key) or `KAGGLE_API_TOKEN` (a newer token). The Kaggle account must be phone-verified for GPU and internet in notebooks. The secrets are given to the checking step only, which passes on the ones that are set through the job's environment: an empty `KAGGLE_KEY` in the environment could take the place of the token that is set.
+
+**Decisions:**
+- **A Kaggle kernel and not Colab or a paid GPU,** because it is free, has a T4 for about 30 hours a week, and can be started from a script (`kaggle kernels push`) with a token, which is the way the phone already works (a `workflow_dispatch` and a summary to read).
+- **The kernel clones the repository** (public, at the commit that started the run) instead of receiving an uploaded dataset: one command less on each side. If the repository is private the clone fails and the log says so.
+- **The script on Kaggle never raises and always writes `status.json`,** so a failure at any step (the Rust install, the clone, the build, the probe) can be read; `summarize` fails the job from it.
+- **`--args` and the commit are checked for shell-safe characters** before they go into the script, and the inputs are checked in the workflow too.
+- **The probe is a one-time measurement:** its output is the artifact, and nothing is cached or compared with an earlier run.
+
+**Tests:** `actionlint` with shellcheck is clean on all eighteen workflows. The checking step was run locally on eight combinations (no secrets, the username alone, the username with a key, with a token, shapes and skip, a bad `min_ms`, a bad `shapes`, an empty timeout), and the generated kernel script was run with `subprocess` replaced (the good run, a failed build, a failing probe, a crash; see `test_kaggle_gpu.py`). **Not verified:** a run on Kaggle (that `kaggle kernels push` accepts the metadata, that GPU and internet are given, that the build and the libraries work there, the format of the status line beyond the two forms the parser knows).
 
 ### `crawl.yml`
 **What it does:** Fetches the pages of the documentation sites in `data/web-sites.txt` as text, on a GitHub runner, with `scripts/crawl.py` (the development sandbox cannot reach arbitrary hosts). It applies the license gate (`crawl.py check`, no network), crawls every site that passes it, and uploads the pages and the web manifest as the artifact `web-crawl-<run id>` (14 days). The job summary has a table of the sites (license, pages, bytes, requests, what was skipped and why, errors) and the output of the check.
@@ -438,6 +454,17 @@ Sets eleven and twelve were each caught in full at the first run of the mutants.
 
 **Tests:** Mutation testing: 18 changes to `generate_summary.py`, one at a time, all caught (the fence one longer than the run and at least three, a fence of two for plain text, a newline always added, the model line and its prefix, the cut at the limit and one short of it, the limit itself, blank text, bad bytes made fatal, status 0 on an error, the summary file overwritten, an empty log left empty, only runs of exactly three backticks, a heading renamed, empty parentheses, the language of the block, the wording of the first line). A nineteenth change, `rstrip()` for `rstrip("\n")`, cannot change the output (the block ends in a fence) and was dropped.
 
+### `kaggle_gpu.py`
+**What it does:** Runs the GPU probe on a free Kaggle GPU from a workflow. `prepare` writes `kernel-metadata.json` and `script.py` into a directory for `kaggle kernels push`; `wait` polls `kaggle kernels status` until the state is `COMPLETE`, `ERROR` or a cancel (exit 0 for the first, 1 for the others, 2 on a timeout); `summarize` reads what `kaggle kernels output` downloaded and prints a Markdown report, exit 0 only if the probe ran and every kernel was right. Standard library only; the Kaggle command line is called as a program and reads its token from the environment.
+
+**Decisions:**
+- **The kernel script is generated text,** a template with three quoted values (the repository, the commit, the probe arguments), and it is tested by running it with `subprocess.run` replaced by a recorder (`MIDMAN_OUT` points its output at a temporary directory), so the order of the steps and what happens when one fails are checked without Kaggle.
+- **The state parser knows two forms** (`KernelWorkerStatus.COMPLETE` and `"complete"`) because the command line has printed both; an unknown output is shown and polled again until the timeout.
+- **`wait` prints only what changed,** and says when the status command itself failed (a network error is not a state).
+
+### `test_kaggle_gpu.py`
+**What it does:** 13 self-tests for `kaggle_gpu.py`: the metadata of the kernel (private, GPU, internet, script); the status parser (both forms, a cancel, an error text, an empty text); `wait` (polls until finished and says each change once, exit 1 for an error or a cancel, exit 2 for a timeout with the state named, a failing status command shown and polled again); the generated script (it is Python with the values quoted, even a hostile repository string; a good run builds with CUDA and then runs the probe in the right order; a failed build stops the steps after it but still writes the status; a probe with a non-zero exit is not ok and a crash is written down); `prepare` (writes both files, refuses a commit, repository or argument with characters a shell should not get); `summarize` (the table with the speedup and exit 0, a wrong kernel, a probe error, a missing probe or status each exit 1, a shape with no CPU number shows dashes).
+
 ## Not decided yet
 - `cargo-deny` is not used. It needs a license policy, and the workspace license is not chosen.
 - No GPU or self-hosted runner jobs. The workflows run on `ubuntu-latest`.
@@ -495,6 +522,10 @@ Sets eleven and twelve were each caught in full at the first run of the mutants.
 - **The lab's tests were stale (found by running the whole Node list for the chat page).** Two of them still expected six presets; they now expect seven. See `docs/midman-web.md`.
 - **A scratch directory collided with a tracked one.** The first draft fetched results into `data/`, which is the repository's own tracked directory (it holds `data/README.md`). It uses `site-data/` now, and the scratch directories are in `.gitignore`.
 - **Shellcheck style note.** Listing files by piping `ls` was replaced with `find`.
+
+### `kaggle_gpu.py`
+- **A failing status command was never shown.** The first test of `wait` made the status command fail once and then succeed, and the output did not mention the failure: the loop compared the state with the last one, both were `None`, and nothing was printed. It now compares what it would say (the state, or that the command failed), so a network error is visible. Found by the test, fixed.
+- **Secrets in the environment.** A first draft put `KAGGLE_KEY` and `KAGGLE_API_TOKEN` in the job's environment, where a secret that is not set becomes an empty variable, which a command line may prefer to the one that is set. They are now given to the checking step alone, which exports only the ones that are set.
 
 ### `train.yml`
 - **The resume looked for the state in the wrong place (Train run 3, 2026-10-30).** The workflow downloaded the earlier artifact into `run-out/` and the trainer failed with `cannot resume: I/O error: run-out/state.safetensors: No such file or directory`. The upload lists files of `run-out/` together with `tokenizer.txt` and the logs at the top level of the workspace, so the artifact keeps the folder name and the state was at `run-out/run-out/state.safetensors`. The local test had stood in for the download step with files already placed in `run-out/`, so it could not see this. The artifact is now downloaded into `previous-run/`, the state is found with `find` (so either layout works), `state.safetensors`, `train.tsv` and `eval.tsv` are copied into `run-out/`, and if there is no state the step prints what the artifact holds and fails. Downloading into the top level instead would have overwritten the new run's `tokenizer.txt` and `ingest-raw.txt` with the old ones.

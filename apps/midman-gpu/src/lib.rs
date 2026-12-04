@@ -1,0 +1,26 @@
+// ============================================================================
+// NOTICE: Full documentation, design decisions, and fix history for this file
+// live in docs/midman-gpu.md, section "lib.rs"
+// ============================================================================
+//! midman-gpu: what is a free GPU worth to MidMan?
+//!
+//! MidMan trains on CPU, and a measured throughput of about 3,000 tokens a second for a 3.4M
+//! model puts a 30M model at weeks and a 100M model at most of a year. Free GPU time exists
+//! (Kaggle gives a T4 for about 30 hours a week), so before a GPU backend is built this crate
+//! asks the one question that decides whether it is worth building: how fast do hand-written
+//! CUDA kernels multiply the matrices of MidMan's own models, next to the CPU kernel the
+//! project already has?
+//!
+//! The kernels (`kernels`) are CUDA C source held as strings, compiled when the program runs;
+//! the host side (`gpu`, behind the `cuda` feature) loads the driver and NVRTC at run time with
+//! the `cudarc` crate; the CPU side (`cpu`) is a reference and a timing of `midman-tensor`;
+//! `probe` times and checks every kernel on every shape. Commands: `probe`, `help`, `version`.
+
+pub mod commands;
+pub mod cpu;
+#[cfg(feature = "cuda")]
+pub mod gpu;
+pub mod kernels;
+pub mod probe;
+
+pub use commands::run;

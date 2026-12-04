@@ -1,0 +1,32 @@
+[package]
+name        = "midman-gpu"
+version     = "0.0.1"
+edition     = "2021"
+description = "The GPU spike for MidMan: a matrix-product benchmark of hand-written CUDA kernels against the CPU kernel, to learn what free GPU time is worth before a GPU backend is built."
+
+[lints]
+workspace = true
+
+[lib]
+name = "midman_gpu"
+
+[[bin]]
+name = "midman-gpu"
+path = "src/main.rs"
+
+[features]
+default = []
+# The CUDA side: cudarc loads the driver and NVRTC when the program runs, so the program builds
+# on a machine with no CUDA installed and says so when it is run there. Off by default: the
+# workspace builds, lints and tests with no external crate.
+cuda = ["dep:cudarc"]
+
+[dependencies]
+midman-foundation = { path = "../../crates/midman-foundation" }
+# The CPU kernel the GPU is compared with. The avx feature is on so that the comparison is with
+# the fastest matrix product the project has; it is chosen at run time only if the CPU has AVX.
+midman-tensor     = { path = "../../crates/midman-tensor", features = ["avx"] }
+# Only its strict JSON value and writer.
+midman-tools      = { path = "../../crates/midman-tools" }
+# Bindings to the CUDA driver and NVRTC (MIT or Apache-2.0). The kernels are ours; no framework.
+cudarc = { version = "0.19", optional = true, default-features = false, features = ["std", "driver", "nvrtc", "dynamic-loading", "cuda-12020"] }

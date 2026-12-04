@@ -1,0 +1,249 @@
+#!/usr/bin/env python3
+# ============================================================================
+# NOTICE: Full documentation, design decisions, and fix history for this file
+# live in docs/ci-and-workflows.md, section "kaggle_gpu.py"
+# ============================================================================
+"""Runs the GPU probe of `midman-gpu` on a free Kaggle GPU, from a GitHub workflow.
+
+    kaggle_gpu.py prepare --dir DIR --username NAME --slug SLUG --repo URL --ref SHA [--args TEXT]
+    kaggle_gpu.py wait --kernel NAME/SLUG [--timeout-minutes N] [--poll-seconds N]
+    kaggle_gpu.py summarize --out DIR
+
+`prepare` writes the two files `kaggle kernels push` needs into DIR: `kernel-metadata.json` (a
+private script kernel with a GPU and internet) and `script.py`, which, on Kaggle, finds the
+CUDA libraries, installs Rust, clones the repository at SHA, builds `midman-gpu` with the
+`cuda` feature, runs `midman-gpu probe --json` (with the extra arguments TEXT) and writes
+`probe.json`, `status.json` and its own log into /kaggle/working. `wait` polls
+`kaggle kernels status` until the kernel is no longer queued or running. `summarize` reads
+what `kaggle kernels output` downloaded into DIR and prints a Markdown report, and exits 0
+only if the probe ran and every kernel's answer was right. The Kaggle command line does the
+talking to Kaggle (it reads KAGGLE_USERNAME and KAGGLE_KEY or KAGGLE_API_TOKEN from the
+environment). Standard library only.
+"""
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+
+# The states `kaggle kernels status` reports in which the kernel is done.
+FINISHED = ("COMPLETE", "ERROR", "CANCEL_ACKNOWLEDGED", "CANCEL_REQUESTED")
+
+
+def kernel_metadata(username, slug, title):
+    """The `kernel-metadata.json` of a private GPU script kernel with internet access."""
+    return {
+        "id": "%s/%s" % (username, slug),
+        "title": title,
+        "code_file": "script.py",
+        "language": "python",
+        "kernel_type": "script",
+        "is_private": "true",
+        "enable_gpu": "true",
+        "enable_internet": "true",
+        "dataset_sources": [],
+        "competition_sources": [],
+        "kernel_sources": [],
+    }
+
+
+# What runs on Kaggle. The three values at the top are filled in by `kernel_script`; the rest
+# is plain Python with no other dependency. It never raises: whatever happens, it writes
+# status.json and exits 0, so the log can be read even when a step failed.
+SCRIPT = r'''
+import glob, json, os, subprocess, sys, time
+
+REPO = %(repo)s
+REF = %(ref)s
+PROBE_ARGS = %(args)s
+OUT = os.environ.get("MIDMAN_OUT", "/kaggle/working")
+status = {"stage": "start", "ok": False, "probe_exit": None, "notes": []}
+
+
+def save():
+    with open(os.path.join(OUT, "status.json"), "w") as f:
+        json.dump(status, f, indent=1)
+
+
+def sh(cmd, stage):
+    status["stage"] = stage
+    save()
+    print("$", cmd, flush=True)
+    started = time.time()
+    code = subprocess.run(cmd, shell=True, executable="/bin/bash").returncode
+    print("-> exit %%d after %%.0f s" %% (code, time.time() - started), flush=True)
+    return code
+
+
+def find_nvrtc():
+    """Makes `libnvrtc.so` findable: the loader of cudarc asks for that name."""
+    patterns = [
+        "/usr/local/cuda*/lib64/libnvrtc.so*",
+        "/usr/local/cuda*/targets/*/lib/libnvrtc.so*",
+        "/usr/lib/x86_64-linux-gnu/libnvrtc.so*",
+        "/usr/local/lib/python3*/site-packages/nvidia/cuda_nvrtc/lib/libnvrtc.so*",
+        "/opt/conda/lib/python3*/site-packages/nvidia/cuda_nvrtc/lib/libnvrtc.so*",
+        "/usr/local/nvidia/lib64/libnvrtc.so*",
+    ]
+    found = sorted({p for pattern in patterns for p in glob.glob(pattern)})
+    status["notes"].append("nvrtc candidates: %%s" %% found)
+    real = [p for p in found if "builtins" not in os.path.basename(p)]
+    if not real:
+        return
+    link_dir = "/tmp/nvrtc"
+    os.makedirs(link_dir, exist_ok=True)
+    link = os.path.join(link_dir, "libnvrtc.so")
+    if not os.path.exists(link):
+        os.symlink(real[0], link)
+    dirs = [link_dir] + sorted({os.path.dirname(p) for p in found})
+    os.environ["LD_LIBRARY_PATH"] = ":".join(dirs + [os.environ.get("LD_LIBRARY_PATH", "")])
+
+
+try:
+    sh("nvidia-smi", "nvidia-smi")
+    sh("nvcc --version; ls -d /usr/local/cuda* 2>/dev/null; ldconfig -p | grep -E 'libcuda|nvrtc'", "cuda libraries")
+    find_nvrtc()
+    os.environ["PATH"] = os.path.expanduser("~/.cargo/bin") + ":" + os.environ["PATH"]
+    steps = [
+        ("rustup", "curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable"),
+        ("clone", "git clone --depth 1 " + REPO + " repo && cd repo && git fetch --depth 1 origin " + REF + " && git checkout FETCH_HEAD"),
+        ("build", "cd repo && cargo build --release --locked -p midman-gpu --features cuda"),
+    ]
+    failed = None
+    for stage, cmd in steps:
+        if sh(cmd, stage) != 0:
+            failed = stage
+            break
+    if failed is None:
+        code = sh("cd repo && ./target/release/midman-gpu probe --json " + PROBE_ARGS + " > " + OUT + "/probe.json", "probe")
+        status["probe_exit"] = code
+        status["ok"] = code == 0
+    else:
+        status["notes"].append("stopped at " + failed)
+except Exception as e:
+    status["notes"].append("exception: %%r" %% (e,))
+status["stage"] = "done"
+save()
+print(json.dumps(status), flush=True)
+'''
+
+
+def kernel_script(repo, ref, args=""):
+    """The Python script that runs on Kaggle for this repository, commit and probe arguments."""
+    return SCRIPT % {"repo": json.dumps(repo), "ref": json.dumps(ref), "args": json.dumps(args)}
+
+
+def parse_status(text):
+    """The state in the output of `kaggle kernels status`, upper case, or None."""
+    match = re.search(r'status\s+"?(?:KernelWorkerStatus\.)?([A-Za-z_]+)"?', text)
+    return match.group(1).upper() if match else None
+
+
+def prepare(args):
+    os.makedirs(args.dir, exist_ok=True)
+    with open(os.path.join(args.dir, "kernel-metadata.json"), "w") as f:
+        json.dump(kernel_metadata(args.username, args.slug, args.title), f, indent=1)
+    with open(os.path.join(args.dir, "script.py"), "w") as f:
+        f.write(kernel_script(args.repo, args.ref, args.args))
+    print("prepared %s/%s in %s" % (args.username, args.slug, args.dir))
+    return 0
+
+
+def kaggle_status(kernel):
+    run = subprocess.run(["kaggle", "kernels", "status", kernel], capture_output=True, text=True)
+    return run.returncode, run.stdout + run.stderr
+
+
+def wait(args, status=kaggle_status, sleep=time.sleep, clock=time.monotonic):
+    deadline = clock() + args.timeout_minutes * 60
+    shown = None
+    while True:
+        code, text = status(args.kernel)
+        state = parse_status(text) if code == 0 else None
+        what = state or "the status command failed: " + text.strip()[:200]
+        if what != shown:
+            print("kernel %s: %s" % (args.kernel, what), flush=True)
+            shown = what
+        if state in FINISHED:
+            return 0 if state == "COMPLETE" else 1
+        if clock() >= deadline:
+            print("kernel %s: still %s after %d minutes" % (args.kernel, state, args.timeout_minutes))
+            return 2
+        sleep(args.poll_seconds)
+
+
+def summarize(args):
+    """A Markdown report of the downloaded output; the exit code says whether the probe is good."""
+    lines = ["## midman-ai GPU probe", ""]
+    try:
+        with open(os.path.join(args.out, "status.json")) as f:
+            status = json.load(f)
+    except (OSError, ValueError):
+        print("\n".join(lines + ["No status.json came back: the kernel did not run the script.", ""]))
+        return 1
+    lines.append("Stage reached: `%s`; probe exit code: `%s`." % (status.get("stage"), status.get("probe_exit")))
+    for note in status.get("notes", []):
+        lines.append("- " + str(note))
+    lines.append("")
+    try:
+        with open(os.path.join(args.out, "probe.json")) as f:
+            probe = json.loads(f.read().strip().splitlines()[-1])
+    except (OSError, ValueError, IndexError):
+        lines.append("There is no probe result (the build or the run failed; read the kernel log).")
+        print("\n".join(lines))
+        return 1
+    if not probe.get("ok", False) and "error" in probe:
+        lines.append("The probe gave an error: `%s`." % probe["error"].get("message"))
+        print("\n".join(lines))
+        return 1
+    device = probe.get("device", {})
+    lines.append("Device: **%s** (compute capability %s.%s)" % (device.get("name"), device.get("capability_major"), device.get("capability_minor")))
+    lines += ["", "| shape | best kernel | GFLOP/s | CPU GFLOP/s | x CPU |", "|---|---|---|---|---|"]
+    for best in probe.get("best", []):
+        cpu = best.get("cpu_gflops")
+        speed = best.get("speedup")
+        lines.append("| %s | %s | %.0f | %s | %s |" % (
+            best["shape"], best["kernel"], best["gflops"],
+            "%.1f" % cpu if cpu is not None else "-",
+            "%.0fx" % speed if speed is not None else "-"))
+    lines += ["", "| shape | kernel | ms | GFLOP/s | error |", "|---|---|---|---|---|"]
+    for row in probe.get("rows", []):
+        lines.append("| %s | %s | %.3f | %.0f | %.1e%s |" % (
+            row["shape"], row["kernel"], row["ms"], row["gflops"], row["error"],
+            "" if row.get("correct", True) else " WRONG"))
+    print("\n".join(lines))
+    return 0 if probe.get("ok") and status.get("ok") else 1
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    sub = parser.add_subparsers(dest="command", required=True)
+    p = sub.add_parser("prepare")
+    p.add_argument("--dir", required=True)
+    p.add_argument("--username", required=True)
+    p.add_argument("--slug", default="midman-gpu-probe")
+    p.add_argument("--title", default="midman-gpu probe")
+    p.add_argument("--repo", required=True)
+    p.add_argument("--ref", required=True)
+    p.add_argument("--args", default="")
+    p = sub.add_parser("wait")
+    p.add_argument("--kernel", required=True)
+    p.add_argument("--timeout-minutes", type=int, default=45)
+    p.add_argument("--poll-seconds", type=int, default=20)
+    p = sub.add_parser("summarize")
+    p.add_argument("--out", required=True)
+    args = parser.parse_args(argv)
+    if args.command == "prepare":
+        for name, value in (("repo", args.repo), ("ref", args.ref)):
+            if not re.fullmatch(r"[A-Za-z0-9_./:@-]+", value):
+                parser.error("--%s has characters a shell command should not get: %r" % (name, value))
+        if not re.fullmatch(r"[A-Za-z0-9_ ,.=-]*", args.args):
+            parser.error("--args has characters a shell command should not get: %r" % args.args)
+        return prepare(args)
+    return {"wait": wait, "summarize": summarize}[args.command](args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
