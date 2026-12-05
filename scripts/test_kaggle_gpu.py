@@ -63,6 +63,15 @@ class MetadataTests(unittest.TestCase):
             self.assertEqual(meta[key], "true", key)
         self.assertEqual(meta["dataset_sources"], [])
 
+    def test_the_kernel_names_its_card_so_it_does_not_get_the_default_p100(self):
+        # The first run on Kaggle sat in the queue for an hour with only `enable_gpu` set.
+        self.assertEqual(kaggle_gpu.DEFAULT_ACCELERATOR, "NvidiaTeslaT4")
+        meta = kaggle_gpu.kernel_metadata("someone", "midman-gpu-probe", "probe")
+        self.assertEqual(meta["accelerator"], "NvidiaTeslaT4")
+        other = kaggle_gpu.kernel_metadata("someone", "midman-gpu-probe", "probe", "NvidiaL4")
+        self.assertEqual(other["accelerator"], "NvidiaL4")
+        self.assertEqual(other["enable_gpu"], "true", "an older command line reads this one")
+
 
 class StatusTests(unittest.TestCase):
     def test_states_are_read_in_the_old_and_the_new_format(self):
@@ -104,6 +113,18 @@ class StatusTests(unittest.TestCase):
             code = kaggle_gpu.wait(args, status=lambda k: (0, 'has status "RUNNING"'), sleep=lambda s: None, clock=ticks.__next__)
         self.assertEqual(code, 2)
         self.assertIn("still RUNNING after 1 minutes", out.getvalue())
+        self.assertNotIn("never left the queue", out.getvalue())
+
+    def test_a_timeout_in_the_queue_says_where_to_look_and_stop_it(self):
+        args = types.SimpleNamespace(kernel="u/k", timeout_minutes=1, poll_seconds=1)
+        ticks = iter([0, 10, 61, 62])
+        out = io.StringIO()
+        with redirect_stdout(out):
+            code = kaggle_gpu.wait(args, status=lambda k: (0, 'has status "QUEUED"'), sleep=lambda s: None, clock=ticks.__next__)
+        self.assertEqual(code, 2)
+        self.assertIn("still QUEUED after 1 minutes", out.getvalue())
+        self.assertIn("never left the queue", out.getvalue())
+        self.assertIn("https://www.kaggle.com/code/u/k", out.getvalue())
 
     def test_a_failing_status_command_is_shown_and_polled_again(self):
         answers = iter([(1, "network down"), (0, 'has status "COMPLETE"')])
@@ -166,7 +187,9 @@ class ScriptTests(unittest.TestCase):
             argv = ["prepare", "--dir", d, "--username", "someone", "--repo", "https://github.com/a/b", "--ref", "abc123", "--args", "--shapes mini_up,square_1024"]
             with redirect_stdout(io.StringIO()):
                 self.assertEqual(kaggle_gpu.main(argv), 0)
-            self.assertEqual(read_json(os.path.join(d, "kernel-metadata.json"))["id"], "someone/midman-gpu-probe")
+            meta = read_json(os.path.join(d, "kernel-metadata.json"))
+            self.assertEqual(meta["id"], "someone/midman-gpu-probe")
+            self.assertEqual(meta["accelerator"], "NvidiaTeslaT4", "the default card is named")
             with open(os.path.join(d, "script.py")) as f:
                 ast.parse(f.read())
             for bad in (["--ref", "a b"], ["--ref", "a;b"], ["--repo", "x$(id)"], ["--args", "--shapes x;rm"]):
@@ -180,6 +203,38 @@ class ScriptTests(unittest.TestCase):
                     finally:
                         sys.stderr = old
                 self.assertEqual(raised.exception.code, 2, bad)
+
+
+class AcceleratorFlagTests(unittest.TestCase):
+    BASE = ["--username", "someone", "--repo", "https://github.com/a/b", "--ref", "abc123"]
+
+    def prepare(self, extra):
+        with tempfile.TemporaryDirectory() as d:
+            argv = ["prepare", "--dir", d] + self.BASE + extra
+            with redirect_stdout(io.StringIO()):
+                code = kaggle_gpu.main(argv)
+            return code, read_json(os.path.join(d, "kernel-metadata.json"))
+
+    def refused(self, extra):
+        with tempfile.TemporaryDirectory() as d:
+            argv = ["prepare", "--dir", d] + self.BASE + extra
+            with self.assertRaises(SystemExit) as raised, redirect_stdout(io.StringIO()), open(os.devnull, "w") as quiet:
+                old, sys.stderr = sys.stderr, quiet
+                try:
+                    kaggle_gpu.main(argv)
+                finally:
+                    sys.stderr = old
+            self.assertEqual(raised.exception.code, 2, extra)
+            self.assertEqual(os.listdir(d), [], "nothing is written for a refused card")
+
+    def test_another_card_can_be_asked_for(self):
+        code, meta = self.prepare(["--accelerator", "NvidiaL4"])
+        self.assertEqual((code, meta["accelerator"]), (0, "NvidiaL4"))
+
+    def test_the_p100_is_refused_with_its_reason_and_so_is_anything_that_is_not_a_card_id(self):
+        self.refused(["--accelerator", "NvidiaTeslaP100"])
+        for bad in ("T4", "nvidiaTeslaT4", "NvidiaTeslaT4;rm", "Nvidia T4", "", "Nvidia-L4"):
+            self.refused(["--accelerator", bad])
 
 
 class SummaryTests(unittest.TestCase):

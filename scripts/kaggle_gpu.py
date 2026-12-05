@@ -6,11 +6,13 @@
 """Runs the GPU probe of `midman-gpu` on a free Kaggle GPU, from a GitHub workflow.
 
     kaggle_gpu.py prepare --dir DIR --username NAME --slug SLUG --repo URL --ref SHA [--args TEXT]
+                          [--accelerator ID]
     kaggle_gpu.py wait --kernel NAME/SLUG [--timeout-minutes N] [--poll-seconds N]
     kaggle_gpu.py summarize --out DIR
 
 `prepare` writes the two files `kaggle kernels push` needs into DIR: `kernel-metadata.json` (a
-private script kernel with a GPU and internet) and `script.py`, which, on Kaggle, finds the
+private script kernel with internet and the GPU ID, `NvidiaTeslaT4` unless told otherwise) and
+`script.py`, which, on Kaggle, finds the
 CUDA libraries, installs Rust, clones the repository at SHA, builds `midman-gpu` with the
 `cuda` feature, runs `midman-gpu probe --json` (with the extra arguments TEXT) and writes
 `probe.json`, `status.json` and its own log into /kaggle/working. `wait` polls
@@ -28,12 +30,21 @@ import subprocess
 import sys
 import time
 
+# The GPU the kernel asks for. Kaggle's command line documents `enable_gpu` as deprecated and
+# says the default GPU is then a P100, which is not usable with Kaggle's default image, so the
+# kernel names the card.
+DEFAULT_ACCELERATOR = "NvidiaTeslaT4"
+# Refused with a reason: the card Kaggle gives when none is named.
+UNUSABLE_ACCELERATORS = ("NvidiaTeslaP100",)
+
 # The states `kaggle kernels status` reports in which the kernel is done.
 FINISHED = ("COMPLETE", "ERROR", "CANCEL_ACKNOWLEDGED", "CANCEL_REQUESTED")
 
 
-def kernel_metadata(username, slug, title):
-    """The `kernel-metadata.json` of a private GPU script kernel with internet access."""
+def kernel_metadata(username, slug, title, accelerator=DEFAULT_ACCELERATOR):
+    """The `kernel-metadata.json` of a private GPU script kernel with internet access.
+
+    `accelerator` is the ID of the card; `enable_gpu` stays for an older command line."""
     return {
         "id": "%s/%s" % (username, slug),
         "title": title,
@@ -42,6 +53,7 @@ def kernel_metadata(username, slug, title):
         "kernel_type": "script",
         "is_private": "true",
         "enable_gpu": "true",
+        "accelerator": accelerator,
         "enable_internet": "true",
         "dataset_sources": [],
         "competition_sources": [],
@@ -144,7 +156,7 @@ def parse_status(text):
 def prepare(args):
     os.makedirs(args.dir, exist_ok=True)
     with open(os.path.join(args.dir, "kernel-metadata.json"), "w") as f:
-        json.dump(kernel_metadata(args.username, args.slug, args.title), f, indent=1)
+        json.dump(kernel_metadata(args.username, args.slug, args.title, args.accelerator), f, indent=1)
     with open(os.path.join(args.dir, "script.py"), "w") as f:
         f.write(kernel_script(args.repo, args.ref, args.args))
     print("prepared %s/%s in %s" % (args.username, args.slug, args.dir))
@@ -170,6 +182,8 @@ def wait(args, status=kaggle_status, sleep=time.sleep, clock=time.monotonic):
             return 0 if state == "COMPLETE" else 1
         if clock() >= deadline:
             print("kernel %s: still %s after %d minutes" % (args.kernel, state, args.timeout_minutes))
+            if state == "QUEUED":
+                print("It never left the queue. It may still start after this job ends: open https://www.kaggle.com/code/%s to see why and to stop it." % args.kernel)
             return 2
         sleep(args.poll_seconds)
 
@@ -228,6 +242,7 @@ def main(argv=None):
     p.add_argument("--repo", required=True)
     p.add_argument("--ref", required=True)
     p.add_argument("--args", default="")
+    p.add_argument("--accelerator", default=DEFAULT_ACCELERATOR)
     p = sub.add_parser("wait")
     p.add_argument("--kernel", required=True)
     p.add_argument("--timeout-minutes", type=int, default=45)
@@ -241,6 +256,10 @@ def main(argv=None):
                 parser.error("--%s has characters a shell command should not get: %r" % (name, value))
         if not re.fullmatch(r"[A-Za-z0-9_ ,.=-]*", args.args):
             parser.error("--args has characters a shell command should not get: %r" % args.args)
+        if args.accelerator in UNUSABLE_ACCELERATORS:
+            parser.error("--accelerator %s is the GPU Kaggle gives when none is named, and its documentation says it is not usable with the default image: use NvidiaTeslaT4" % args.accelerator)
+        if not re.fullmatch(r"Nvidia[A-Za-z0-9]+", args.accelerator):
+            parser.error("--accelerator %r is not a Kaggle GPU ID (NvidiaTeslaT4, NvidiaL4, ...)" % args.accelerator)
         return prepare(args)
     return {"wait": wait, "summarize": summarize}[args.command](args)
 
