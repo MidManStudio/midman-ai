@@ -18,14 +18,18 @@
 //!
 //! `ops` is the next step: the CUDA kernels of a whole training step (forward, backward and
 //! the optimiser) with the launch geometry for each, tested on the CPU against the CPU model's
-//! own operations and gradients.
+//! own operations and gradients. `device` is the trait a training step runs on, with its
+//! kernel calls checked against the kernels' own declarations, and `step` is the whole step
+//! (forward pass, loss, backward pass, clipping, AdamW) written once over it.
 
 pub mod commands;
 pub mod cpu;
+pub mod device;
 #[cfg(feature = "cuda")]
 pub mod gpu;
 pub mod kernels;
 pub mod ops;
 pub mod probe;
+pub mod step;
 
 pub use commands::run;

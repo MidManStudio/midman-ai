@@ -53,7 +53,7 @@ The workspace keeps three systems separate but interoperable:
 | `midman-cli` | Command-line entry point for MidMan: describe a trained model, write text with it, or talk to it line by line (`docs/midman-cli.md`). |
 | `midman-server` | Local HTTP server for MidMan: a streaming API and a one-page chat (`docs/midman-server.md`). |
 | `midman-trainer` | Training-side tools: `compile-rate` measures how much of the Rust a model writes parses, compiles and passes its tests, and `synth` makes the in-house training corpus (`docs/midman-trainer.md`). |
-| `midman-gpu` | The GPU spike and the start of a GPU backend: `probe` times hand-written CUDA matrix-product kernels against the CPU kernel (a T4 ran them about 2,000 GFLOP/s, 66 to 190 times one CPU thread), and `ops` holds the CUDA kernels of a whole training step, tested on the CPU against the CPU model (`docs/midman-gpu.md`). |
+| `midman-gpu` | The GPU spike and the start of a GPU backend: `probe` times hand-written CUDA matrix-product kernels against the CPU kernel (a T4 ran them about 2,000 GFLOP/s, 66 to 190 times one CPU thread); `ops` holds the CUDA kernels of a whole training step; `device` and `step` write that step once over a device trait (forward pass, loss, backward pass, clipping, AdamW); and all of it is tested on the CPU against the CPU model (`docs/midman-gpu.md`). |
 
 ## Status
 Real code exists in seven crates and one benchmark package. The rest are stubs.

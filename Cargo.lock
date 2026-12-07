@@ -386,6 +386,8 @@ version = "0.0.1"
 dependencies = [
  "cudarc",
  "midman-foundation",
+ "midman-model",
+ "midman-model-config",
  "midman-nn",
  "midman-optim",
  "midman-tensor",
