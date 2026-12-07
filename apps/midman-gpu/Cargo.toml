@@ -30,3 +30,10 @@ midman-tensor     = { path = "../../crates/midman-tensor", features = ["avx"] }
 midman-tools      = { path = "../../crates/midman-tools" }
 # Bindings to the CUDA driver and NVRTC (MIT or Apache-2.0). The kernels are ours; no framework.
 cudarc = { version = "0.19", optional = true, default-features = false, features = ["std", "driver", "nvrtc", "dynamic-loading", "cuda-12020"] }
+
+[dev-dependencies]
+# The oracles of tests/ops_host.rs: every kernel is compared with the CPU model's own operation
+# and its gradient (path crates of this workspace, nothing external).
+midman-nn    = { path = "../../crates/midman-nn" }
+midman-optim = { path = "../../crates/midman-optim" }
+

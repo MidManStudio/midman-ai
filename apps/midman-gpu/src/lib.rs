@@ -15,12 +15,17 @@
 //! the host side (`gpu`, behind the `cuda` feature) loads the driver and NVRTC at run time with
 //! the `cudarc` crate; the CPU side (`cpu`) is a reference and a timing of `midman-tensor`;
 //! `probe` times and checks every kernel on every shape. Commands: `probe`, `help`, `version`.
+//!
+//! `ops` is the next step: the CUDA kernels of a whole training step (forward, backward and
+//! the optimiser) with the launch geometry for each, tested on the CPU against the CPU model's
+//! own operations and gradients.
 
 pub mod commands;
 pub mod cpu;
 #[cfg(feature = "cuda")]
 pub mod gpu;
 pub mod kernels;
+pub mod ops;
 pub mod probe;
 
 pub use commands::run;

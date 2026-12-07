@@ -1,0 +1,688 @@
+// ============================================================================
+// NOTICE: Full documentation, design decisions, and fix history for this file
+// live in docs/midman-gpu.md, section "ops.rs"
+// ============================================================================
+//! The CUDA kernels of a MidMan training step, and how each is launched.
+//!
+//! Every operation of the model's forward pass, its backward pass and the optimiser is here as
+//! plain CUDA C that is also C++, so `tests/ops_host.rs` runs each one on the CPU and compares
+//! it with the CPU model's own operations and gradients before a GPU is spent on it. Arrays are
+//! row-major `f32`; activations are `[rows, width]` with `rows = batch x time`, and the heads
+//! of a row sit side by side (`[rows, heads x head_size]`).
+
+/// Threads in a block for every kernel that gives each thread one element or one row.
+pub const BLOCK: u32 = 256;
+
+/// The size of the largest head the attention kernels hold in registers.
+pub const MAX_HEAD: usize = 128;
+
+/// How a kernel is launched: blocks in the grid and threads in a block, each in x, y, z.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Launch {
+    /// Blocks in x, y, z.
+    pub grid: (u32, u32, u32),
+    /// Threads in x, y, z.
+    pub block: (u32, u32, u32),
+}
+
+/// `blocks` rounded up from `total` in tiles of `tile`, at least one, saturating.
+fn blocks(total: usize, tile: u32) -> u32 {
+    u32::try_from(total.div_ceil(tile as usize).max(1)).unwrap_or(u32::MAX)
+}
+
+/// One thread for each of `n` elements (or rows, or queries): blocks of [`BLOCK`] in a line.
+pub fn linear(n: usize) -> Launch {
+    Launch { grid: (blocks(n, BLOCK), 1, 1), block: (BLOCK, 1, 1) }
+}
+
+/// The matrix product of an `m x n` output: 64 x 64 tiles, a block of 16 x 16 threads for each.
+pub fn matmul(m: usize, n: usize) -> Launch {
+    Launch { grid: (blocks(n, 64), blocks(m, 64), 1), block: (16, 16, 1) }
+}
+
+/// The sum of squares of `n` numbers: blocks of [`BLOCK`] threads, each thread taking several
+/// numbers, and at most 1,024 blocks (the kernel's threads step through the array).
+pub fn sum_of_squares(n: usize) -> Launch {
+    Launch { grid: (blocks(n, BLOCK * 8).min(1024), 1, 1), block: (BLOCK, 1, 1) }
+}
+
+/// A kernel that one thread does alone (a mean, the clipping factor).
+pub fn single() -> Launch {
+    Launch { grid: (1, 1, 1), block: (1, 1, 1) }
+}
+
+/// The two numbers the `adamw` kernel needs for a step, worked out as `midman-optim` works them
+/// out: `lr / (1 - beta1^t)` and `sqrt(1 - beta2^t)`, with `t` the step counted from 1.
+pub fn adamw_scalars(beta1: f32, beta2: f32, lr: f32, step: u64) -> (f32, f32) {
+    let t = step as f64;
+    let bias1 = (1.0 - f64::from(beta1).powf(t)) as f32;
+    let bias2_sqrt = (1.0 - f64::from(beta2).powf(t)).sqrt() as f32;
+    (lr / bias1, bias2_sqrt)
+}
+
+/// The factor a parameter is multiplied by before the step: weight decay applies to matrices
+/// and embeddings (two axes or more) and not to the weights of the norms.
+pub fn decay_factor(lr: f32, weight_decay: f32, axes: usize) -> f32 {
+    if axes >= 2 {
+        1.0 - lr * weight_decay
+    } else {
+        1.0
+    }
+}
+
+/// The name of every kernel in [`SOURCE`], in the order they are written.
+pub const ENTRIES: [&str; 23] = [
+    "matmul",
+    "embed_fwd",
+    "embed_bwd",
+    "rmsnorm_fwd",
+    "rmsnorm_bwd_dx",
+    "rmsnorm_bwd_dw",
+    "rope_fwd",
+    "rope_bwd",
+    "attn_fwd",
+    "attn_bwd_prep",
+    "attn_bwd_dq",
+    "attn_bwd_dkv",
+    "swiglu_fwd",
+    "swiglu_bwd",
+    "add",
+    "add_inplace",
+    "copy_f",
+    "zero_f",
+    "ce_fwd_bwd",
+    "mean_f",
+    "sumsq",
+    "clip_factor",
+    "adamw",
+];
+
+/// The CUDA C source of every kernel, to be compiled as one unit.
+pub const SOURCE: &str = r#"
+#define MM_BM 64
+#define MM_BN 64
+#define MM_BK 16
+#define MM_TM 4
+#define MM_TN 4
+#define MAXHD 128
+
+// c = a' x b' (+ beta c). a' is m x k with a'[r][i] = a[r * a_rs + i * a_cs]; b' is k x n with
+// b'[i][j] = b[i * b_rs + j * b_cs]. A matrix stored as it is has strides (width, 1); a
+// transposed one has them swapped. Blocks of 16 x 16 threads, a 64 x 64 tile of c each.
+extern "C" __global__ void matmul(const float* a, const float* b, float* c, int m, int k, int n,
+                                  int a_rs, int a_cs, int b_rs, int b_cs, float beta) {
+    __shared__ float as[MM_BK][MM_BM];
+    __shared__ float bs[MM_BK][MM_BN];
+    int tx = threadIdx.x;
+    int ty = threadIdx.y;
+    int tid = ty * 16 + tx;
+    int row_base = blockIdx.y * MM_BM;
+    int col_base = blockIdx.x * MM_BN;
+    float acc[MM_TM][MM_TN];
+    for (int x = 0; x < MM_TM; x++) {
+        for (int y = 0; y < MM_TN; y++) {
+            acc[x][y] = 0.0f;
+        }
+    }
+    for (int t = 0; t < k; t += MM_BK) {
+        for (int l = 0; l < 4; l++) {
+            int idx = tid + l * 256;
+            int ar;
+            int ac;
+            if (a_cs == 1) {
+                ar = idx / MM_BK;
+                ac = idx % MM_BK;
+            } else {
+                ar = idx % MM_BM;
+                ac = idx / MM_BM;
+            }
+            int gr = row_base + ar;
+            int gc = t + ac;
+            as[ac][ar] = (gr < m && gc < k) ? a[(long long)gr * a_rs + (long long)gc * a_cs] : 0.0f;
+        }
+        for (int l = 0; l < 4; l++) {
+            int idx = tid + l * 256;
+            int br;
+            int bc;
+            if (b_cs == 1) {
+                br = idx / MM_BN;
+                bc = idx % MM_BN;
+            } else {
+                br = idx % MM_BK;
+                bc = idx / MM_BK;
+            }
+            int gr = t + br;
+            int gc = col_base + bc;
+            bs[br][bc] = (gr < k && gc < n) ? b[(long long)gr * b_rs + (long long)gc * b_cs] : 0.0f;
+        }
+        __syncthreads();
+        for (int i = 0; i < MM_BK; i++) {
+            float ra[MM_TM];
+            float rb[MM_TN];
+            for (int x = 0; x < MM_TM; x++) {
+                ra[x] = as[i][ty * MM_TM + x];
+            }
+            for (int y = 0; y < MM_TN; y++) {
+                rb[y] = bs[i][tx * MM_TN + y];
+            }
+            for (int x = 0; x < MM_TM; x++) {
+                for (int y = 0; y < MM_TN; y++) {
+                    acc[x][y] += ra[x] * rb[y];
+                }
+            }
+        }
+        __syncthreads();
+    }
+    for (int x = 0; x < MM_TM; x++) {
+        for (int y = 0; y < MM_TN; y++) {
+            int r = row_base + ty * MM_TM + x;
+            int cc = col_base + tx * MM_TN + y;
+            if (r < m && cc < n) {
+                long long o = (long long)r * n + cc;
+                c[o] = acc[x][y] + (beta != 0.0f ? beta * c[o] : 0.0f);
+            }
+        }
+    }
+}
+
+// out[r] = table[ids[r]], one thread for each of the n x d numbers.
+extern "C" __global__ void embed_fwd(const float* table, const int* ids, float* out, int n, int d) {
+    long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < (long long)n * d) {
+        long long r = i / d;
+        int col = (int)(i % d);
+        out[i] = table[(long long)ids[r] * d + col];
+    }
+}
+
+// dtable[ids[r]] += dout[r]. Rows that name the same token add up, so the additions are atomic.
+extern "C" __global__ void embed_bwd(const float* dout, const int* ids, float* dtable, int n, int d) {
+    long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < (long long)n * d) {
+        long long r = i / d;
+        int col = (int)(i % d);
+        atomicAdd(&dtable[(long long)ids[r] * d + col], dout[i]);
+    }
+}
+
+// y = x * (mean(x^2) + eps)^-0.5 * w, one thread for each row; inv keeps the factor of each row.
+extern "C" __global__ void rmsnorm_fwd(const float* x, const float* w, float* y, float* inv,
+                                       int rows, int d, float eps) {
+    int r = blockIdx.x * blockDim.x + threadIdx.x;
+    if (r < rows) {
+        const float* xr = x + (long long)r * d;
+        float ss = 0.0f;
+        for (int j = 0; j < d; j++) {
+            ss += xr[j] * xr[j];
+        }
+        float s = 1.0f / sqrtf(ss / (float)d + eps);
+        inv[r] = s;
+        float* yr = y + (long long)r * d;
+        for (int j = 0; j < d; j++) {
+            yr[j] = xr[j] * s * w[j];
+        }
+    }
+}
+
+// dx += the gradient through the norm, one thread for each row. dx is added to because the
+// norm sits on a residual branch: the gradient of the branch joins the one that went round it.
+extern "C" __global__ void rmsnorm_bwd_dx(const float* x, const float* w, const float* dy,
+                                          const float* inv, float* dx, int rows, int d) {
+    int r = blockIdx.x * blockDim.x + threadIdx.x;
+    if (r < rows) {
+        const float* xr = x + (long long)r * d;
+        const float* dyr = dy + (long long)r * d;
+        float* dxr = dx + (long long)r * d;
+        float s = inv[r];
+        float dot = 0.0f;
+        for (int j = 0; j < d; j++) {
+            dot += dyr[j] * w[j] * xr[j];
+        }
+        float coef = s * s * s * dot / (float)d;
+        for (int j = 0; j < d; j++) {
+            dxr[j] += s * w[j] * dyr[j] - coef * xr[j];
+        }
+    }
+}
+
+// dw += the sum over rows of dy * x * inv, one thread for each column (no atomics: the order of
+// the additions is the same every time).
+extern "C" __global__ void rmsnorm_bwd_dw(const float* x, const float* dy, const float* inv,
+                                          float* dw, int rows, int d) {
+    int j = blockIdx.x * blockDim.x + threadIdx.x;
+    if (j < d) {
+        float sum = 0.0f;
+        for (int r = 0; r < rows; r++) {
+            sum += dy[(long long)r * d + j] * x[(long long)r * d + j] * inv[r];
+        }
+        dw[j] += sum;
+    }
+}
+
+// Rotates the two halves of every head of every row, in place: x1 c - x2 s and x2 c + x1 s.
+// Row r is at position r % t; cs and sn are [positions, head_size / 2].
+extern "C" __global__ void rope_fwd(float* x, const float* cs, const float* sn,
+                                    int rows, int heads, int hd, int t) {
+    int half = hd / 2;
+    long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < (long long)rows * heads * half) {
+        int p = (int)(i % half);
+        long long rest = i / half;
+        int h = (int)(rest % heads);
+        long long r = rest / heads;
+        int pos = (int)(r % t);
+        float* xp = x + (r * heads + h) * hd;
+        float x1 = xp[p];
+        float x2 = xp[half + p];
+        float c = cs[pos * half + p];
+        float s = sn[pos * half + p];
+        xp[p] = x1 * c - x2 * s;
+        xp[half + p] = x2 * c + x1 * s;
+    }
+}
+
+// The same rotation backwards, for a gradient: the transpose of the turn is the turn the other way.
+extern "C" __global__ void rope_bwd(float* dx, const float* cs, const float* sn,
+                                    int rows, int heads, int hd, int t) {
+    int half = hd / 2;
+    long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < (long long)rows * heads * half) {
+        int p = (int)(i % half);
+        long long rest = i / half;
+        int h = (int)(rest % heads);
+        long long r = rest / heads;
+        int pos = (int)(r % t);
+        float* xp = dx + (r * heads + h) * hd;
+        float d1 = xp[p];
+        float d2 = xp[half + p];
+        float c = cs[pos * half + p];
+        float s = sn[pos * half + p];
+        xp[p] = d1 * c + d2 * s;
+        xp[half + p] = d2 * c - d1 * s;
+    }
+}
+
+// Causal attention, one thread for each (batch, head, query): the keys up to the query are run
+// through once with an online softmax, so the t x t table of weights is never kept. q is
+// [rows, heads * hd], k and v are [rows, kv_heads * hd]; head h reads key/value head
+// h / (heads / kv_heads). out has the shape of q, and lse the log of the softmax's sum, one
+// for each (row, head), which the backward pass uses to rebuild the weights.
+extern "C" __global__ void attn_fwd(const float* q, const float* k, const float* v, float* out,
+                                    float* lse, int batch, int t, int heads, int kv_heads, int hd) {
+    long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (long long)batch * heads * t) {
+        return;
+    }
+    int tq = (int)(i % t);
+    long long rest = i / t;
+    int h = (int)(rest % heads);
+    int b = (int)(rest / heads);
+    int g = h / (heads / kv_heads);
+    long long row = (long long)b * t + tq;
+    const float* qp = q + (row * heads + h) * hd;
+    float scale = 1.0f / sqrtf((float)hd);
+    float acc[MAXHD];
+    for (int d = 0; d < hd; d++) {
+        acc[d] = 0.0f;
+    }
+    float m = -3.0e38f;
+    float l = 0.0f;
+    for (int tk = 0; tk <= tq; tk++) {
+        long long krow = (long long)b * t + tk;
+        const float* kp = k + (krow * kv_heads + g) * hd;
+        const float* vp = v + (krow * kv_heads + g) * hd;
+        float s = 0.0f;
+        for (int d = 0; d < hd; d++) {
+            s += qp[d] * kp[d];
+        }
+        s *= scale;
+        float mn = fmaxf(m, s);
+        float alpha = expf(m - mn);
+        float p = expf(s - mn);
+        l = l * alpha + p;
+        for (int d = 0; d < hd; d++) {
+            acc[d] = acc[d] * alpha + p * vp[d];
+        }
+        m = mn;
+    }
+    float invl = 1.0f / l;
+    float* op = out + (row * heads + h) * hd;
+    for (int d = 0; d < hd; d++) {
+        op[d] = acc[d] * invl;
+    }
+    lse[row * heads + h] = m + logf(l);
+}
+
+// dsum[row, head] = the sum over the head's numbers of dout * out; one thread for each.
+extern "C" __global__ void attn_bwd_prep(const float* dout, const float* out, float* dsum,
+                                         int rows_heads, int hd) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < rows_heads) {
+        float s = 0.0f;
+        for (int d = 0; d < hd; d++) {
+            s += dout[(long long)i * hd + d] * out[(long long)i * hd + d];
+        }
+        dsum[i] = s;
+    }
+}
+
+// dq, one thread for each (batch, head, query): the weights are rebuilt from lse, and each key
+// adds ds * k to the gradient, ds = p * (dout . v - dsum).
+extern "C" __global__ void attn_bwd_dq(const float* q, const float* k, const float* v,
+                                       const float* dout, const float* lse, const float* dsum,
+                                       float* dq, int batch, int t, int heads, int kv_heads, int hd) {
+    long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (long long)batch * heads * t) {
+        return;
+    }
+    int tq = (int)(i % t);
+    long long rest = i / t;
+    int h = (int)(rest % heads);
+    int b = (int)(rest / heads);
+    int g = h / (heads / kv_heads);
+    long long row = (long long)b * t + tq;
+    const float* qp = q + (row * heads + h) * hd;
+    const float* dop = dout + (row * heads + h) * hd;
+    float scale = 1.0f / sqrtf((float)hd);
+    float lse_i = lse[row * heads + h];
+    float dsum_i = dsum[row * heads + h];
+    float acc[MAXHD];
+    for (int d = 0; d < hd; d++) {
+        acc[d] = 0.0f;
+    }
+    for (int tk = 0; tk <= tq; tk++) {
+        long long krow = (long long)b * t + tk;
+        const float* kp = k + (krow * kv_heads + g) * hd;
+        const float* vp = v + (krow * kv_heads + g) * hd;
+        float s = 0.0f;
+        float dp = 0.0f;
+        for (int d = 0; d < hd; d++) {
+            s += qp[d] * kp[d];
+            dp += dop[d] * vp[d];
+        }
+        float p = expf(s * scale - lse_i);
+        float ds = p * (dp - dsum_i);
+        for (int d = 0; d < hd; d++) {
+            acc[d] += ds * kp[d];
+        }
+    }
+    float* dqp = dq + (row * heads + h) * hd;
+    for (int d = 0; d < hd; d++) {
+        dqp[d] = acc[d] * scale;
+    }
+}
+
+// dk and dv, one thread for each (batch, key/value head, key): the queries from the key on, of
+// every query head that shares the key/value head, add to the gradient. There are no atomics,
+// so the order of the additions is the same every time.
+extern "C" __global__ void attn_bwd_dkv(const float* q, const float* k, const float* v,
+                                        const float* dout, const float* lse, const float* dsum,
+                                        float* dk, float* dv, int batch, int t, int heads,
+                                        int kv_heads, int hd) {
+    long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (long long)batch * kv_heads * t) {
+        return;
+    }
+    int tk = (int)(i % t);
+    long long rest = i / t;
+    int g = (int)(rest % kv_heads);
+    int b = (int)(rest / kv_heads);
+    int groups = heads / kv_heads;
+    long long krow = (long long)b * t + tk;
+    const float* kp = k + (krow * kv_heads + g) * hd;
+    const float* vp = v + (krow * kv_heads + g) * hd;
+    float scale = 1.0f / sqrtf((float)hd);
+    float dka[MAXHD];
+    float dva[MAXHD];
+    for (int d = 0; d < hd; d++) {
+        dka[d] = 0.0f;
+        dva[d] = 0.0f;
+    }
+    for (int hh = 0; hh < groups; hh++) {
+        int h = g * groups + hh;
+        for (int tq = tk; tq < t; tq++) {
+            long long row = (long long)b * t + tq;
+            const float* qp = q + (row * heads + h) * hd;
+            const float* dop = dout + (row * heads + h) * hd;
+            float s = 0.0f;
+            float dp = 0.0f;
+            for (int d = 0; d < hd; d++) {
+                s += qp[d] * kp[d];
+                dp += dop[d] * vp[d];
+            }
+            float p = expf(s * scale - lse[row * heads + h]);
+            float ds = p * (dp - dsum[row * heads + h]);
+            for (int d = 0; d < hd; d++) {
+                dka[d] += ds * scale * qp[d];
+                dva[d] += p * dop[d];
+            }
+        }
+    }
+    float* dkp = dk + (krow * kv_heads + g) * hd;
+    float* dvp = dv + (krow * kv_heads + g) * hd;
+    for (int d = 0; d < hd; d++) {
+        dkp[d] = dka[d];
+        dvp[d] = dva[d];
+    }
+}
+
+// act = silu(gate) * up, one thread for each number; gate and up are the two products.
+extern "C" __global__ void swiglu_fwd(const float* gate, const float* up, float* act, long long n) {
+    long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        float g = gate[i];
+        act[i] = g / (1.0f + expf(-g)) * up[i];
+    }
+}
+
+// The gradients of both products from the gradient of act.
+extern "C" __global__ void swiglu_bwd(const float* gate, const float* up, const float* dact,
+                                      float* dgate, float* dup, long long n) {
+    long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        float g = gate[i];
+        float sg = 1.0f / (1.0f + expf(-g));
+        float silu = g * sg;
+        dup[i] = dact[i] * silu;
+        dgate[i] = dact[i] * up[i] * sg * (1.0f + g * (1.0f - sg));
+    }
+}
+
+// c = a + b.
+extern "C" __global__ void add(const float* a, const float* b, float* c, long long n) {
+    long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        c[i] = a[i] + b[i];
+    }
+}
+
+// a += b.
+extern "C" __global__ void add_inplace(float* a, const float* b, long long n) {
+    long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        a[i] += b[i];
+    }
+}
+
+// dst = src.
+extern "C" __global__ void copy_f(const float* src, float* dst, long long n) {
+    long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        dst[i] = src[i];
+    }
+}
+
+// a = 0.
+extern "C" __global__ void zero_f(float* a, long long n) {
+    long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        a[i] = 0.0f;
+    }
+}
+
+// The cross-entropy of each row of logits [n, v] against its target, and its gradient
+// (softmax - one-hot) / n, one thread for each row. row_loss keeps the loss of each row.
+extern "C" __global__ void ce_fwd_bwd(const float* logits, const int* targets, float* dlogits,
+                                      float* row_loss, int n, int v) {
+    int r = blockIdx.x * blockDim.x + threadIdx.x;
+    if (r < n) {
+        const float* row = logits + (long long)r * v;
+        float* drow = dlogits + (long long)r * v;
+        int target = targets[r];
+        float mx = row[0];
+        for (int j = 1; j < v; j++) {
+            mx = fmaxf(mx, row[j]);
+        }
+        float sum = 0.0f;
+        for (int j = 0; j < v; j++) {
+            sum += expf(row[j] - mx);
+        }
+        row_loss[r] = mx + logf(sum) - row[target];
+        for (int j = 0; j < v; j++) {
+            drow[j] = (expf(row[j] - mx) / sum - (j == target ? 1.0f : 0.0f)) / (float)n;
+        }
+    }
+}
+
+// out[0] = the mean of x[0..n], added up in double in index order, by one thread.
+extern "C" __global__ void mean_f(const float* x, float* out, int n) {
+    if (blockIdx.x == 0 && threadIdx.x == 0) {
+        double total = 0.0;
+        for (int i = 0; i < n; i++) {
+            total += (double)x[i];
+        }
+        out[0] = (float)(total / (double)n);
+    }
+}
+
+// acc[0] += the sum of squares of g[0..n]. Blocks of 256 threads; each thread steps through the
+// array, the block adds its threads up in double, and one atomic addition for each block.
+extern "C" __global__ void sumsq(const float* g, long long n, double* acc) {
+    __shared__ double part[256];
+    int tid = threadIdx.x;
+    long long i = (long long)blockIdx.x * 256 + tid;
+    long long stride = (long long)gridDim.x * 256;
+    double s = 0.0;
+    for (; i < n; i += stride) {
+        s += (double)g[i] * (double)g[i];
+    }
+    part[tid] = s;
+    __syncthreads();
+    for (int off = 128; off > 0; off >>= 1) {
+        if (tid < off) {
+            part[tid] += part[tid + off];
+        }
+        __syncthreads();
+    }
+    if (tid == 0) {
+        atomicAdd(acc, part[0]);
+    }
+}
+
+// out[0] = the factor that brings a gradient of norm sqrt(acc[0]) down to max_norm (1 if it is
+// not above), out[1] = the norm: what clip_global_norm does, with no trip to the host.
+extern "C" __global__ void clip_factor(const double* acc, float max_norm, float* out) {
+    if (blockIdx.x == 0 && threadIdx.x == 0) {
+        float norm = (float)sqrt(acc[0]);
+        out[1] = norm;
+        out[0] = norm > max_norm ? max_norm / (norm + 1e-6f) : 1.0f;
+    }
+}
+
+// AdamW on n numbers, as midman-optim does it: decay, first moment, second moment, step. The
+// gradient is multiplied by clip[0] first. step_size is lr / (1 - beta1^t) and bias2_sqrt is
+// sqrt(1 - beta2^t), worked out by the caller.
+extern "C" __global__ void adamw(float* x, const float* g, float* m, float* v, long long n,
+                                 const float* clip, float beta1, float beta2, float eps,
+                                 float decay, float step_size, float bias2_sqrt) {
+    long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        float grad = g[i] * clip[0];
+        float xi = x[i] * decay;
+        float mi = beta1 * m[i] + (1.0f - beta1) * grad;
+        float vi = beta2 * v[i] + (1.0f - beta2) * grad * grad;
+        xi -= step_size * mi / (sqrtf(vi) / bias2_sqrt + eps);
+        x[i] = xi;
+        m[i] = mi;
+        v[i] = vi;
+    }
+}
+"#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_entry_is_a_kernel_in_the_source_and_every_kernel_is_an_entry() {
+        for name in ENTRIES {
+            assert!(SOURCE.contains(&format!("extern \"C\" __global__ void {name}(")), "{name}");
+        }
+        assert_eq!(SOURCE.matches("__global__ void ").count(), ENTRIES.len());
+        let mut sorted = ENTRIES.to_vec();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert_eq!(sorted.len(), ENTRIES.len(), "an entry is named twice");
+    }
+
+    #[test]
+    fn a_line_of_threads_covers_every_element_rounded_up_and_never_has_no_block() {
+        assert_eq!(linear(1).grid, (1, 1, 1));
+        assert_eq!(linear(0).grid, (1, 1, 1));
+        assert_eq!(linear(256).grid.0, 1);
+        assert_eq!(linear(257).grid.0, 2);
+        assert_eq!(linear(2048 * 192).grid.0, 1536);
+        assert_eq!(linear(5).block, (256, 1, 1));
+        assert_eq!(single(), Launch { grid: (1, 1, 1), block: (1, 1, 1) });
+    }
+
+    #[test]
+    fn the_matrix_product_has_a_64_by_64_tile_for_each_block_with_columns_first() {
+        assert_eq!(matmul(2048, 192).grid, (3, 32, 1));
+        assert_eq!(matmul(64, 64).grid, (1, 1, 1));
+        assert_eq!(matmul(65, 64).grid, (1, 2, 1));
+        assert_eq!(matmul(64, 65).grid, (2, 1, 1));
+        assert_eq!(matmul(1, 1).grid, (1, 1, 1));
+        assert_eq!(matmul(5, 5).block, (16, 16, 1));
+        assert!(SOURCE.contains("int tid = ty * 16 + tx;"));
+    }
+
+    #[test]
+    fn the_sum_of_squares_uses_blocks_of_the_size_the_kernel_assumes_and_caps_the_grid() {
+        assert_eq!(sum_of_squares(10).grid, (1, 1, 1));
+        assert_eq!(sum_of_squares(2048).grid, (1, 1, 1));
+        assert_eq!(sum_of_squares(2049).grid, (2, 1, 1));
+        assert_eq!(sum_of_squares(100_000_000).grid, (1024, 1, 1));
+        assert_eq!(sum_of_squares(5).block.0, BLOCK);
+        assert!(SOURCE.contains("__shared__ double part[256];"));
+        assert_eq!(BLOCK, 256);
+    }
+
+    #[test]
+    fn the_optimiser_scalars_are_the_ones_the_cpu_optimiser_uses() {
+        // Step 1 with the usual betas: bias1 = 1 - 0.9 = 0.1 and bias2 = 1 - 0.95.
+        let (step_size, bias2_sqrt) = adamw_scalars(0.9, 0.95, 0.001, 1);
+        assert!((step_size - 0.001 / 0.1).abs() < 1e-7, "{step_size}");
+        assert!((bias2_sqrt - 0.05f32.sqrt()).abs() < 1e-7, "{bias2_sqrt}");
+        // Later steps: the bias terms go to 1 and the step size to lr.
+        let (late, late2) = adamw_scalars(0.9, 0.95, 0.001, 1000);
+        assert!((late - 0.001).abs() < 1e-8 && (late2 - 1.0).abs() < 1e-6);
+        let (s3, b3) = adamw_scalars(0.9, 0.99, 0.1, 3);
+        assert!((s3 - 0.1 / (1.0 - 0.9f32.powi(3))).abs() < 1e-6);
+        assert!((b3 - (1.0 - 0.99f32.powi(3)).sqrt()).abs() < 1e-6);
+    }
+
+    #[test]
+    fn only_matrices_and_embeddings_are_decayed() {
+        assert!((decay_factor(0.1, 0.1, 2) - 0.99).abs() < 1e-7);
+        assert!((decay_factor(0.1, 0.1, 3) - 0.99).abs() < 1e-7);
+        assert_eq!(decay_factor(0.1, 0.1, 1), 1.0);
+        assert_eq!(decay_factor(0.1, 0.1, 0), 1.0);
+        assert_eq!(decay_factor(0.0, 0.1, 2), 1.0);
+    }
+
+    #[test]
+    fn the_largest_head_the_kernels_hold_matches_their_array_size() {
+        assert!(SOURCE.contains(&format!("#define MAXHD {MAX_HEAD}")));
+    }
+}
