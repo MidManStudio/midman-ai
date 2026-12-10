@@ -252,21 +252,21 @@ pub trait Device {
     /// # Errors
     ///
     /// Returns an error if the length differs or the copy fails.
-    fn upload_f32(&mut self, buffer: &Self::Buffer, data: &[f32]) -> Result<()>;
+    fn upload_f32(&mut self, buffer: &mut Self::Buffer, data: &[f32]) -> Result<()>;
 
     /// Copies `data` into a buffer of `i32` of the same length.
     ///
     /// # Errors
     ///
     /// Returns an error if the length differs or the copy fails.
-    fn upload_i32(&mut self, buffer: &Self::Buffer, data: &[i32]) -> Result<()>;
+    fn upload_i32(&mut self, buffer: &mut Self::Buffer, data: &[i32]) -> Result<()>;
 
     /// Copies `data` into a buffer of `f64` of the same length.
     ///
     /// # Errors
     ///
     /// Returns an error if the length differs or the copy fails.
-    fn upload_f64(&mut self, buffer: &Self::Buffer, data: &[f64]) -> Result<()>;
+    fn upload_f64(&mut self, buffer: &mut Self::Buffer, data: &[f64]) -> Result<()>;
 
     /// Copies a buffer of `f32` into `out`, which has its length, after the launches before it.
     ///

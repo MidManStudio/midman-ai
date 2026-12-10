@@ -157,8 +157,27 @@ class ScriptTests(unittest.TestCase):
         joined = "\n".join(commands)
         order = [joined.index(w) for w in ("nvidia-smi", "rustup", "git clone --depth 1 https://github.com/a/b", "git fetch --depth 1 origin abc123", "cargo build --release --locked -p midman-gpu --features cuda", "midman-gpu probe --json --min-ms 50")]
         self.assertEqual(order, sorted(order))
-        self.assertIn("/probe.json", commands[-1])
-        self.assertTrue(commands[-1].startswith("cd repo && ./target/release/midman-gpu probe"))
+        self.assertIn("/probe.json", commands[-2])
+        self.assertTrue(commands[-2].startswith("cd repo && ./target/release/midman-gpu probe"))
+        # The training step runs after the probe, with its own arguments and its own file.
+        self.assertTrue(commands[-1].startswith("cd repo && ./target/release/midman-gpu step --json --preset mini --batch 8 --seq 256 --steps 20"), commands[-1])
+        self.assertTrue(commands[-1].endswith("/step.json"))
+        self.assertEqual(status["step_exit"], 0)
+
+    def test_the_step_arguments_are_the_ones_given_and_the_step_runs_whatever_the_probe_said(self):
+        script = kaggle_gpu.kernel_script("https://github.com/a/b", "abc123", "", "--preset small --steps 5")
+        ast.parse(script)
+        self.assertIn('STEP_ARGS = "--preset small --steps 5"', script)
+        with tempfile.TemporaryDirectory() as out:
+            commands = run_script(script, {"probe --json": 1}, out)
+            status = read_json(os.path.join(out, "status.json"))
+        self.assertTrue(commands[-1].startswith("cd repo && ./target/release/midman-gpu step --json --preset small --steps 5"), commands[-1])
+        self.assertEqual((status["ok"], status["probe_exit"], status["step_exit"]), (False, 1, 0))
+        with tempfile.TemporaryDirectory() as out:
+            run_script(script, {"step --json": 1}, out)
+            status = read_json(os.path.join(out, "status.json"))
+        self.assertEqual((status["ok"], status["probe_exit"], status["step_exit"]), (False, 0, 1))
+        self.assertEqual(kaggle_gpu.DEFAULT_STEP_ARGS, "--preset mini --batch 8 --seq 256 --steps 20")
 
     def test_a_failed_step_stops_the_steps_after_it_but_still_writes_status(self):
         script = kaggle_gpu.kernel_script("https://github.com/a/b", "abc123")
@@ -169,6 +188,8 @@ class ScriptTests(unittest.TestCase):
         self.assertIsNone(status["probe_exit"])
         self.assertIn("stopped at build", status["notes"])
         self.assertFalse(any("probe --json" in c for c in commands))
+        self.assertFalse(any("step --json" in c for c in commands))
+        self.assertIsNone(status["step_exit"])
 
     def test_a_probe_that_exits_nonzero_is_not_ok_and_a_crash_is_written_down(self):
         script = kaggle_gpu.kernel_script("https://github.com/a/b", "abc123")
@@ -191,11 +212,20 @@ class ScriptTests(unittest.TestCase):
             self.assertEqual(meta["id"], "someone/midman-gpu-probe")
             self.assertEqual(meta["accelerator"], "NvidiaTeslaT4", "the default card is named")
             with open(os.path.join(d, "script.py")) as f:
-                ast.parse(f.read())
-            for bad in (["--ref", "a b"], ["--ref", "a;b"], ["--repo", "x$(id)"], ["--args", "--shapes x;rm"]):
+                text = f.read()
+                ast.parse(text)
+            self.assertIn('STEP_ARGS = "--preset mini --batch 8 --seq 256 --steps 20"', text)
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(kaggle_gpu.main(argv + ["--step-args", "--preset tiny --steps 3"]), 0)
+            with open(os.path.join(d, "script.py")) as f:
+                self.assertIn('STEP_ARGS = "--preset tiny --steps 3"', f.read())
+            for bad in (["--ref", "a b"], ["--ref", "a;b"], ["--repo", "x$(id)"], ["--args", "--shapes x;rm"], ["--step-args", "--steps 3;rm"]):
                 full = [a for a in argv]
-                i = full.index(bad[0])
-                full[i + 1] = bad[1]
+                if bad[0] in full:
+                    i = full.index(bad[0])
+                    full[i + 1] = bad[1]
+                else:
+                    full += bad
                 with self.assertRaises(SystemExit) as raised, redirect_stdout(io.StringIO()), open(os.devnull, "w") as quiet:
                     old, sys.stderr = sys.stderr, quiet
                     try:
@@ -248,17 +278,34 @@ class SummaryTests(unittest.TestCase):
         "best": [{"shape": "mini_up", "kernel": "regtile", "gflops": 1500.0, "cpu_gflops": 20.0, "speedup": 75.0}],
     }
 
-    def write(self, d, status, probe):
+    STEP = {
+        "schema": 1, "command": "step", "ok": True, "device": "Tesla T4",
+        "model": {"preset": "mini", "parameters": 3443136, "vocab": 4096, "layers": 6, "d_model": 192, "heads": 6, "kv_heads": 6},
+        "batch": {"sequences": 8, "tokens_each": 256, "tokens": 2048},
+        "check": {
+            "loss_cpu": 8.3, "loss_gpu": 8.3001, "loss_step": 8.3002, "loss_difference": 1e-5,
+            "norm_cpu": 2.0, "norm_gpu": 2.0005, "norm_difference": 8e-5,
+            "worst_gradient": "blocks.0.attn.q_proj.weight", "worst_gradient_difference": 5e-4,
+            "losses_agree": True, "norms_agree": True, "gradients_agree": True, "trains": True,
+        },
+        "timing": {"steps": 20, "seconds": 1.5, "ms_per_step": 75.0, "tokens_per_second": 27306.7, "gflops_estimate": 564.2, "first_loss": 8.3, "last_loss": 2.1},
+    }
+    GOOD_STATUS = {"stage": "done", "ok": True, "probe_exit": 0, "step_exit": 0, "notes": []}
+
+    def write(self, d, status, probe, step=None):
         if status is not None:
             with open(os.path.join(d, "status.json"), "w") as f:
                 json.dump(status, f)
         if probe is not None:
             with open(os.path.join(d, "probe.json"), "w") as f:
                 f.write(json.dumps(probe) + "\n")
+        if step is not None:
+            with open(os.path.join(d, "step.json"), "w") as f:
+                f.write(json.dumps(step) + "\n")
 
-    def summary(self, status, probe):
+    def summary(self, status, probe, step=None):
         with tempfile.TemporaryDirectory() as d:
-            self.write(d, status, probe)
+            self.write(d, status, probe, step)
             out = io.StringIO()
             with redirect_stdout(out):
                 code = kaggle_gpu.summarize(types.SimpleNamespace(out=d))
@@ -270,6 +317,67 @@ class SummaryTests(unittest.TestCase):
         self.assertIn("Device: **Tesla T4** (compute capability 7.5)", text)
         self.assertIn("| mini_up | regtile | 1500 | 20.0 | 75x |", text)
         self.assertIn("| mini_up | naive | 0.500 | 400 | 1.0e-06 |", text)
+
+    def test_the_training_step_is_reported_with_its_checks_its_timing_and_its_verdict(self):
+        code, text = self.summary(self.GOOD_STATUS, self.PROBE, self.STEP)
+        self.assertEqual(code, 0, text)
+        for want in (
+            "probe exit code: `0`; training step exit code: `0`",
+            "## Training step on the card",
+            "**mini**, 3443136 parameters (vocabulary 4096, 6 layers, width 192, 6 heads, 6 key/value heads); batch 8 x 256 = 2048 tokens.",
+            "| loss before the step | 8.30000 | 8.30010 | 1.0e-05 | yes |",
+            "| gradient norm | 2.00000 | 2.00050 | 8.0e-05 | yes |",
+            "| worst gradient (blocks.0.attn.q_proj.weight) | | | 5.0e-04 | yes |",
+            "Timing: 20 steps in 1.500 s: **75.0 ms a step, 27307 tokens/s, about 564 GFLOP/s**",
+            "Loss on the same batch every step: 8.3000 -> 2.1000.",
+            "Result: **right**.",
+        ):
+            self.assertIn(want, text)
+        self.assertNotIn("DID NOT FALL", text)
+        self.assertNotIn("| NO |", text)
+        # The probe's tables are still there, before the step's.
+        self.assertLess(text.index("| mini_up | regtile"), text.index("## Training step"))
+
+    def test_a_wrong_step_an_error_or_a_missing_result_are_said_and_give_exit_1(self):
+        wrong = json.loads(json.dumps(self.STEP))
+        wrong["ok"] = False
+        wrong["check"].update({"gradients_agree": False, "worst_gradient_difference": 0.5, "trains": False})
+        code, text = self.summary(dict(self.GOOD_STATUS, ok=False, step_exit=1), self.PROBE, wrong)
+        self.assertEqual(code, 1)
+        self.assertIn("Result: **WRONG**.", text)
+        self.assertIn("(DID NOT FALL)", text)
+        self.assertIn("| 5.0e-01 | NO |", text)
+        error = {"schema": 1, "command": "step", "ok": False, "error": {"kind": "environment", "message": "NVRTC refused the training kernels"}}
+        code, text = self.summary(dict(self.GOOD_STATUS, ok=False, step_exit=3), self.PROBE, error)
+        self.assertEqual(code, 1)
+        self.assertIn("The step gave an error: `NVRTC refused the training kernels`.", text)
+        code, text = self.summary(dict(self.GOOD_STATUS, ok=False, step_exit=101), self.PROBE, None)
+        self.assertEqual(code, 1)
+        self.assertIn("There is no step result (exit code `101`", text)
+
+    def test_the_step_file_decides_even_when_the_status_says_everything_went_well(self):
+        # The status is the kernel's own account (exit codes); the step's file is what it found.
+        # A step that exited 0 but wrote a wrong verdict, an error, or nothing is not a good run.
+        wrong = dict(self.STEP, ok=False)
+        code, text = self.summary(self.GOOD_STATUS, self.PROBE, wrong)
+        self.assertEqual(code, 1, text)
+        self.assertIn("Result: **WRONG**.", text)
+        error = {"schema": 1, "command": "step", "ok": False, "error": {"kind": "failed", "message": "boom"}}
+        code, text = self.summary(self.GOOD_STATUS, self.PROBE, error)
+        self.assertEqual(code, 1, text)
+        self.assertIn("`boom`", text)
+        code, text = self.summary(self.GOOD_STATUS, self.PROBE, None)
+        self.assertEqual(code, 1, text)
+        self.assertIn("There is no step result", text)
+
+    def test_a_run_that_never_reached_the_step_has_no_step_section_and_is_not_blamed_for_it(self):
+        old = {"stage": "done", "ok": True, "probe_exit": 0, "notes": []}
+        code, text = self.summary(old, self.PROBE)
+        self.assertEqual(code, 0)
+        self.assertNotIn("Training step on the card", text)
+        # The probe being right is not enough when the step was run and was wrong.
+        code, _ = self.summary(dict(self.GOOD_STATUS, ok=False, step_exit=1), self.PROBE, dict(self.STEP, ok=False))
+        self.assertEqual(code, 1)
 
     def test_a_wrong_kernel_a_failed_probe_or_missing_files_give_exit_1(self):
         wrong = json.loads(json.dumps(self.PROBE))

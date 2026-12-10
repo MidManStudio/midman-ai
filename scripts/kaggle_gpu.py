@@ -37,6 +37,10 @@ DEFAULT_ACCELERATOR = "NvidiaTeslaT4"
 # Refused with a reason: the card Kaggle gives when none is named.
 UNUSABLE_ACCELERATORS = ("NvidiaTeslaP100",)
 
+# What the kernel runs after the probe: the whole training step on the card, compared with the
+# CPU model and timed (`midman-gpu step`), at the size of the Mini model's usual batch.
+DEFAULT_STEP_ARGS = "--preset mini --batch 8 --seq 256 --steps 20"
+
 # The states `kaggle kernels status` reports in which the kernel is done.
 FINISHED = ("COMPLETE", "ERROR", "CANCEL_ACKNOWLEDGED", "CANCEL_REQUESTED")
 
@@ -70,8 +74,9 @@ import glob, json, os, subprocess, sys, time
 REPO = %(repo)s
 REF = %(ref)s
 PROBE_ARGS = %(args)s
+STEP_ARGS = %(step_args)s
 OUT = os.environ.get("MIDMAN_OUT", "/kaggle/working")
-status = {"stage": "start", "ok": False, "probe_exit": None, "notes": []}
+status = {"stage": "start", "ok": False, "probe_exit": None, "step_exit": None, "notes": []}
 
 
 def save():
@@ -131,7 +136,10 @@ try:
     if failed is None:
         code = sh("cd repo && ./target/release/midman-gpu probe --json " + PROBE_ARGS + " > " + OUT + "/probe.json", "probe")
         status["probe_exit"] = code
-        status["ok"] = code == 0
+        # The training step runs whether or not the probe was right: what each says is its own.
+        step_code = sh("cd repo && ./target/release/midman-gpu step --json " + STEP_ARGS + " > " + OUT + "/step.json", "step")
+        status["step_exit"] = step_code
+        status["ok"] = code == 0 and step_code == 0
     else:
         status["notes"].append("stopped at " + failed)
 except Exception as e:
@@ -142,9 +150,10 @@ print(json.dumps(status), flush=True)
 '''
 
 
-def kernel_script(repo, ref, args=""):
-    """The Python script that runs on Kaggle for this repository, commit and probe arguments."""
-    return SCRIPT % {"repo": json.dumps(repo), "ref": json.dumps(ref), "args": json.dumps(args)}
+def kernel_script(repo, ref, args="", step_args=DEFAULT_STEP_ARGS):
+    """The Python script that runs on Kaggle for this repository, commit, probe arguments and
+    training-step arguments."""
+    return SCRIPT % {"repo": json.dumps(repo), "ref": json.dumps(ref), "args": json.dumps(args), "step_args": json.dumps(step_args)}
 
 
 def parse_status(text):
@@ -158,7 +167,7 @@ def prepare(args):
     with open(os.path.join(args.dir, "kernel-metadata.json"), "w") as f:
         json.dump(kernel_metadata(args.username, args.slug, args.title, args.accelerator), f, indent=1)
     with open(os.path.join(args.dir, "script.py"), "w") as f:
-        f.write(kernel_script(args.repo, args.ref, args.args))
+        f.write(kernel_script(args.repo, args.ref, args.args, args.step_args))
     print("prepared %s/%s in %s" % (args.username, args.slug, args.dir))
     return 0
 
@@ -188,6 +197,38 @@ def wait(args, status=kaggle_status, sleep=time.sleep, clock=time.monotonic):
         sleep(args.poll_seconds)
 
 
+def summarize_step(out_dir, status):
+    """The lines about the training step and whether it was right. A run that did not get as far
+    as the step (a build that failed) has none, and is not blamed for it."""
+    if status.get("step_exit") is None:
+        return [], True
+    lines = ["", "## Training step on the card", ""]
+    try:
+        with open(os.path.join(out_dir, "step.json")) as f:
+            step = json.loads(f.read().strip().splitlines()[-1])
+    except (OSError, ValueError, IndexError):
+        lines.append("There is no step result (exit code `%s`; read the kernel log)." % status.get("step_exit"))
+        return lines, False
+    if "error" in step:
+        lines.append("The step gave an error: `%s`." % step["error"].get("message"))
+        return lines, False
+    model, batch, check, timing = step.get("model", {}), step.get("batch", {}), step.get("check", {}), step.get("timing", {})
+    lines.append("**%s**, %s parameters (vocabulary %s, %s layers, width %s, %s heads, %s key/value heads); batch %s x %s = %s tokens." % (
+        model.get("preset"), model.get("parameters"), model.get("vocab"), model.get("layers"), model.get("d_model"),
+        model.get("heads"), model.get("kv_heads"), batch.get("sequences"), batch.get("tokens_each"), batch.get("tokens")))
+    lines += ["", "Against the CPU model, on the first batch:", "", "| what | CPU | card | difference | agrees |", "|---|---|---|---|---|"]
+    lines.append("| loss before the step | %.5f | %.5f | %.1e | %s |" % (check.get("loss_cpu", 0), check.get("loss_gpu", 0), check.get("loss_difference", 0), "yes" if check.get("losses_agree") else "NO"))
+    lines.append("| gradient norm | %.5f | %.5f | %.1e | %s |" % (check.get("norm_cpu", 0), check.get("norm_gpu", 0), check.get("norm_difference", 0), "yes" if check.get("norms_agree") else "NO"))
+    lines.append("| worst gradient (%s) | | | %.1e | %s |" % (check.get("worst_gradient"), check.get("worst_gradient_difference", 0), "yes" if check.get("gradients_agree") else "NO"))
+    lines += ["", "Timing: %s steps in %.3f s: **%.1f ms a step, %.0f tokens/s, about %.0f GFLOP/s** (an estimate: six times the parameters times the tokens; the attention's own products are not counted)." % (
+        timing.get("steps"), timing.get("seconds", 0), timing.get("ms_per_step", 0), timing.get("tokens_per_second", 0), timing.get("gflops_estimate", 0))]
+    lines.append("")
+    lines.append("Loss on the same batch every step: %.4f -> %.4f%s." % (timing.get("first_loss", 0), timing.get("last_loss", 0), "" if check.get("trains") else " (DID NOT FALL)"))
+    lines.append("")
+    lines.append("Result: **%s**." % ("right" if step.get("ok") else "WRONG"))
+    return lines, bool(step.get("ok"))
+
+
 def summarize(args):
     """A Markdown report of the downloaded output; the exit code says whether the probe is good."""
     lines = ["## midman-ai GPU probe", ""]
@@ -197,7 +238,7 @@ def summarize(args):
     except (OSError, ValueError):
         print("\n".join(lines + ["No status.json came back: the kernel did not run the script.", ""]))
         return 1
-    lines.append("Stage reached: `%s`; probe exit code: `%s`." % (status.get("stage"), status.get("probe_exit")))
+    lines.append("Stage reached: `%s`; probe exit code: `%s`; training step exit code: `%s`." % (status.get("stage"), status.get("probe_exit"), status.get("step_exit")))
     for note in status.get("notes", []):
         lines.append("- " + str(note))
     lines.append("")
@@ -227,8 +268,9 @@ def summarize(args):
         lines.append("| %s | %s | %.3f | %.0f | %.1e%s |" % (
             row["shape"], row["kernel"], row["ms"], row["gflops"], row["error"],
             "" if row.get("correct", True) else " WRONG"))
-    print("\n".join(lines))
-    return 0 if probe.get("ok") and status.get("ok") else 1
+    step_lines, step_ok = summarize_step(args.out, status)
+    print("\n".join(lines + step_lines))
+    return 0 if probe.get("ok") and step_ok and status.get("ok") else 1
 
 
 def main(argv=None):
@@ -242,6 +284,7 @@ def main(argv=None):
     p.add_argument("--repo", required=True)
     p.add_argument("--ref", required=True)
     p.add_argument("--args", default="")
+    p.add_argument("--step-args", default=DEFAULT_STEP_ARGS)
     p.add_argument("--accelerator", default=DEFAULT_ACCELERATOR)
     p = sub.add_parser("wait")
     p.add_argument("--kernel", required=True)
@@ -256,6 +299,8 @@ def main(argv=None):
                 parser.error("--%s has characters a shell command should not get: %r" % (name, value))
         if not re.fullmatch(r"[A-Za-z0-9_ ,.=-]*", args.args):
             parser.error("--args has characters a shell command should not get: %r" % args.args)
+        if not re.fullmatch(r"[A-Za-z0-9_ ,.=-]*", args.step_args):
+            parser.error("--step-args has characters a shell command should not get: %r" % args.step_args)
         if args.accelerator in UNUSABLE_ACCELERATORS:
             parser.error("--accelerator %s is the GPU Kaggle gives when none is named, and its documentation says it is not usable with the default image: use NvidiaTeslaT4" % args.accelerator)
         if not re.fullmatch(r"Nvidia[A-Za-z0-9]+", args.accelerator):

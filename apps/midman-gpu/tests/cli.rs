@@ -24,9 +24,23 @@ fn help_and_version_are_text_or_one_line_of_json() {
     let (code, out, err) = gpu(&["help"]);
     assert_eq!((code, err.as_str()), (0, ""));
     assert!(out.starts_with("midman-gpu: what is a free GPU worth to MidMan?"), "{out}");
-    for needle in
-        ["probe", "--shapes", "--min-ms", "--skip-cpu", "mini_up", "square_4096", "Exit codes"]
-    {
+    for needle in [
+        "probe",
+        "--shapes",
+        "--min-ms",
+        "--skip-cpu",
+        "mini_up",
+        "square_4096",
+        "Exit codes",
+        "step flags:",
+        "--preset NAME",
+        "--batch N",
+        "--seq N",
+        "--steps N",
+        "--lr X",
+        "--vocab N",
+        "--seed N",
+    ] {
         assert!(out.contains(needle), "{needle}");
     }
     assert_eq!(gpu(&[]).1, out);
@@ -39,7 +53,10 @@ fn help_and_version_are_text_or_one_line_of_json() {
     assert_eq!(report.get("schema").and_then(Value::as_i64), Some(1));
     assert_eq!(report.get("command").and_then(Value::as_str), Some("help"));
     assert_eq!(report.get("ok").and_then(Value::as_bool), Some(true));
-    assert_eq!(report.get("commands").and_then(Value::as_array).unwrap().len(), 3);
+    let commands = report.get("commands").and_then(Value::as_array).unwrap();
+    let names: Vec<&str> =
+        commands.iter().filter_map(|c| c.get("name").and_then(Value::as_str)).collect();
+    assert_eq!(names, ["probe", "step", "help", "version"]);
 
     let (code, out, _) = gpu(&["version"]);
     assert_eq!((code, out.as_str()), (0, "midman-gpu 0.0.1\n"));
@@ -49,7 +66,7 @@ fn help_and_version_are_text_or_one_line_of_json() {
 
 #[test]
 fn each_mistake_is_refused_with_exit_code_2_and_a_message() {
-    let cases: [(&[&str], &str); 7] = [
+    let cases: [(&[&str], &str); 17] = [
         (&["frobnicate"], "unknown command `frobnicate`"),
         (&["probe", "stray"], "unexpected argument `stray`"),
         (&["probe", "--bogus"], "`probe` does not take --bogus"),
@@ -57,6 +74,16 @@ fn each_mistake_is_refused_with_exit_code_2_and_a_message() {
         (&["probe", "--min-ms", "0"], "--min-ms is 0, not from 1 to 60000"),
         (&["probe", "--min-ms", "70000"], "--min-ms is 70000"),
         (&["probe", "--shapes", "mini_up,nothing"], "`nothing`"),
+        (&["step", "--shapes", "mini_up"], "`step` does not take --shapes"),
+        (&["probe", "--steps", "3"], "`probe` does not take --steps"),
+        (&["step", "--preset", "huge"], "--preset is `huge`"),
+        (&["step", "--preset", "base"], "too big for the check"),
+        (&["step", "--batch", "0"], "at least 1"),
+        (&["step", "--steps", "x"], "--steps is `x`, not a number"),
+        (&["step", "--lr", "0"], "learning rate"),
+        (&["step", "--seq", "-4"], "--seq is `-4`"),
+        (&["step", "stray"], "unexpected argument `stray`"),
+        (&["step", "--seed"], "--seed needs a value"),
     ];
     for (args, message) in cases {
         let (code, out, err) = gpu(args);
@@ -84,6 +111,28 @@ fn the_limits_of_min_ms_are_inclusive() {
     }
     for value in ["0.5", "60001"] {
         assert_eq!(gpu(&["probe", "--min-ms", value]).0, 2, "--min-ms {value}");
+    }
+}
+
+#[cfg(not(feature = "cuda"))]
+#[test]
+fn a_build_without_cuda_says_so_for_step_too_after_checking_the_flags() {
+    // Good flags: the environment is what is wrong.
+    let (code, out, err) = gpu(&["step", "--preset", "smoke", "--steps", "1"]);
+    assert_eq!((code, out.as_str()), (3, ""));
+    assert!(err.contains("built without the cuda feature"), "{err}");
+    // Bad flags are still a usage error, whether or not there is a card.
+    assert_eq!(gpu(&["step", "--batch", "0"]).0, 2);
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+fn step_without_a_card_gives_exit_code_3_and_with_one_runs_and_says_right_or_wrong() {
+    let (code, out, err) =
+        gpu(&["step", "--preset", "smoke", "--batch", "2", "--seq", "8", "--steps", "2"]);
+    assert!(code == 3 || code == 0 || code == 1, "exit {code}: {err}");
+    if code == 0 {
+        assert!(out.contains("result: right"), "{out}");
     }
 }
 

@@ -454,13 +454,13 @@ impl<D: Device> Trainer<D> {
                     w.data.len()
                 )));
             }
-            let (wb, gb, mb, vb) = (
+            let (mut wb, gb, mb, vb) = (
                 dev.alloc_f32(len)?,
                 dev.alloc_f32(len)?,
                 dev.alloc_f32(len)?,
                 dev.alloc_f32(len)?,
             );
-            dev.upload_f32(&wb, w.data)?;
+            dev.upload_f32(&mut wb, w.data)?;
             params.push(Param {
                 name: name.clone(),
                 shape: shape.clone(),
@@ -541,9 +541,9 @@ impl<D: Device> Trainer<D> {
         let (ids, targets) = (dev.alloc_i32(s.n)?, dev.alloc_i32(s.n)?);
         let rope = RotaryTables::new(s.hd, config.max_seq_len, config.rope_theta)?;
         let used = s.seq * (s.hd / 2);
-        let (cos, sin) = (dev.alloc_f32(used)?, dev.alloc_f32(used)?);
-        dev.upload_f32(&cos, &rope.cos().data()[..used])?;
-        dev.upload_f32(&sin, &rope.sin().data()[..used])?;
+        let (mut cos, mut sin) = (dev.alloc_f32(used)?, dev.alloc_f32(used)?);
+        dev.upload_f32(&mut cos, &rope.cos().data()[..used])?;
+        dev.upload_f32(&mut sin, &rope.sin().data()[..used])?;
         Ok(Trainer {
             dev,
             config: config.clone(),
@@ -638,6 +638,23 @@ impl<D: Device> Trainer<D> {
         Ok(all)
     }
 
+    /// The gradient of every parameter from the last step, before clipping, copied back to the
+    /// host, in the model's order. It is whatever the last `step` left there: `loss` does not
+    /// touch it, and before the first step it is zero.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the device fails.
+    pub fn gradients(&mut self) -> Result<NamedWeights> {
+        let mut all = Vec::with_capacity(self.params.len());
+        for p in &self.params {
+            let mut data = vec![0.0; p.len()];
+            self.dev.download_f32(&p.g, &mut data)?;
+            all.push((p.name.clone(), p.shape.clone(), data));
+        }
+        Ok(all)
+    }
+
     /// The optimiser's two moments of every parameter, copied back to the host, in the model's
     /// order: the name, the first moment and the second.
     ///
@@ -683,8 +700,8 @@ impl<D: Device> Trainer<D> {
                 .collect()
         };
         let (ids, targets) = (convert(inputs)?, convert(targets)?);
-        self.dev.upload_i32(&self.ids, &ids)?;
-        self.dev.upload_i32(&self.targets, &targets)
+        self.dev.upload_i32(&mut self.ids, &ids)?;
+        self.dev.upload_i32(&mut self.targets, &targets)
     }
 
     /// The forward pass, up to the logits, keeping what the backward pass reads.
@@ -942,7 +959,7 @@ impl<D: Device> Trainer<D> {
     /// copied to the host. The factor stays where AdamW reads it.
     fn clip(&mut self) -> Result<f32> {
         let Trainer { dev, params, scratch, hyper, .. } = self;
-        dev.upload_f64(&scratch.acc, &[0.0])?;
+        dev.upload_f64(&mut scratch.acc, &[0.0])?;
         for p in params.iter() {
             dev.launch(
                 Kernel::Sumsq,

@@ -70,6 +70,30 @@ pub fn decay_factor(lr: f32, weight_decay: f32, axes: usize) -> f32 {
     }
 }
 
+/// The NVRTC target for a card of this compute capability: the kernels use `atomicAdd` on
+/// doubles, which cards from 6.0 on have, so older ones are refused with a reason. A capability
+/// that is not listed gets the nearest one below it (PTX runs on later cards).
+///
+/// # Errors
+///
+/// A message when the card is older than 6.0.
+pub fn nvrtc_arch(major: i32, minor: i32) -> std::result::Result<&'static str, String> {
+    match (major, minor) {
+        (m, n) if m < 6 => Err(format!(
+            "the card has compute capability {m}.{n}; the training kernels need 6.0 or newer (atomicAdd on doubles)"
+        )),
+        (6, _) => Ok("compute_60"),
+        (7, 2) => Ok("compute_72"),
+        (7, 5) => Ok("compute_75"),
+        (7, _) => Ok("compute_70"),
+        (8, 6) => Ok("compute_86"),
+        (8, 7) => Ok("compute_87"),
+        (8, 9) => Ok("compute_89"),
+        (8, _) => Ok("compute_80"),
+        _ => Ok("compute_90"),
+    }
+}
+
 /// The name of every kernel in [`SOURCE`], in the order they are written.
 pub const ENTRIES: [&str; 23] = [
     "matmul",
@@ -679,6 +703,37 @@ mod tests {
         assert_eq!(decay_factor(0.1, 0.1, 1), 1.0);
         assert_eq!(decay_factor(0.1, 0.1, 0), 1.0);
         assert_eq!(decay_factor(0.0, 0.1, 2), 1.0);
+    }
+
+    #[test]
+    fn the_nvrtc_target_follows_the_cards_capability_and_refuses_cards_without_double_atomics() {
+        let table = [
+            ((6, 0), "compute_60"),
+            ((6, 1), "compute_60"),
+            ((7, 0), "compute_70"),
+            ((7, 2), "compute_72"),
+            ((7, 5), "compute_75"),
+            ((8, 0), "compute_80"),
+            ((8, 6), "compute_86"),
+            ((8, 7), "compute_87"),
+            ((8, 9), "compute_89"),
+            ((9, 0), "compute_90"),
+            ((10, 0), "compute_90"),
+            ((12, 0), "compute_90"),
+            // Not listed: the nearest one below.
+            ((7, 1), "compute_70"),
+            ((8, 3), "compute_80"),
+        ];
+        for ((major, minor), want) in table {
+            assert_eq!(nvrtc_arch(major, minor).unwrap(), want, "{major}.{minor}");
+        }
+        for (major, minor) in [(5, 2), (3, 7), (0, 0)] {
+            let error = nvrtc_arch(major, minor).unwrap_err();
+            assert!(
+                error.contains(&format!("{major}.{minor}")) && error.contains("6.0 or newer"),
+                "{error}"
+            );
+        }
     }
 
     #[test]

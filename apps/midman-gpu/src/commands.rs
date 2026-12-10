@@ -2,13 +2,15 @@
 // NOTICE: Full documentation, design decisions, and fix history for this file
 // live in docs/midman-gpu.md, section "commands.rs"
 // ============================================================================
-//! The command line: `probe`, `help`, `version`, parsed by hand like the other programs
+//! The command line: `probe`, `step`, `help`, `version`, parsed by hand like the other programs
 //! (`docs/mid-cli.md` of mid-engine): `--json` gives one JSON document on one line with
 //! `schema`, `command` and `ok`; exit codes are 0 done, 1 the thing asked failed (a kernel gave
 //! a wrong answer), 2 usage, 3 environment (no CUDA, no card).
 
+use crate::check::Spec;
 use crate::kernels::KERNELS;
 use crate::probe::{Shape, SHAPES};
+use midman_model_config::Preset;
 use midman_tools::json::{to_json, Value};
 use std::io::Write;
 
@@ -49,6 +51,7 @@ enum Command {
     Help,
     Version,
     Probe,
+    Step,
 }
 
 impl Command {
@@ -57,6 +60,7 @@ impl Command {
             Command::Help => "help",
             Command::Version => "version",
             Command::Probe => "probe",
+            Command::Step => "step",
         }
     }
 }
@@ -67,6 +71,13 @@ struct Flags {
     skip_cpu: bool,
     min_ms: Option<f64>,
     shapes: Option<String>,
+    preset: Option<String>,
+    vocab: Option<usize>,
+    batch: Option<usize>,
+    seq: Option<usize>,
+    steps: Option<usize>,
+    seed: Option<u64>,
+    lr: Option<f32>,
 }
 
 fn parse(args: &[String]) -> Result<(Command, Flags), GpuError> {
@@ -77,6 +88,7 @@ fn parse(args: &[String]) -> Result<(Command, Flags), GpuError> {
         "help" | "--help" | "-h" => Command::Help,
         "version" | "--version" => Command::Version,
         "probe" => Command::Probe,
+        "step" => Command::Step,
         other => {
             return Err(GpuError::usage(format!(
                 "unknown command `{other}`; try `midman-gpu help`"
@@ -85,6 +97,7 @@ fn parse(args: &[String]) -> Result<(Command, Flags), GpuError> {
     };
     let allowed: &[&str] = match command {
         Command::Probe => &["json", "skip-cpu", "min-ms", "shapes"],
+        Command::Step => &["json", "preset", "vocab", "batch", "seq", "steps", "seed", "lr"],
         _ => &["json"],
     };
     let mut flags = Flags::default();
@@ -109,12 +122,24 @@ fn parse(args: &[String]) -> Result<(Command, Flags), GpuError> {
                             GpuError::usage(format!("--min-ms is `{value}`, not a number"))
                         })?);
                     }
-                    _ => flags.shapes = Some(value.clone()),
+                    "shapes" => flags.shapes = Some(value.clone()),
+                    "preset" => flags.preset = Some(value.clone()),
+                    "vocab" => flags.vocab = Some(number(name, value)?),
+                    "batch" => flags.batch = Some(number(name, value)?),
+                    "seq" => flags.seq = Some(number(name, value)?),
+                    "steps" => flags.steps = Some(number(name, value)?),
+                    "seed" => flags.seed = Some(number(name, value)?),
+                    _ => flags.lr = Some(number(name, value)?),
                 }
             }
         }
     }
     Ok((command, flags))
+}
+
+/// A number flag's value, or a usage error naming the flag.
+fn number<T: std::str::FromStr>(name: &str, value: &str) -> Result<T, GpuError> {
+    value.parse().map_err(|_| GpuError::usage(format!("--{name} is `{value}`, not a number")))
 }
 
 /// The shapes `--shapes` names (a comma-separated list of labels), or all of them.
@@ -171,6 +196,7 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> u8 {
         Command::Help => help(flags.json, out).map(|()| 0),
         Command::Version => version(flags.json, out).map(|()| 0),
         Command::Probe => probe(&flags, out, err),
+        Command::Step => step(&flags, out, err),
     };
     match result {
         Ok(code) => code,
@@ -203,6 +229,10 @@ fn help(json: bool, out: &mut dyn Write) -> Result<(), GpuError> {
         let commands = Value::Array(
             [
                 ("probe", "time hand-written CUDA matrix-product kernels against the CPU kernel"),
+                (
+                    "step",
+                    "check a whole training step on the GPU against the CPU model, and time it",
+                ),
                 ("help", "this page"),
                 ("version", "print the version"),
             ]
@@ -220,6 +250,8 @@ fn help(json: bool, out: &mut dyn Write) -> Result<(), GpuError> {
     let mut page = String::from("midman-gpu: what is a free GPU worth to MidMan?\n\nUsage: midman-gpu <command> [flags]\n\nCommands:\n");
     page.push_str("  probe    time hand-written CUDA matrix-product kernels on the matrices of MidMan's models\n");
     page.push_str("           and compare them with the CPU kernel (needs a build with --features cuda and an NVIDIA GPU)\n");
+    page.push_str("  step     run MidMan's whole training step on the GPU: compare the loss, the gradient norm and the\n");
+    page.push_str("           gradient of every parameter with the CPU model's, then time steps (needs --features cuda)\n");
     page.push_str("  help     this page\n  version  print the version\n\n");
     page.push_str("probe flags:\n");
     page.push_str("  --shapes A,B    only these shapes (");
@@ -228,8 +260,17 @@ fn help(json: bool, out: &mut dyn Write) -> Result<(), GpuError> {
     page.push_str("  --min-ms N      time each measurement for at least this many milliseconds (default 300)\n");
     page.push_str("  --skip-cpu      do not time the CPU kernel\n");
     page.push_str("  --json          one JSON document on one line\n\n");
+    page.push_str("step flags:\n");
+    page.push_str("  --preset NAME   the model: smoke, tiny, mini or small (default mini)\n");
+    page.push_str("  --vocab N       the vocabulary (default the preset's)\n");
+    page.push_str("  --batch N       sequences in a batch (default 8)\n");
+    page.push_str("  --seq N         tokens in a sequence (default 256)\n");
+    page.push_str("  --steps N       steps to time after the compared one (default 20)\n");
+    page.push_str("  --lr X          learning rate of the timed steps (default 0.003)\n");
+    page.push_str("  --seed N        seed of the weights and the batch (default 1)\n");
+    page.push_str("  --json          one JSON document on one line\n\n");
     page.push_str(
-        "Exit codes: 0 done, 1 a kernel gave a wrong answer, 2 usage error, 3 no CUDA or no GPU.\n",
+        "Exit codes: 0 done, 1 a kernel or the step gave a wrong answer, 2 usage error, 3 no CUDA or no GPU.\n",
     );
     out.write_all(page.as_bytes())
         .map_err(|e| GpuError::environment(format!("cannot write the output: {e}")))
@@ -318,6 +359,94 @@ fn probe_with_cuda(
     Ok(u8::from(!ok))
 }
 
+/// The check's settings from the flags, or a usage error.
+fn step_spec(flags: &Flags) -> Result<Spec, GpuError> {
+    let preset = match &flags.preset {
+        Some(name) => name
+            .parse::<Preset>()
+            .map_err(|e| GpuError::usage(format!("--preset is `{name}`: {e}")))?,
+        None => Preset::Mini,
+    };
+    if !matches!(preset, Preset::Smoke | Preset::Tiny | Preset::Mini | Preset::Small) {
+        return Err(GpuError::usage(format!(
+            "--preset {} is too big for the check, which also builds the model on the CPU: smoke, tiny, mini or small",
+            preset.name()
+        )));
+    }
+    let defaults = Spec::default();
+    let spec = Spec {
+        preset,
+        vocab: flags.vocab,
+        batch: flags.batch.unwrap_or(defaults.batch),
+        seq: flags.seq.unwrap_or(defaults.seq),
+        steps: flags.steps.unwrap_or(defaults.steps),
+        seed: flags.seed.unwrap_or(defaults.seed),
+        lr: flags.lr.unwrap_or(defaults.lr),
+    };
+    spec.validate().map_err(|e| GpuError::usage(e.to_string()))?;
+    Ok(spec)
+}
+
+fn step(flags: &Flags, out: &mut dyn Write, err: &mut dyn Write) -> Result<u8, GpuError> {
+    let spec = step_spec(flags)?;
+    step_with_cuda(flags, &spec, out, err)
+}
+
+#[cfg(not(feature = "cuda"))]
+fn step_with_cuda(
+    _flags: &Flags,
+    _spec: &Spec,
+    _out: &mut dyn Write,
+    _err: &mut dyn Write,
+) -> Result<u8, GpuError> {
+    Err(GpuError::environment(
+        "midman-gpu was built without the cuda feature: build it with `cargo build --release -p midman-gpu --features cuda`",
+    ))
+}
+
+#[cfg(feature = "cuda")]
+fn step_with_cuda(
+    flags: &Flags,
+    spec: &Spec,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> Result<u8, GpuError> {
+    let device = crate::cuda_device::CudaDevice::open().map_err(GpuError::environment)?;
+    let name = device.name().to_string();
+    let capability = device.capability();
+    if !flags.json {
+        let _ = writeln!(
+            err,
+            "device: {name} (compute capability {}.{}); building the model and running the check",
+            capability.0, capability.1
+        );
+    }
+    let findings =
+        crate::check::run(device, &name, spec).map_err(|e| GpuError::failed(e.to_string()))?;
+    let ok = findings.correct();
+    if flags.json {
+        let mut fields = findings.json();
+        fields.push((
+            "capability".to_string(),
+            Value::Object(vec![
+                ("major".to_string(), Value::Int(i64::from(capability.0))),
+                ("minor".to_string(), Value::Int(i64::from(capability.1))),
+            ]),
+        ));
+        emit(out, &report("step", ok, fields))?;
+    } else {
+        out.write_all(findings.text().as_bytes())
+            .map_err(|e| GpuError::environment(format!("cannot write the output: {e}")))?;
+        if !ok {
+            let _ = writeln!(
+                err,
+                "midman-gpu step: the device does not train the model right (see WRONG above)"
+            );
+        }
+    }
+    Ok(u8::from(!ok))
+}
+
 #[cfg(not(feature = "cuda"))]
 #[allow(dead_code)]
 fn kernel_count() -> usize {
@@ -353,7 +482,8 @@ mod tests {
                 json: true,
                 skip_cpu: true,
                 min_ms: Some(50.0),
-                shapes: Some("mini_up,square_1024".to_string())
+                shapes: Some("mini_up,square_1024".to_string()),
+                ..Flags::default()
             }
         );
         let message = |list: &[&str]| parse(&args(list)).unwrap_err().message;
@@ -385,6 +515,94 @@ mod tests {
             error.message
         );
         assert_eq!(error.code, 2);
+    }
+
+    #[test]
+    fn the_step_command_reads_its_own_flags_and_refuses_the_probes() {
+        let (command, flags) = parse(&args(&[
+            "step", "--preset", "small", "--vocab", "500", "--batch", "4", "--seq", "128",
+            "--steps", "7", "--seed", "9", "--lr", "0.01", "--json",
+        ]))
+        .unwrap();
+        assert_eq!(command, Command::Step);
+        assert_eq!(command.name(), "step");
+        assert_eq!(
+            flags,
+            Flags {
+                json: true,
+                preset: Some("small".to_string()),
+                vocab: Some(500),
+                batch: Some(4),
+                seq: Some(128),
+                steps: Some(7),
+                seed: Some(9),
+                lr: Some(0.01),
+                ..Flags::default()
+            }
+        );
+        let message = |list: &[&str]| parse(&args(list)).unwrap_err().message;
+        assert!(message(&["step", "--shapes", "mini_up"]).contains("`step` does not take --shapes"));
+        assert!(message(&["probe", "--batch", "2"]).contains("`probe` does not take --batch"));
+        assert!(message(&["step", "--batch", "many"]).contains("--batch is `many`, not a number"));
+        assert!(message(&["step", "--lr", "fast"]).contains("--lr is `fast`"));
+        assert!(message(&["step", "--seed", "-1"]).contains("--seed is `-1`"));
+        assert!(message(&["step", "--steps"]).contains("--steps needs a value"));
+    }
+
+    #[test]
+    fn the_check_is_made_from_the_flags_and_every_mistake_is_a_usage_error() {
+        let spec = step_spec(&Flags::default()).unwrap();
+        assert_eq!(spec, Spec::default());
+        assert_eq!((spec.preset, spec.batch, spec.seq, spec.steps), (Preset::Mini, 8, 256, 20));
+        let flags = Flags {
+            preset: Some("TINY".to_string()),
+            vocab: Some(300),
+            batch: Some(2),
+            seq: Some(16),
+            steps: Some(3),
+            seed: Some(5),
+            lr: Some(0.5),
+            ..Flags::default()
+        };
+        let spec = step_spec(&flags).unwrap();
+        assert_eq!(
+            spec,
+            Spec {
+                preset: Preset::Tiny,
+                vocab: Some(300),
+                batch: 2,
+                seq: 16,
+                steps: 3,
+                seed: 5,
+                lr: 0.5
+            }
+        );
+        let refused = |flags: Flags, what: &str| {
+            let error = step_spec(&flags).unwrap_err();
+            assert_eq!(error.code, 2);
+            assert!(error.message.contains(what), "{what}: {}", error.message);
+        };
+        refused(
+            Flags { preset: Some("huge".to_string()), ..Flags::default() },
+            "--preset is `huge`",
+        );
+        refused(
+            Flags { preset: Some("base".to_string()), ..Flags::default() },
+            "too big for the check",
+        );
+        refused(
+            Flags { preset: Some("large".to_string()), ..Flags::default() },
+            "too big for the check",
+        );
+        refused(Flags { batch: Some(0), ..Flags::default() }, "at least 1");
+        refused(Flags { steps: Some(0), ..Flags::default() }, "timed steps is 0");
+        refused(Flags { lr: Some(0.0), ..Flags::default() }, "learning rate");
+        for name in ["smoke", "tiny", "mini", "small"] {
+            assert!(
+                step_spec(&Flags { preset: Some(name.to_string()), ..Flags::default() }).is_ok(),
+                "{name}"
+            );
+        }
     }
 
     #[test]

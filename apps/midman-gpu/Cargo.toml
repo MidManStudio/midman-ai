@@ -32,13 +32,8 @@ midman-tools      = { path = "../../crates/midman-tools" }
 # configuration and the rotary tables from the CPU model, so the two cannot drift apart.
 midman-model-config = { path = "../../crates/midman-model-config" }
 midman-nn           = { path = "../../crates/midman-nn" }
+# The check (check.rs) makes a model with the CPU model's own code and compares the device with it.
+midman-model        = { path = "../../crates/midman-model" }
+midman-optim        = { path = "../../crates/midman-optim" }
 # Bindings to the CUDA driver and NVRTC (MIT or Apache-2.0). The kernels are ours; no framework.
 cudarc = { version = "0.19", optional = true, default-features = false, features = ["std", "driver", "nvrtc", "dynamic-loading", "cuda-12020"] }
-
-[dev-dependencies]
-# The oracles of tests/ops_host.rs and tests/step_host.rs: every kernel and the whole step are
-# compared with the CPU model's own operations, gradients and optimiser (path crates of this
-# workspace, nothing external).
-midman-optim = { path = "../../crates/midman-optim" }
-midman-model = { path = "../../crates/midman-model" }
-

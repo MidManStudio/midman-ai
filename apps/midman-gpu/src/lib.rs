@@ -22,8 +22,11 @@
 //! kernel calls checked against the kernels' own declarations, and `step` is the whole step
 //! (forward pass, loss, backward pass, clipping, AdamW) written once over it.
 
+pub mod check;
 pub mod commands;
 pub mod cpu;
+#[cfg(feature = "cuda")]
+pub mod cuda_device;
 pub mod device;
 #[cfg(feature = "cuda")]
 pub mod gpu;

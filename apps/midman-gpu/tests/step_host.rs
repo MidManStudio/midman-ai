@@ -18,11 +18,12 @@
 //! The test needs a C++ compiler and skips, saying so, where there is none.
 
 use midman_foundation::{Error, Rng};
+use midman_gpu::check::{run as run_check, Spec};
 use midman_gpu::device::{check_args, parameters, Arg, ArgKind, Device, Kernel};
 use midman_gpu::ops::{self, Launch};
 use midman_gpu::step::{Hyper, Trainer, Weights};
 use midman_model::MidManModel;
-use midman_model_config::ModelConfig;
+use midman_model_config::{ModelConfig, Preset};
 use midman_nn::Module;
 use midman_optim::{clip_global_norm, gather_gradients, AdamW};
 use std::io::{Read, Write};
@@ -319,17 +320,29 @@ impl Device for HostDevice {
         self.alloc(8, n)
     }
 
-    fn upload_f32(&mut self, buffer: &HostBuffer, data: &[f32]) -> midman_foundation::Result<()> {
+    fn upload_f32(
+        &mut self,
+        buffer: &mut HostBuffer,
+        data: &[f32],
+    ) -> midman_foundation::Result<()> {
         let bytes: Vec<u8> = data.iter().flat_map(|x| x.to_le_bytes()).collect();
         self.upload(buffer, &bytes, data.len())
     }
 
-    fn upload_i32(&mut self, buffer: &HostBuffer, data: &[i32]) -> midman_foundation::Result<()> {
+    fn upload_i32(
+        &mut self,
+        buffer: &mut HostBuffer,
+        data: &[i32],
+    ) -> midman_foundation::Result<()> {
         let bytes: Vec<u8> = data.iter().flat_map(|x| x.to_le_bytes()).collect();
         self.upload(buffer, &bytes, data.len())
     }
 
-    fn upload_f64(&mut self, buffer: &HostBuffer, data: &[f64]) -> midman_foundation::Result<()> {
+    fn upload_f64(
+        &mut self,
+        buffer: &mut HostBuffer,
+        data: &[f64],
+    ) -> midman_foundation::Result<()> {
         let bytes: Vec<u8> = data.iter().flat_map(|x| x.to_le_bytes()).collect();
         self.upload(buffer, &bytes, data.len())
     }
@@ -496,6 +509,9 @@ fn compare(
         let mut grads = loss.backward().unwrap();
         let mut params = cpu.parameters_mut();
         let mut gradients = gather_gradients(&params, &mut grads).unwrap();
+        // The gradients as the CPU model has them, before clipping.
+        let raw: Vec<(String, Vec<f32>)> =
+            params.iter().map(|p| p.name().to_string()).zip(gradients.iter().cloned()).collect();
         let want_norm = clip_global_norm(&mut gradients, hyper.clip_norm).unwrap();
         optimiser.step(&mut params, &gradients, lr).unwrap();
         clipped += usize::from(want_norm > hyper.clip_norm);
@@ -503,6 +519,19 @@ fn compare(
         let report = gpu.step(&inputs, &targets, lr).unwrap();
         close(&format!("loss at step {step}"), &[report.loss], &[want_loss], 1e-4);
         close(&format!("gradient norm at step {step}"), &[report.grad_norm], &[want_norm], 2e-4);
+        for (name, _, got) in gpu.gradients().unwrap() {
+            let want = &raw.iter().find(|(n, _)| *n == name).unwrap().1;
+            let (mut diff, mut size) = (0.0f64, 0.0f64);
+            for (g, w) in got.iter().zip(want) {
+                diff += f64::from(g - w).powi(2);
+                size += f64::from(*w).powi(2);
+            }
+            let relative = (diff.sqrt() / size.sqrt().max(1e-12)) as f32;
+            assert!(
+                relative <= 1e-3,
+                "gradient of {name} at step {step}: relative error {relative:e}"
+            );
+        }
         for (name, shape, data) in gpu.parameters().unwrap() {
             let p = cpu.parameters().into_iter().find(|p| p.name() == name).unwrap();
             assert_eq!(shape, p.shape(), "{name}");
@@ -678,14 +707,14 @@ fn the_host_device_refuses_a_launch_that_does_not_match_the_kernel_and_counts_wh
     let Some(mut device) = HostDevice::start() else {
         return;
     };
-    let a = device.alloc_f32(4).unwrap();
+    let mut a = device.alloc_f32(4).unwrap();
     let error = device
         .launch(Kernel::ZeroF, ops::linear(4), &[Arg::Buffer(&a), Arg::I32(4)])
         .unwrap_err()
         .to_string();
     assert!(error.contains("zero_f: argument 1") && error.contains("I32"), "{error}");
     assert_eq!(device.launches, 0, "a refused launch must not reach the device");
-    device.upload_f32(&a, &[1.0, 2.0, 3.0, 4.0]).unwrap();
+    device.upload_f32(&mut a, &[1.0, 2.0, 3.0, 4.0]).unwrap();
     device.launch(Kernel::ZeroF, ops::linear(4), &[Arg::Buffer(&a), Arg::I64(4)]).unwrap();
     let mut out = [9.0f32; 4];
     device.download_f32(&a, &mut out).unwrap();
@@ -694,35 +723,80 @@ fn the_host_device_refuses_a_launch_that_does_not_match_the_kernel_and_counts_wh
     assert!(device.guards_intact());
 }
 
-/// A device that is another one except that the two numbers of the clipping result, when they are
-/// copied back, say the norm of the gradient is not a number.
-struct NanNorm(HostDevice);
+/// A device that is another one with something wrong with it: the two numbers of the clipping
+/// result, when they are copied back, say the norm of the gradient is not a number (`nan_norm`),
+/// the launches of one kernel are dropped (`skip`), and the norm is twice what it is (`double`).
+struct Tamper {
+    inner: HostDevice,
+    nan_norm: bool,
+    double_norm: bool,
+    skip: Option<Kernel>,
+    /// How many launches of `skip` to drop (all of them if `None`).
+    skip_times: Option<usize>,
+}
 
-impl Device for NanNorm {
+impl Tamper {
+    fn nan_norm(inner: HostDevice) -> Tamper {
+        Tamper { inner, nan_norm: true, double_norm: false, skip: None, skip_times: None }
+    }
+
+    fn skipping(inner: HostDevice, kernel: Kernel) -> Tamper {
+        Tamper { inner, nan_norm: false, double_norm: false, skip: Some(kernel), skip_times: None }
+    }
+
+    /// Drops only the first `times` launches of `kernel`: the first forward pass, say.
+    fn skipping_first(inner: HostDevice, kernel: Kernel, times: usize) -> Tamper {
+        Tamper {
+            inner,
+            nan_norm: false,
+            double_norm: false,
+            skip: Some(kernel),
+            skip_times: Some(times),
+        }
+    }
+
+    fn doubling_the_norm(inner: HostDevice) -> Tamper {
+        Tamper { inner, nan_norm: false, double_norm: true, skip: None, skip_times: None }
+    }
+}
+
+impl Device for Tamper {
     type Buffer = HostBuffer;
 
     fn alloc_f32(&mut self, n: usize) -> midman_foundation::Result<HostBuffer> {
-        self.0.alloc_f32(n)
+        self.inner.alloc_f32(n)
     }
 
     fn alloc_i32(&mut self, n: usize) -> midman_foundation::Result<HostBuffer> {
-        self.0.alloc_i32(n)
+        self.inner.alloc_i32(n)
     }
 
     fn alloc_f64(&mut self, n: usize) -> midman_foundation::Result<HostBuffer> {
-        self.0.alloc_f64(n)
+        self.inner.alloc_f64(n)
     }
 
-    fn upload_f32(&mut self, buffer: &HostBuffer, data: &[f32]) -> midman_foundation::Result<()> {
-        self.0.upload_f32(buffer, data)
+    fn upload_f32(
+        &mut self,
+        buffer: &mut HostBuffer,
+        data: &[f32],
+    ) -> midman_foundation::Result<()> {
+        self.inner.upload_f32(buffer, data)
     }
 
-    fn upload_i32(&mut self, buffer: &HostBuffer, data: &[i32]) -> midman_foundation::Result<()> {
-        self.0.upload_i32(buffer, data)
+    fn upload_i32(
+        &mut self,
+        buffer: &mut HostBuffer,
+        data: &[i32],
+    ) -> midman_foundation::Result<()> {
+        self.inner.upload_i32(buffer, data)
     }
 
-    fn upload_f64(&mut self, buffer: &HostBuffer, data: &[f64]) -> midman_foundation::Result<()> {
-        self.0.upload_f64(buffer, data)
+    fn upload_f64(
+        &mut self,
+        buffer: &mut HostBuffer,
+        data: &[f64],
+    ) -> midman_foundation::Result<()> {
+        self.inner.upload_f64(buffer, data)
     }
 
     fn download_f32(
@@ -730,10 +804,15 @@ impl Device for NanNorm {
         buffer: &HostBuffer,
         out: &mut [f32],
     ) -> midman_foundation::Result<()> {
-        self.0.download_f32(buffer, out)?;
+        self.inner.download_f32(buffer, out)?;
         // The clipping result is the only buffer of two numbers the step copies back.
         if out.len() == 2 && buffer.elements == 2 {
-            out[1] = f32::NAN;
+            if self.nan_norm {
+                out[1] = f32::NAN;
+            }
+            if self.double_norm {
+                out[1] *= 2.0;
+            }
         }
         Ok(())
     }
@@ -744,7 +823,17 @@ impl Device for NanNorm {
         launch: Launch,
         args: &[Arg<'_, HostBuffer>],
     ) -> midman_foundation::Result<()> {
-        self.0.launch(kernel, launch, args)
+        if self.skip == Some(kernel) {
+            match &mut self.skip_times {
+                None => return Ok(()),
+                Some(left) if *left > 0 => {
+                    *left -= 1;
+                    return Ok(());
+                }
+                Some(_) => {}
+            }
+        }
+        self.inner.launch(kernel, launch, args)
     }
 }
 
@@ -755,7 +844,8 @@ fn a_gradient_norm_that_is_not_a_number_stops_the_step_before_any_weight_changes
     };
     let config = config(true, 4, 2);
     let cpu = cpu_model(&config, 5);
-    let mut gpu = Trainer::new(NanNorm(device), &config, HYPER, 2, 4, &weights_of(&cpu)).unwrap();
+    let mut gpu =
+        Trainer::new(Tamper::nan_norm(device), &config, HYPER, 2, 4, &weights_of(&cpu)).unwrap();
     let before = gpu.parameters().unwrap();
     let (inputs, targets) = batch(&config, 2, 4, 1);
     let error = gpu.step(&inputs, &targets, 0.01).unwrap_err().to_string();
@@ -851,4 +941,109 @@ fn the_edges_of_what_is_allowed_are_where_they_are_said_to_be() {
         .unwrap_err()
         .to_string()
         .contains("a batch is 8 tokens"));
+}
+
+fn smoke_spec() -> Spec {
+    Spec { preset: Preset::Smoke, vocab: None, batch: 2, seq: 8, steps: 2, seed: 3, lr: 0.02 }
+}
+
+#[test]
+fn the_check_runs_a_model_on_a_right_device_and_finds_everything_right() {
+    let Some(device) = HostDevice::start() else {
+        return;
+    };
+    let found = run_check(device, "the host", &smoke_spec()).unwrap();
+    assert!(found.correct(), "{}", found.text());
+    assert_eq!((found.device.as_str(), found.preset.as_str()), ("the host", "smoke"));
+    assert_eq!((found.batch, found.seq, found.steps, found.tokens_per_step()), (2, 8, 2, 16));
+    assert!(found.parameters > 0 && found.seconds > 0.0 && found.gflops() > 0.0);
+    assert!(found.last_loss < found.first_loss, "{} -> {}", found.first_loss, found.last_loss);
+    assert!(found.worst_gradient.1 <= 2e-3 && !found.worst_gradient.0.is_empty());
+    assert!(found.text().contains("result: right"));
+    // The device's numbers are its own: not the CPU's copied over.
+    assert_eq!(found.loss_step, found.first_loss);
+}
+
+#[test]
+fn the_check_finds_a_device_that_leaves_a_kernel_out_and_names_what_is_wrong() {
+    let Some(device) = HostDevice::start() else {
+        return;
+    };
+    // Without the turn back of the queries' and keys' gradients, those gradients are wrong
+    // (and the embedding's, which they reach), while the loss itself is still right.
+    let found =
+        run_check(Tamper::skipping(device, Kernel::RopeBwd), "broken", &smoke_spec()).unwrap();
+    assert!(found.losses_agree(), "the forward pass was not touched");
+    assert!(!found.gradients_agree() && !found.correct(), "{}", found.text());
+    assert!(found.text().contains("WRONG") && found.text().contains("result: WRONG"));
+    let worst = &found.worst_gradient.0;
+    assert!(
+        worst.contains("q_proj")
+            || worst.contains("k_proj")
+            || worst.contains("embed")
+            || worst.contains("attn_norm"),
+        "{worst}"
+    );
+    // A device whose forward pass is wrong is found too, and by the gradients: at the weights a
+    // model starts with, the MLP adds so little that the loss moves by less than its limit (5.7e-4
+    // here, against 1e-3), which is why the check looks at every gradient and not only the loss.
+    let Some(device) = HostDevice::start() else {
+        return;
+    };
+    let broken =
+        run_check(Tamper::skipping(device, Kernel::SwigluFwd), "broken", &smoke_spec()).unwrap();
+    assert!(!broken.gradients_agree() && !broken.correct(), "{}", broken.text());
+    // And one that does not even embed the tokens gives another loss from the start.
+    let Some(device) = HostDevice::start() else {
+        return;
+    };
+    let blind =
+        run_check(Tamper::skipping(device, Kernel::EmbedFwd), "blind", &smoke_spec()).unwrap();
+    assert!(!blind.losses_agree() && !blind.correct(), "{}", blind.text());
+
+    assert!(broken.text().contains("WRONG"));
+}
+
+#[test]
+fn the_check_compares_the_loss_before_the_step_on_its_own() {
+    let Some(device) = HostDevice::start() else {
+        return;
+    };
+    // Only the first forward pass (the one for the loss alone) does not embed the tokens: the
+    // step's own forward pass, and so its loss and gradients, are right.
+    let found =
+        run_check(Tamper::skipping_first(device, Kernel::EmbedFwd, 1), "once", &smoke_spec())
+            .unwrap();
+    assert!(
+        (found.loss_step - found.loss_cpu).abs() / (1.0 + found.loss_cpu.abs()) < 1e-3,
+        "the step's loss should be right: {}",
+        found.text()
+    );
+    assert!(found.gradients_agree() && found.norms_agree(), "{}", found.text());
+    assert!(!found.losses_agree() && !found.correct(), "{}", found.text());
+}
+
+#[test]
+fn the_check_finds_a_wrong_norm_by_itself_when_the_loss_and_every_gradient_are_right() {
+    let Some(device) = HostDevice::start() else {
+        return;
+    };
+    let found = run_check(Tamper::doubling_the_norm(device), "norm", &smoke_spec()).unwrap();
+    assert!(found.losses_agree() && found.gradients_agree() && found.trains(), "{}", found.text());
+    assert!(!found.norms_agree() && !found.correct(), "{}", found.text());
+    assert!(found.text().contains("gradient norm") && found.text().contains("WRONG"));
+}
+
+#[test]
+fn the_check_stops_with_an_error_when_the_device_cannot_train() {
+    let Some(device) = HostDevice::start() else {
+        return;
+    };
+    let error = run_check(Tamper::nan_norm(device), "nan", &smoke_spec()).unwrap_err().to_string();
+    assert!(error.contains("gradient norm") && error.contains("not a number"), "{error}");
+    let Some(device) = HostDevice::start() else {
+        return;
+    };
+    let error = run_check(device, "x", &Spec { batch: 0, ..smoke_spec() }).unwrap_err().to_string();
+    assert!(error.contains("at least 1"), "{error}");
 }
