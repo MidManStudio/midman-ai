@@ -286,6 +286,17 @@ pub trait Device {
         launch: Launch,
         args: &[Arg<'_, Self::Buffer>],
     ) -> Result<()>;
+
+    /// Waits until every launch so far has finished. A device that runs each launch to its end
+    /// before `launch` returns has nothing to wait for, and this is its default; a card runs
+    /// launches behind the host's back and waits here (the profile asks, to time each launch).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a launch that was waited for failed.
+    fn finish(&mut self) -> Result<()> {
+        Ok(())
+    }
 }
 
 #[cfg(test)]

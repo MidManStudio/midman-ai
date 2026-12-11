@@ -224,9 +224,31 @@ def summarize_step(out_dir, status):
         timing.get("steps"), timing.get("seconds", 0), timing.get("ms_per_step", 0), timing.get("tokens_per_second", 0), timing.get("gflops_estimate", 0))]
     lines.append("")
     lines.append("Loss on the same batch every step: %.4f -> %.4f%s." % (timing.get("first_loss", 0), timing.get("last_loss", 0), "" if check.get("trains") else " (DID NOT FALL)"))
+    lines += profile_lines(step.get("profile") or {}, timing)
     lines.append("")
     lines.append("Result: **%s**." % ("right" if step.get("ok") else "WRONG"))
     return lines, bool(step.get("ok"))
+
+
+def profile_lines(profile, timing):
+    """The table of where a step's time goes, kernel by kernel (`midman-gpu step --profile-steps`).
+    Each launch in the profiled steps is followed by a wait, so the steps are slower than the timed
+    ones: the table is for the shares and the time a launch takes. Nothing if no profile was taken."""
+    kernels = profile.get("kernels") or []
+    if not profile.get("steps") or not kernels:
+        return []
+    step_ms = profile.get("ms_per_step", 0)
+    other = profile.get("other_ms_per_step", 0)
+    share = lambda ms: 100.0 * ms / step_ms if step_ms > 0 else 0.0
+    lines = ["", "Where a step's time goes (%s steps, each launch followed by a wait: %.1f ms a step here, against %.1f ms without the waits):" % (
+        profile.get("steps"), step_ms, timing.get("ms_per_step", 0)), "",
+        "| kernel | launches a step | ms a step | share | us a launch |", "|---|---|---|---|---|"]
+    for k in kernels:
+        lines.append("| %s | %.1f | %.2f | %.1f%% | %.1f |" % (k.get("kernel"), k.get("launches_per_step", 0), k.get("ms_per_step", 0), k.get("share", 0), k.get("us_per_launch", 0)))
+    lines.append("| (host and gaps) | | %.2f | %.1f%% | |" % (other, share(other)))
+    if profile.get("matmul_gflops") is not None:
+        lines += ["", "The matmul launches alone run at about %.0f GFLOP/s by the same estimate." % profile["matmul_gflops"]]
+    return lines
 
 
 def summarize(args):

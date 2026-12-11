@@ -229,4 +229,8 @@ impl Device for CudaDevice {
             .map(|_| ())
             .map_err(|e| driver(&format!("launching {} failed", kernel.name()), e))
     }
+
+    fn finish(&mut self) -> Result<()> {
+        self.stream.synchronize().map_err(|e| driver("a kernel failed", e))
+    }
 }

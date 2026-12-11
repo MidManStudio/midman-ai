@@ -290,6 +290,13 @@ class SummaryTests(unittest.TestCase):
         },
         "timing": {"steps": 20, "seconds": 1.5, "ms_per_step": 75.0, "tokens_per_second": 27306.7, "gflops_estimate": 564.2, "first_loss": 8.3, "last_loss": 2.1},
     }
+    PROFILE = {
+        "steps": 3, "ms_per_step": 250.0, "other_ms_per_step": 68.0, "matmul_gflops": 122.88,
+        "kernels": [
+            {"kernel": "matmul", "launches_per_step": 100.0, "ms_per_step": 100.0, "share": 40.0, "us_per_launch": 1000.0},
+            {"kernel": "attn_fwd", "launches_per_step": 12.0, "ms_per_step": 60.0, "share": 24.0, "us_per_launch": 5000.0},
+        ],
+    }
     GOOD_STATUS = {"stage": "done", "ok": True, "probe_exit": 0, "step_exit": 0, "notes": []}
 
     def write(self, d, status, probe, step=None):
@@ -337,6 +344,34 @@ class SummaryTests(unittest.TestCase):
         self.assertNotIn("| NO |", text)
         # The probe's tables are still there, before the step's.
         self.assertLess(text.index("| mini_up | regtile"), text.index("## Training step"))
+
+    def test_the_profile_says_where_a_steps_time_goes_when_there_is_one(self):
+        step = dict(self.STEP, profile=self.PROFILE)
+        code, text = self.summary(self.GOOD_STATUS, self.PROBE, step)
+        self.assertEqual(code, 0, text)
+        for want in (
+            "Where a step's time goes (3 steps, each launch followed by a wait: 250.0 ms a step here, against 75.0 ms without the waits):",
+            "| kernel | launches a step | ms a step | share | us a launch |",
+            "| matmul | 100.0 | 100.00 | 40.0% | 1000.0 |",
+            "| attn_fwd | 12.0 | 60.00 | 24.0% | 5000.0 |",
+            "| (host and gaps) | | 68.00 | 27.2% | |",
+            "The matmul launches alone run at about 123 GFLOP/s by the same estimate.",
+        ):
+            self.assertIn(want, text)
+        # The table comes after the timing and before the verdict.
+        self.assertLess(text.index("Timing: "), text.index("Where a step's time goes"))
+        self.assertLess(text.index("Where a step's time goes"), text.index("Result: **right**"))
+        # No profile (an old result, 0 steps, no kernels): no table, and nothing breaks.
+        for profile in (None, {}, dict(self.PROFILE, steps=0), dict(self.PROFILE, kernels=[])):
+            step = dict(self.STEP, profile=profile) if profile is not None else self.STEP
+            code, text = self.summary(self.GOOD_STATUS, self.PROBE, step)
+            self.assertEqual(code, 0)
+            self.assertNotIn("Where a step's time goes", text)
+        # Without a rate, no rate line; without a time for the step, no division by zero.
+        step = dict(self.STEP, profile=dict(self.PROFILE, matmul_gflops=None, ms_per_step=0))
+        code, text = self.summary(self.GOOD_STATUS, self.PROBE, step)
+        self.assertNotIn("The matmul launches alone", text)
+        self.assertIn("| (host and gaps) | | 68.00 | 0.0% | |", text)
 
     def test_a_wrong_step_an_error_or_a_missing_result_are_said_and_give_exit_1(self):
         wrong = json.loads(json.dumps(self.STEP))

@@ -11,7 +11,8 @@
 //! wrong fails the comparison, and the timing says what a step costs. It is generic over
 //! [`Device`], so the same function is tested on the CPU-backed device and run on a card.
 
-use crate::device::Device;
+use crate::device::{Device, Kernel};
+use crate::profile::{Line, Profiled};
 use crate::step::{Hyper, Trainer, Weights};
 use midman_foundation::{Error, Result, Rng};
 use midman_model::MidManModel;
@@ -33,6 +34,9 @@ pub const NORM_TOLERANCE: f32 = 1e-3;
 /// device's.
 pub const GRADIENT_TOLERANCE: f32 = 2e-3;
 
+/// The most steps a profile may take (each waits after every launch, so each is slow).
+pub const MAX_PROFILE_STEPS: usize = 100;
+
 /// What to check.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Spec {
@@ -50,6 +54,9 @@ pub struct Spec {
     pub seed: u64,
     /// The learning rate of the timed steps.
     pub lr: f32,
+    /// Steps run afterwards with a wait after every launch, to say where the time goes (0 for
+    /// none).
+    pub profile_steps: usize,
 }
 
 impl Default for Spec {
@@ -62,6 +69,7 @@ impl Default for Spec {
             steps: 20,
             seed: 1,
             lr: 0.003,
+            profile_steps: 3,
         }
     }
 }
@@ -88,6 +96,12 @@ impl Spec {
         }
         if self.vocab == Some(0) {
             return bad("the vocabulary must be at least 1".to_string());
+        }
+        if self.profile_steps > MAX_PROFILE_STEPS {
+            return bad(format!(
+                "the number of profiled steps is {}, not from 0 to {MAX_PROFILE_STEPS}",
+                self.profile_steps
+            ));
         }
         Ok(())
     }
@@ -136,6 +150,21 @@ pub struct Findings {
     pub first_loss: f32,
     /// The loss of the last timed step (the same batch every time, so it should fall).
     pub last_loss: f32,
+    /// Steps run with a wait after every launch (0 if none).
+    pub profile_steps: usize,
+    /// Seconds those steps took in all.
+    pub profile_seconds: f64,
+    /// What each kernel cost in them, the longest first (empty if none).
+    pub profile: Vec<Line>,
+}
+
+/// `part` as a percentage of `whole`, or 0 if there is no whole.
+fn share(part: f64, whole: f64) -> f64 {
+    if whole > 0.0 {
+        100.0 * part / whole
+    } else {
+        0.0
+    }
 }
 
 /// `|a - b| / (1 + |b|)`.
@@ -163,6 +192,71 @@ impl Findings {
     /// over the time. It leaves out the attention's own products, so it is a little low.
     pub fn gflops(&self) -> f64 {
         6.0 * self.parameters as f64 * self.tokens_per_second() / 1e9
+    }
+
+    /// Milliseconds for one profiled step (each launch followed by a wait), or 0 if none were run.
+    pub fn profile_ms_per_step(&self) -> f64 {
+        if self.profile_steps == 0 {
+            0.0
+        } else {
+            self.profile_seconds * 1000.0 / self.profile_steps as f64
+        }
+    }
+
+    /// The arithmetic rate of the matmul launches alone in the profiled steps, in GFLOP/s, by the
+    /// estimate of [`Findings::gflops`] (six times the parameters times the tokens, which is all
+    /// matrix products bar the attention's own). `None` without a profile or without a matmul in
+    /// it.
+    pub fn matmul_gflops(&self) -> Option<f64> {
+        let line = self.profile.iter().find(|l| l.name == Kernel::Matmul.name())?;
+        if self.profile_steps == 0 || line.seconds <= 0.0 {
+            return None;
+        }
+        let flops = 6.0 * self.parameters as f64 * self.tokens_per_step() as f64;
+        Some(flops / (line.seconds / self.profile_steps as f64) / 1e9)
+    }
+
+    /// The table of where a profiled step's time goes, as text.
+    fn profile_text(&self) -> String {
+        let steps = self.profile_steps as f64;
+        let step_ms = self.profile_ms_per_step();
+        let mut out = format!(
+            "\nwhere a step's time goes ({} steps, each launch followed by a wait: {:.1} ms a step here, against {:.1} ms without the waits):\n",
+            self.profile_steps,
+            step_ms,
+            self.ms_per_step()
+        );
+        out.push_str(&format!(
+            "  {:<18}{:>10}{:>11}{:>8}{:>12}\n",
+            "kernel", "launches", "ms a step", "share", "us a launch"
+        ));
+        let mut counted = 0.0;
+        for line in &self.profile {
+            let ms = line.seconds * 1000.0 / steps;
+            counted += ms;
+            out.push_str(&format!(
+                "  {:<18}{:>10.1}{:>11.2}{:>7.1}%{:>12.1}\n",
+                line.name,
+                line.launches as f64 / steps,
+                ms,
+                share(ms, step_ms),
+                line.seconds * 1e6 / line.launches as f64
+            ));
+        }
+        let other = (step_ms - counted).max(0.0);
+        out.push_str(&format!(
+            "  {:<18}{:>10}{:>11.2}{:>7.1}%\n",
+            "(host and gaps)",
+            "",
+            other,
+            share(other, step_ms)
+        ));
+        if let Some(rate) = self.matmul_gflops() {
+            out.push_str(&format!(
+                "  the matmul launches alone run at about {rate:.0} GFLOP/s by the same estimate\n"
+            ));
+        }
+        out
     }
 
     /// Whether the loss before the step and the loss of the step agree with the CPU's.
@@ -247,7 +341,10 @@ impl Findings {
             self.last_loss,
             if self.trains() { "" } else { "  DID NOT FALL" }
         ));
-        out.push_str(&format!("result: {}\n", if self.correct() { "right" } else { "WRONG" }));
+        if !self.profile.is_empty() {
+            out.push_str(&self.profile_text());
+        }
+        out.push_str(&format!("\nresult: {}\n", if self.correct() { "right" } else { "WRONG" }));
         out
     }
 
@@ -310,7 +407,46 @@ impl Findings {
                     ("last_loss", float(self.last_loss)),
                 ]),
             ),
+            ("profile".to_string(), self.profile_json()),
         ]
+    }
+
+    /// The table of where a profiled step's time goes, as a JSON object (`steps` 0 and no kernels
+    /// if no profile was taken).
+    fn profile_json(&self) -> Value {
+        let steps = self.profile_steps.max(1) as f64;
+        let step_ms = self.profile_ms_per_step();
+        let kernels: Vec<Value> = self
+            .profile
+            .iter()
+            .map(|line| {
+                let ms = line.seconds * 1000.0 / steps;
+                Value::Object(vec![
+                    ("kernel".to_string(), Value::String(line.name.to_string())),
+                    ("launches_per_step".to_string(), Value::Float(line.launches as f64 / steps)),
+                    ("ms_per_step".to_string(), Value::Float(ms)),
+                    ("share".to_string(), Value::Float(share(ms, step_ms))),
+                    (
+                        "us_per_launch".to_string(),
+                        Value::Float(line.seconds * 1e6 / line.launches as f64),
+                    ),
+                ])
+            })
+            .collect();
+        let counted: f64 = self.profile.iter().map(|l| l.seconds * 1000.0 / steps).sum();
+        let mut members = vec![
+            (
+                "steps".to_string(),
+                Value::Int(i64::try_from(self.profile_steps).unwrap_or(i64::MAX)),
+            ),
+            ("ms_per_step".to_string(), Value::Float(step_ms)),
+            ("other_ms_per_step".to_string(), Value::Float((step_ms - counted).max(0.0))),
+            ("kernels".to_string(), Value::Array(kernels)),
+        ];
+        if let Some(rate) = self.matmul_gflops() {
+            members.push(("matmul_gflops".to_string(), Value::Float(rate)));
+        }
+        Value::Object(members)
     }
 }
 
@@ -334,6 +470,7 @@ pub fn run<D: Device>(device: D, device_name: &str, spec: &Spec) -> Result<Findi
     let vocab = spec.vocab.unwrap_or_else(|| spec.preset.default_vocab_size());
     let config = spec.preset.config(vocab);
     let mut cpu = MidManModel::new(&config, &mut Rng::seed_from_u64(spec.seed))?;
+    let (device, recorder) = Profiled::new(device);
     let mut gpu = {
         let weights: Vec<Weights<'_>> = cpu
             .parameters()
@@ -383,6 +520,19 @@ pub fn run<D: Device>(device: D, device_name: &str, spec: &Spec) -> Result<Findi
         last_loss = gpu.step(&inputs, &targets, spec.lr)?.loss;
     }
     let seconds = started.elapsed().as_secs_f64().max(1e-9);
+
+    // The same steps again with a wait after every launch, to say where the time goes. The
+    // device is idle here: the last step ended with a copy back.
+    let mut profile_seconds = 0.0;
+    if spec.profile_steps > 0 {
+        recorder.start();
+        let started = Instant::now();
+        for _ in 0..spec.profile_steps {
+            gpu.step(&inputs, &targets, spec.lr)?;
+        }
+        profile_seconds = started.elapsed().as_secs_f64();
+        recorder.stop();
+    }
     Ok(Findings {
         device: device_name.to_string(),
         preset: spec.preset.name().to_string(),
@@ -404,6 +554,9 @@ pub fn run<D: Device>(device: D, device_name: &str, spec: &Spec) -> Result<Findi
         seconds,
         first_loss: first.loss,
         last_loss,
+        profile_steps: spec.profile_steps,
+        profile_seconds,
+        profile: recorder.lines(),
     })
 }
 
@@ -433,6 +586,27 @@ mod tests {
             seconds: 2.0,
             first_loss: 8.3,
             last_loss: 3.0,
+            profile_steps: 0,
+            profile_seconds: 0.0,
+            profile: Vec::new(),
+        }
+    }
+
+    /// `found()` with a profile of two steps of 250 ms each: the matmuls 100 ms a step in 100
+    /// launches, the attention 60 ms in 12, the loss 20 ms in 1, and 20 ms in all that is not a
+    /// launch (the host and the gaps); 1 ms of the copies is inside the 20.
+    fn found_profiled() -> Findings {
+        let line = |name, launches, seconds| Line { name, launches, seconds };
+        Findings {
+            profile_steps: 2,
+            profile_seconds: 0.5,
+            profile: vec![
+                line("matmul", 200, 0.2),
+                line("attn_fwd", 24, 0.12),
+                line("ce_fwd_bwd", 2, 0.04),
+                line("(download)", 4, 0.004),
+            ],
+            ..found()
         }
     }
 
@@ -450,6 +624,13 @@ mod tests {
         said(Spec { lr: 0.0, ..Spec::default() }, "learning rate");
         said(Spec { lr: f32::NAN, ..Spec::default() }, "learning rate");
         said(Spec { vocab: Some(0), ..Spec::default() }, "vocabulary");
+        said(
+            Spec { profile_steps: 101, ..Spec::default() },
+            "number of profiled steps is 101, not from 0 to 100",
+        );
+        assert!(Spec { profile_steps: 100, ..Spec::default() }.validate().is_ok());
+        assert!(Spec { profile_steps: 0, ..Spec::default() }.validate().is_ok());
+        assert_eq!(Spec::default().profile_steps, 3);
         assert!(Spec { steps: 100_000, ..Spec::default() }.validate().is_ok());
     }
 
@@ -577,5 +758,97 @@ mod tests {
         // An array of zeros is not divided by.
         assert!(relative_l2(&[0.0], &[0.0]) == 0.0 && relative_l2(&[1.0], &[0.0]).is_finite());
         assert!((relative(1.0, 3.0) - 0.5).abs() < 1e-7);
+    }
+
+    #[test]
+    fn the_profile_is_per_step_and_the_matmul_rate_is_from_the_same_estimate() {
+        let f = found_profiled();
+        assert!((f.profile_ms_per_step() - 250.0).abs() < 1e-9);
+        // 6 x 1e6 parameters x 2048 tokens = 12.288 GFLOP in the matmul's 100 ms a step.
+        assert!((f.matmul_gflops().unwrap() - 122.88).abs() < 1e-9);
+        // No profile, or no matmul in it, or a matmul that took no time: no rate.
+        assert_eq!(found().profile_ms_per_step(), 0.0);
+        assert_eq!(found().matmul_gflops(), None);
+        let none =
+            Findings { profile: vec![found_profiled().profile[1].clone()], ..found_profiled() };
+        assert_eq!(none.matmul_gflops(), None);
+        let zero = Findings {
+            profile: vec![Line { name: "matmul", launches: 1, seconds: 0.0 }],
+            ..found_profiled()
+        };
+        assert_eq!(zero.matmul_gflops(), None);
+        let no_steps = Findings { profile_steps: 0, ..found_profiled() };
+        assert_eq!(no_steps.matmul_gflops(), None);
+        assert_eq!(no_steps.profile_ms_per_step(), 0.0);
+    }
+
+    #[test]
+    fn the_table_gives_each_kernel_its_launches_time_share_and_time_a_launch() {
+        let text = found_profiled().text();
+        for want in [
+            "where a step's time goes (2 steps, each launch followed by a wait: 250.0 ms a step here, against 200.0 ms without the waits):",
+            "kernel              launches  ms a step   share us a launch",
+            "matmul                 100.0     100.00   40.0%      1000.0",
+            "attn_fwd                12.0      60.00   24.0%      5000.0",
+            "ce_fwd_bwd               1.0      20.00    8.0%     20000.0",
+            "(download)               2.0       2.00    0.8%      1000.0",
+            "(host and gaps)                   68.00   27.2%",
+            "the matmul launches alone run at about 123 GFLOP/s by the same estimate",
+            "result: right",
+        ] {
+            assert!(text.contains(want), "{want}\n{text}");
+        }
+        // No profile, no table.
+        assert!(!found().text().contains("where a step's time goes"));
+        // A profile slower than its parts is a gap, never a negative.
+        let tight = Findings { profile_seconds: 0.1, ..found_profiled() };
+        assert!(
+            tight.text().contains("(host and gaps)                    0.00    0.0%"),
+            "{}",
+            tight.text()
+        );
+    }
+
+    #[test]
+    fn a_profile_that_took_no_time_has_zero_shares_and_never_not_a_number() {
+        let text = Findings { profile_seconds: 0.0, ..found_profiled() }.text();
+        assert!(!text.contains("NaN") && !text.contains("inf"), "{text}");
+        assert!(text.contains("(host and gaps)                    0.00    0.0%"), "{text}");
+        assert!(text.contains("matmul                 100.0     100.00    0.0%"), "{text}");
+        let members = Findings { profile_seconds: 0.0, ..found_profiled() }.json();
+        let profile = members.iter().find(|(k, _)| k == "profile").unwrap().1.clone();
+        let Some(Value::Array(kernels)) = profile.get("kernels") else { panic!("no kernels") };
+        assert!(kernels.iter().all(|k| k.get("share").and_then(Value::as_f64) == Some(0.0)));
+    }
+
+    #[test]
+    fn the_json_carries_the_table() {
+        let members = found_profiled().json();
+        let profile = members.iter().find(|(k, _)| k == "profile").unwrap().1.clone();
+        assert_eq!(profile.get("steps").and_then(Value::as_i64), Some(2));
+        assert_eq!(profile.get("ms_per_step").and_then(Value::as_f64), Some(250.0));
+        assert!(
+            (profile.get("other_ms_per_step").and_then(Value::as_f64).unwrap() - 68.0).abs() < 1e-9
+        );
+        assert!(
+            (profile.get("matmul_gflops").and_then(Value::as_f64).unwrap() - 122.88).abs() < 1e-9
+        );
+        let Some(Value::Array(kernels)) = profile.get("kernels") else { panic!("no kernels") };
+        assert_eq!(kernels.len(), 4);
+        let first = &kernels[0];
+        assert_eq!(first.get("kernel").and_then(Value::as_str), Some("matmul"));
+        assert_eq!(first.get("launches_per_step").and_then(Value::as_f64), Some(100.0));
+        assert!((first.get("ms_per_step").and_then(Value::as_f64).unwrap() - 100.0).abs() < 1e-9);
+        assert!((first.get("share").and_then(Value::as_f64).unwrap() - 40.0).abs() < 1e-9);
+        assert!(
+            (first.get("us_per_launch").and_then(Value::as_f64).unwrap() - 1000.0).abs() < 1e-6
+        );
+        // Without a profile: no steps, no kernels, no rate.
+        let members = found().json();
+        let profile = members.iter().find(|(k, _)| k == "profile").unwrap().1.clone();
+        assert_eq!(profile.get("steps").and_then(Value::as_i64), Some(0));
+        assert_eq!(profile.get("ms_per_step").and_then(Value::as_f64), Some(0.0));
+        assert_eq!(profile.get("kernels"), Some(&Value::Array(Vec::new())));
+        assert!(profile.get("matmul_gflops").is_none());
     }
 }

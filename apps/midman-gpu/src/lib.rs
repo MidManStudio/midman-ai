@@ -33,6 +33,7 @@ pub mod gpu;
 pub mod kernels;
 pub mod ops;
 pub mod probe;
+pub mod profile;
 pub mod step;
 pub mod train;
 

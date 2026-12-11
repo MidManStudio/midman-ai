@@ -75,6 +75,7 @@ struct Flags {
     batch: Option<usize>,
     seq: Option<usize>,
     steps: Option<usize>,
+    profile_steps: Option<usize>,
     seed: Option<u64>,
     lr: Option<f32>,
 }
@@ -96,7 +97,9 @@ fn parse(args: &[String]) -> Result<(Command, Flags), GpuError> {
     };
     let allowed: &[&str] = match command {
         Command::Probe => &["json", "skip-cpu", "min-ms", "shapes"],
-        Command::Step => &["json", "preset", "vocab", "batch", "seq", "steps", "seed", "lr"],
+        Command::Step => {
+            &["json", "preset", "vocab", "batch", "seq", "steps", "profile-steps", "seed", "lr"]
+        }
         _ => &["json"],
     };
     let mut flags = Flags::default();
@@ -127,6 +130,7 @@ fn parse(args: &[String]) -> Result<(Command, Flags), GpuError> {
                     "batch" => flags.batch = Some(number(name, value)?),
                     "seq" => flags.seq = Some(number(name, value)?),
                     "steps" => flags.steps = Some(number(name, value)?),
+                    "profile-steps" => flags.profile_steps = Some(number(name, value)?),
                     "seed" => flags.seed = Some(number(name, value)?),
                     _ => flags.lr = Some(number(name, value)?),
                 }
@@ -276,6 +280,8 @@ fn help(json: bool, out: &mut dyn Write) -> Result<(), GpuError> {
     page.push_str("  --batch N       sequences in a batch (default 8)\n");
     page.push_str("  --seq N         tokens in a sequence (default 256)\n");
     page.push_str("  --steps N       steps to time after the compared one (default 20)\n");
+    page.push_str("  --profile-steps N  steps run afterwards with a wait after every launch, to say where the\n");
+    page.push_str("                  time goes, kernel by kernel (default 3, 0 for none)\n");
     page.push_str("  --lr X          learning rate of the timed steps (default 0.003)\n");
     page.push_str("  --seed N        seed of the weights and the batch (default 1)\n");
     page.push_str("  --json          one JSON document on one line\n\n");
@@ -402,6 +408,7 @@ fn step_spec(flags: &Flags) -> Result<Spec, GpuError> {
         steps: flags.steps.unwrap_or(defaults.steps),
         seed: flags.seed.unwrap_or(defaults.seed),
         lr: flags.lr.unwrap_or(defaults.lr),
+        profile_steps: flags.profile_steps.unwrap_or(defaults.profile_steps),
     };
     spec.validate().map_err(|e| GpuError::usage(e.to_string()))?;
     Ok(spec)
@@ -578,8 +585,24 @@ mod tests {
     #[test]
     fn the_step_command_reads_its_own_flags_and_refuses_the_probes() {
         let (command, flags) = parse(&args(&[
-            "step", "--preset", "small", "--vocab", "500", "--batch", "4", "--seq", "128",
-            "--steps", "7", "--seed", "9", "--lr", "0.01", "--json",
+            "step",
+            "--preset",
+            "small",
+            "--vocab",
+            "500",
+            "--batch",
+            "4",
+            "--seq",
+            "128",
+            "--steps",
+            "7",
+            "--profile-steps",
+            "2",
+            "--seed",
+            "9",
+            "--lr",
+            "0.01",
+            "--json",
         ]))
         .unwrap();
         assert_eq!(command, Command::Step);
@@ -593,6 +616,7 @@ mod tests {
                 batch: Some(4),
                 seq: Some(128),
                 steps: Some(7),
+                profile_steps: Some(2),
                 seed: Some(9),
                 lr: Some(0.01),
                 ..Flags::default()
@@ -605,6 +629,10 @@ mod tests {
         assert!(message(&["step", "--lr", "fast"]).contains("--lr is `fast`"));
         assert!(message(&["step", "--seed", "-1"]).contains("--seed is `-1`"));
         assert!(message(&["step", "--steps"]).contains("--steps needs a value"));
+        assert!(message(&["step", "--profile-steps", "x"])
+            .contains("--profile-steps is `x`, not a number"));
+        assert!(message(&["probe", "--profile-steps", "1"])
+            .contains("`probe` does not take --profile-steps"));
     }
 
     #[test]
@@ -618,6 +646,7 @@ mod tests {
             batch: Some(2),
             seq: Some(16),
             steps: Some(3),
+            profile_steps: Some(0),
             seed: Some(5),
             lr: Some(0.5),
             ..Flags::default()
@@ -632,7 +661,8 @@ mod tests {
                 seq: 16,
                 steps: 3,
                 seed: 5,
-                lr: 0.5
+                lr: 0.5,
+                profile_steps: 0,
             }
         );
         let refused = |flags: Flags, what: &str| {

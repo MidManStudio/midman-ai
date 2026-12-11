@@ -575,7 +575,16 @@ fn the_edges_of_what_is_allowed_are_where_they_are_said_to_be() {
 }
 
 fn smoke_spec() -> Spec {
-    Spec { preset: Preset::Smoke, vocab: None, batch: 2, seq: 8, steps: 2, seed: 3, lr: 0.02 }
+    Spec {
+        preset: Preset::Smoke,
+        vocab: None,
+        batch: 2,
+        seq: 8,
+        steps: 2,
+        seed: 3,
+        lr: 0.02,
+        profile_steps: 2,
+    }
 }
 
 #[test]
@@ -593,6 +602,46 @@ fn the_check_runs_a_model_on_a_right_device_and_finds_everything_right() {
     assert!(found.text().contains("result: right"));
     // The device's numbers are its own: not the CPU's copied over.
     assert_eq!(found.loss_step, found.first_loss);
+}
+
+#[test]
+fn the_profile_of_a_real_run_lists_every_kernel_a_step_launches_the_same_number_of_times_each_step()
+{
+    let Some(device) = HostDevice::start() else {
+        return;
+    };
+    let found = run_check(device, "the host", &smoke_spec()).unwrap();
+    assert_eq!(found.profile_steps, 2);
+    assert!(found.profile_seconds > 0.0 && found.profile_ms_per_step() > 0.0);
+    // Every launch of a step is in the table, and every step launches the same ones.
+    let kernels: Vec<_> = found.profile.iter().filter(|l| !l.name.starts_with('(')).collect();
+    for line in &found.profile {
+        assert!(line.launches % 2 == 0 && line.launches > 0, "{line:?}");
+        assert!(line.seconds > 0.0, "{line:?}");
+        let known = line.name.starts_with('(') || Kernel::ALL.iter().any(|k| k.name() == line.name);
+        assert!(known, "{}", line.name);
+    }
+    for name in
+        ["matmul", "attn_fwd", "attn_bwd_dq", "ce_fwd_bwd", "adamw", "rmsnorm_fwd", "embed_fwd"]
+    {
+        assert!(kernels.iter().any(|l| l.name == name), "{name} missing from {:?}", found.profile);
+    }
+    // The matmul runs more often than anything else in a step. The copies are three uploads a
+    // step (the batch's inputs and targets, and the zero the sum of squares starts from) and two
+    // reads (the loss and the norm).
+    let most = kernels.iter().max_by_key(|l| l.launches).unwrap();
+    assert_eq!(most.name, "matmul");
+    let copies = |name: &str| found.profile.iter().find(|l| l.name == name).map(|l| l.launches);
+    assert_eq!(copies("(upload)"), Some(6), "{:?}", found.profile);
+    assert_eq!(copies("(download)"), Some(4), "{:?}", found.profile);
+    assert!(found.profile.windows(2).all(|w| w[0].seconds >= w[1].seconds));
+    assert!(found.matmul_gflops().unwrap() > 0.0);
+    assert!(found.text().contains("where a step's time goes"));
+    // Taking no profile leaves the table empty and the check as it was.
+    let device = HostDevice::start().unwrap();
+    let plain = run_check(device, "the host", &Spec { profile_steps: 0, ..smoke_spec() }).unwrap();
+    assert!(plain.profile.is_empty() && plain.profile_seconds == 0.0 && plain.correct());
+    assert!(!plain.text().contains("where a step's time goes"));
 }
 
 #[test]
