@@ -74,6 +74,28 @@ pub struct Report {
     pub grad_norm: f32,
 }
 
+/// The two moments of one parameter, as a saved run holds them.
+#[derive(Debug, Clone, Copy)]
+pub struct SavedMoments<'a> {
+    /// The parameter's name.
+    pub name: &'a str,
+    /// The first moment, row-major like the parameter.
+    pub m: &'a [f32],
+    /// The second moment, row-major like the parameter.
+    pub v: &'a [f32],
+}
+
+/// A run saved at some step: the weights and the optimiser's moments at that step.
+#[derive(Debug, Clone, Copy)]
+pub struct SavedRun<'a> {
+    /// Optimiser steps taken when it was saved.
+    pub step: u64,
+    /// Every weight.
+    pub weights: &'a [Weights<'a>],
+    /// The moments of every parameter; none at step 0, all after it.
+    pub moments: &'a [SavedMoments<'a>],
+}
+
 /// The sizes of one run, checked once.
 #[derive(Debug, Clone, Copy)]
 struct Sizes {
@@ -671,6 +693,120 @@ impl<D: Device> Trainer<D> {
             all.push((p.name.clone(), m, v));
         }
         Ok(all)
+    }
+
+    /// Puts a saved run on the device: the weights, the moments and the step count. The next
+    /// step is then the one after the saved step, with the bias correction of that step. Only a
+    /// trainer that has taken no step can be restored, and nothing changes unless everything in
+    /// `saved` is acceptable.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the trainer has taken a step, a weight is missing, repeated, of
+    /// another shape or not a number, the saved step is 0 and there are moments, or it is above
+    /// 0 and a parameter's moments are missing, repeated, of another length, not numbers or
+    /// (the second moment) below 0, or the device fails.
+    pub fn restore(&mut self, saved: &SavedRun<'_>) -> Result<()> {
+        if self.step != 0 {
+            return Err(Error::invalid(
+                "the GPU step: only a trainer that has taken no step can be restored",
+            ));
+        }
+        let Trainer { dev, params, step, .. } = self;
+        if saved.weights.len() != params.len() {
+            return Err(Error::invalid(format!(
+                "the GPU step: the model has {} parameters, a saved run has {} weights",
+                params.len(),
+                saved.weights.len()
+            )));
+        }
+        let mut weights = Vec::with_capacity(params.len());
+        for p in params.iter() {
+            let mut found = saved.weights.iter().filter(|w| w.name == p.name);
+            let w = found.next().ok_or_else(|| {
+                Error::invalid(format!("the GPU step: the saved weight {} is missing", p.name))
+            })?;
+            if found.next().is_some() {
+                return Err(Error::invalid(format!(
+                    "the GPU step: the saved weight {} is given twice",
+                    p.name
+                )));
+            }
+            if w.shape != p.shape.as_slice() || w.data.len() != p.len() {
+                return Err(Error::invalid(format!(
+                    "the GPU step: the saved weight {} has shape {:?} and {} numbers, not {:?}",
+                    p.name,
+                    w.shape,
+                    w.data.len(),
+                    p.shape
+                )));
+            }
+            if !w.data.iter().all(|x| x.is_finite()) {
+                return Err(Error::invalid(format!(
+                    "the GPU step: the saved weight {} holds a number that is not finite",
+                    p.name
+                )));
+            }
+            weights.push(w.data);
+        }
+        let mut moments = Vec::new();
+        if saved.step == 0 {
+            if !saved.moments.is_empty() {
+                return Err(Error::invalid(
+                    "the GPU step: a run saved at step 0 has no moments, but some were given",
+                ));
+            }
+        } else {
+            if saved.moments.len() != params.len() {
+                return Err(Error::invalid(format!(
+                    "the GPU step: the model has {} parameters, a saved run has moments for {}",
+                    params.len(),
+                    saved.moments.len()
+                )));
+            }
+            for p in params.iter() {
+                let mut found = saved.moments.iter().filter(|m| m.name == p.name);
+                let m = found.next().ok_or_else(|| {
+                    Error::invalid(format!(
+                        "the GPU step: the saved moments of {} are missing",
+                        p.name
+                    ))
+                })?;
+                if found.next().is_some() {
+                    return Err(Error::invalid(format!(
+                        "the GPU step: the saved moments of {} are given twice",
+                        p.name
+                    )));
+                }
+                if m.m.len() != p.len() || m.v.len() != p.len() {
+                    return Err(Error::invalid(format!(
+                        "the GPU step: the saved moments of {} hold {} and {} numbers, not {}",
+                        p.name,
+                        m.m.len(),
+                        m.v.len(),
+                        p.len()
+                    )));
+                }
+                if !m.m.iter().all(|x| x.is_finite())
+                    || !m.v.iter().all(|x| x.is_finite() && *x >= 0.0)
+                {
+                    return Err(Error::invalid(format!(
+                        "the GPU step: the saved moments of {} hold a number that is not allowed",
+                        p.name
+                    )));
+                }
+                moments.push(*m);
+            }
+        }
+        for (i, p) in params.iter_mut().enumerate() {
+            dev.upload_f32(&mut p.w, weights[i])?;
+            if let Some(m) = moments.get(i) {
+                dev.upload_f32(&mut p.m, m.m)?;
+                dev.upload_f32(&mut p.v, m.v)?;
+            }
+        }
+        *step = saved.step;
+        Ok(())
     }
 
     fn load_batch(&mut self, inputs: &[usize], targets: &[usize]) -> Result<()> {

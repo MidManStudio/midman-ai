@@ -34,5 +34,6 @@ pub mod kernels;
 pub mod ops;
 pub mod probe;
 pub mod step;
+pub mod train;
 
 pub use commands::run;

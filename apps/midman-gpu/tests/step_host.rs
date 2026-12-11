@@ -17,388 +17,19 @@
 //!
 //! The test needs a C++ compiler and skips, saying so, where there is none.
 
-use midman_foundation::{Error, Rng};
+use midman_foundation::Rng;
 use midman_gpu::check::{run as run_check, Spec};
-use midman_gpu::device::{check_args, parameters, Arg, ArgKind, Device, Kernel};
+use midman_gpu::device::{Arg, Device, Kernel};
 use midman_gpu::ops::{self, Launch};
-use midman_gpu::step::{Hyper, Trainer, Weights};
+use midman_gpu::step::{Hyper, SavedMoments, SavedRun, Trainer, Weights};
 use midman_model::MidManModel;
 use midman_model_config::{ModelConfig, Preset};
 use midman_nn::Module;
 use midman_optim::{clip_global_norm, gather_gradients, AdamW};
-use std::io::{Read, Write};
-use std::path::PathBuf;
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::sync::OnceLock;
 
-const SERVER: &str = r#"
-#include <pthread.h>
-#include <cstdio>
-#include <cstdlib>
-#include <cstring>
-#include <cmath>
-#include <vector>
-#include <functional>
-
-struct dim3 { unsigned x, y, z; };
-static __thread dim3 threadIdx;
-static __thread dim3 blockIdx;
-static dim3 blockDim;
-static dim3 gridDim;
-static pthread_barrier_t barrier_;
-static pthread_mutex_t atomic_lock = PTHREAD_MUTEX_INITIALIZER;
-#define __global__
-#define __shared__ static
-#define __syncthreads() pthread_barrier_wait(&barrier_)
-static float atomicAdd(float* p, float v) {
-    pthread_mutex_lock(&atomic_lock); float old = *p; *p = old + v; pthread_mutex_unlock(&atomic_lock); return old;
-}
-static double atomicAdd(double* p, double v) {
-    pthread_mutex_lock(&atomic_lock); double old = *p; *p = old + v; pthread_mutex_unlock(&atomic_lock); return old;
-}
-
-KERNEL_SOURCE
-
-struct Job { unsigned tx, ty, bx, by; std::function<void()>* body; };
-static void* thread_main(void* p) {
-    Job* job = (Job*)p;
-    threadIdx.x = job->tx; threadIdx.y = job->ty; threadIdx.z = 0;
-    blockIdx.x = job->bx; blockIdx.y = job->by; blockIdx.z = 0;
-    (*job->body)();
-    return nullptr;
-}
-static void launch(unsigned gx, unsigned gy, unsigned bx, unsigned by, std::function<void()> body) {
-    blockDim.x = bx; blockDim.y = by; blockDim.z = 1;
-    gridDim.x = gx; gridDim.y = gy; gridDim.z = 1;
-    unsigned threads = bx * by;
-    pthread_attr_t attr;
-    pthread_attr_init(&attr);
-    pthread_attr_setstacksize(&attr, 512 * 1024);
-    for (unsigned y = 0; y < gy; y++) {
-        for (unsigned x = 0; x < gx; x++) {
-            pthread_barrier_init(&barrier_, nullptr, threads);
-            std::vector<pthread_t> ids(threads);
-            std::vector<Job> jobs(threads);
-            for (unsigned t = 0; t < threads; t++) {
-                jobs[t] = Job{t % bx, t / bx, x, y, &body};
-                if (pthread_create(&ids[t], &attr, thread_main, &jobs[t]) != 0) { fprintf(stderr, "cannot start a thread\n"); exit(2); }
-            }
-            for (unsigned t = 0; t < threads; t++) pthread_join(ids[t], nullptr);
-            pthread_barrier_destroy(&barrier_);
-        }
-    }
-}
-
-static float f32_of(unsigned long long s) { unsigned u = (unsigned)s; float f; memcpy(&f, &u, 4); return f; }
-
-static std::vector<std::vector<unsigned char>> mems;
-
-static void dispatch(unsigned k, unsigned gx, unsigned gy, unsigned bx, unsigned by, const unsigned long long* S) {
-    switch (k) {
-DISPATCH
-    default: fprintf(stderr, "no kernel %u\n", k); exit(2);
-    }
-}
-
-static void need(void* p, size_t n) { if (fread(p, 1, n, stdin) != n) exit(0); }
-static unsigned char u8() { unsigned char v; need(&v, 1); return v; }
-static unsigned u32() { unsigned v; need(&v, 4); return v; }
-static unsigned long long u64() { unsigned long long v; need(&v, 8); return v; }
-static void ack() { unsigned char z = 0; fwrite(&z, 1, 1, stdout); fflush(stdout); }
-
-int main() {
-    for (;;) {
-        int c = fgetc(stdin);
-        if (c == EOF || c == 'Q') return 0;
-        if (c == 'A') {
-            unsigned size = u32();
-            unsigned long long n = u64();
-            mems.push_back(std::vector<unsigned char>(n * size + size, 0));
-            // Every buffer has one more element than asked for, so a write past the end is seen.
-            unsigned id = (unsigned)mems.size() - 1;
-            fwrite(&id, 4, 1, stdout); fflush(stdout);
-        } else if (c == 'U') {
-            unsigned id = u32();
-            std::vector<unsigned char>& m = mems.at(id);
-            unsigned long long n = u64();
-            need(m.data(), n);
-            ack();
-        } else if (c == 'D') {
-            unsigned id = u32();
-            unsigned long long n = u64();
-            fwrite(mems.at(id).data(), 1, n, stdout); fflush(stdout);
-        } else if (c == 'G') {
-            // The guard: the bytes after the first n of buffer id.
-            unsigned id = u32();
-            unsigned long long n = u64();
-            unsigned size = u32();
-            const std::vector<unsigned char>& m = mems.at(id);
-            int ok = 1;
-            for (unsigned i = 0; i < size; i++) if (m[n + i] != 0) ok = 0;
-            unsigned char z = (unsigned char)ok; fwrite(&z, 1, 1, stdout); fflush(stdout);
-        } else if (c == 'L') {
-            unsigned k = u32();
-            unsigned gx = u32(), gy = u32(), bx = u32(), by = u32();
-            unsigned count = u32();
-            std::vector<unsigned long long> S(count);
-            for (unsigned i = 0; i < count; i++) {
-                unsigned char tag = u8();
-                unsigned long long v = u64();
-                S[i] = tag == 0 ? (unsigned long long)mems.at((size_t)v).data() : v;
-            }
-            dispatch(k, gx, gy, bx, by, S.data());
-            ack();
-        } else {
-            fprintf(stderr, "bad command %d\n", c); return 2;
-        }
-    }
-}
-"#;
-
-/// The C++ `case` that unpacks a launch of `kernel` as the kernel's own declaration says.
-fn dispatch_case(kernel: Kernel) -> String {
-    let args: Vec<String> = parameters(kernel)
-        .unwrap()
-        .iter()
-        .enumerate()
-        .map(|(i, p)| match p.kind {
-            ArgKind::Buffer => format!("({})S[{i}]", p.ctype),
-            ArgKind::I32 => format!("(int)S[{i}]"),
-            ArgKind::I64 => format!("(long long)S[{i}]"),
-            ArgKind::F32 => format!("f32_of(S[{i}])"),
-        })
-        .collect();
-    format!(
-        "    case {}: launch(gx, gy, bx, by, [&]() {{ {}({}); }}); break;\n",
-        kernel as usize,
-        kernel.name(),
-        args.join(", ")
-    )
-}
-
-fn server_binary() -> Option<&'static PathBuf> {
-    static BUILT: OnceLock<Option<PathBuf>> = OnceLock::new();
-    BUILT
-        .get_or_init(|| {
-            let cxx = ["c++", "g++"]
-                .into_iter()
-                .find(|c| Command::new(c).arg("--version").output().is_ok());
-            let Some(cxx) = cxx else {
-                eprintln!("skipping the step tests: no C++ compiler (c++ or g++) on the path");
-                return None;
-            };
-            let dir = std::env::temp_dir().join(format!("midman-gpu-step-{}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&dir);
-            std::fs::create_dir_all(&dir).unwrap();
-            let cases: String = Kernel::ALL.iter().map(|&k| dispatch_case(k)).collect();
-            let source = SERVER.replace("KERNEL_SOURCE", ops::SOURCE).replace("DISPATCH", &cases);
-            std::fs::write(dir.join("server.cpp"), source).unwrap();
-            let exe = dir.join("server");
-            let built = Command::new(cxx)
-                .args(["-O1", "-std=c++17", "-pthread", "-o"])
-                .arg(&exe)
-                .arg(dir.join("server.cpp"))
-                .output()
-                .unwrap();
-            assert!(
-                built.status.success(),
-                "the server does not build:\n{}",
-                String::from_utf8_lossy(&built.stderr)
-            );
-            Some(exe)
-        })
-        .as_ref()
-}
-
-/// A buffer of the host device: its number in the server and what it holds.
-struct HostBuffer {
-    id: u32,
-    elements: usize,
-    size: usize,
-}
-
-/// A device that runs the kernel source on the CPU in a separate process.
-struct HostDevice {
-    child: Child,
-    to: ChildStdin,
-    from: ChildStdout,
-    buffers: Vec<(u32, usize, usize)>,
-    launches: usize,
-}
-
-impl HostDevice {
-    fn start() -> Option<HostDevice> {
-        let exe = server_binary()?;
-        let mut child = Command::new(exe)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .expect("the server starts");
-        let to = child.stdin.take().unwrap();
-        let from = child.stdout.take().unwrap();
-        Some(HostDevice { child, to, from, buffers: Vec::new(), launches: 0 })
-    }
-
-    fn send(&mut self, bytes: &[u8]) -> midman_foundation::Result<()> {
-        self.to
-            .write_all(bytes)
-            .and_then(|()| self.to.flush())
-            .map_err(|e| Error::invalid(format!("the server is gone: {e}")))
-    }
-
-    fn read(&mut self, n: usize) -> midman_foundation::Result<Vec<u8>> {
-        let mut bytes = vec![0u8; n];
-        self.from
-            .read_exact(&mut bytes)
-            .map_err(|e| Error::invalid(format!("the server did not answer: {e}")))?;
-        Ok(bytes)
-    }
-
-    fn alloc(&mut self, size: usize, n: usize) -> midman_foundation::Result<HostBuffer> {
-        let mut command = vec![b'A'];
-        command.extend((size as u32).to_le_bytes());
-        command.extend((n as u64).to_le_bytes());
-        self.send(&command)?;
-        let id = u32::from_le_bytes(self.read(4)?.try_into().unwrap());
-        self.buffers.push((id, n, size));
-        Ok(HostBuffer { id, elements: n, size })
-    }
-
-    fn upload(
-        &mut self,
-        buffer: &HostBuffer,
-        bytes: &[u8],
-        count: usize,
-    ) -> midman_foundation::Result<()> {
-        if count != buffer.elements {
-            return Err(Error::invalid(format!(
-                "an upload of {count} numbers into a buffer of {}",
-                buffer.elements
-            )));
-        }
-        let mut command = vec![b'U'];
-        command.extend(buffer.id.to_le_bytes());
-        command.extend((bytes.len() as u64).to_le_bytes());
-        command.extend(bytes);
-        self.send(&command)?;
-        self.read(1).map(|_| ())
-    }
-
-    /// Whether every buffer still has its zeroed guard element after the last one asked for.
-    fn guards_intact(&mut self) -> bool {
-        let buffers = self.buffers.clone();
-        buffers.into_iter().all(|(id, n, size)| {
-            let mut command = vec![b'G'];
-            command.extend(id.to_le_bytes());
-            command.extend(((n * size) as u64).to_le_bytes());
-            command.extend((size as u32).to_le_bytes());
-            self.send(&command).unwrap();
-            self.read(1).unwrap()[0] == 1
-        })
-    }
-}
-
-impl Drop for HostDevice {
-    fn drop(&mut self) {
-        let _ = self.to.write_all(b"Q");
-        let _ = self.child.wait();
-    }
-}
-
-impl Device for HostDevice {
-    type Buffer = HostBuffer;
-
-    fn alloc_f32(&mut self, n: usize) -> midman_foundation::Result<HostBuffer> {
-        self.alloc(4, n)
-    }
-
-    fn alloc_i32(&mut self, n: usize) -> midman_foundation::Result<HostBuffer> {
-        self.alloc(4, n)
-    }
-
-    fn alloc_f64(&mut self, n: usize) -> midman_foundation::Result<HostBuffer> {
-        self.alloc(8, n)
-    }
-
-    fn upload_f32(
-        &mut self,
-        buffer: &mut HostBuffer,
-        data: &[f32],
-    ) -> midman_foundation::Result<()> {
-        let bytes: Vec<u8> = data.iter().flat_map(|x| x.to_le_bytes()).collect();
-        self.upload(buffer, &bytes, data.len())
-    }
-
-    fn upload_i32(
-        &mut self,
-        buffer: &mut HostBuffer,
-        data: &[i32],
-    ) -> midman_foundation::Result<()> {
-        let bytes: Vec<u8> = data.iter().flat_map(|x| x.to_le_bytes()).collect();
-        self.upload(buffer, &bytes, data.len())
-    }
-
-    fn upload_f64(
-        &mut self,
-        buffer: &mut HostBuffer,
-        data: &[f64],
-    ) -> midman_foundation::Result<()> {
-        let bytes: Vec<u8> = data.iter().flat_map(|x| x.to_le_bytes()).collect();
-        self.upload(buffer, &bytes, data.len())
-    }
-
-    fn download_f32(
-        &mut self,
-        buffer: &HostBuffer,
-        out: &mut [f32],
-    ) -> midman_foundation::Result<()> {
-        if out.len() != buffer.elements || buffer.size != 4 {
-            return Err(Error::invalid("a download into an array of another length"));
-        }
-        let mut command = vec![b'D'];
-        command.extend(buffer.id.to_le_bytes());
-        command.extend(((out.len() * 4) as u64).to_le_bytes());
-        self.send(&command)?;
-        let bytes = self.read(out.len() * 4)?;
-        for (o, chunk) in out.iter_mut().zip(bytes.chunks(4)) {
-            *o = f32::from_le_bytes(chunk.try_into().unwrap());
-        }
-        Ok(())
-    }
-
-    fn launch(
-        &mut self,
-        kernel: Kernel,
-        launch: Launch,
-        args: &[Arg<'_, HostBuffer>],
-    ) -> midman_foundation::Result<()> {
-        check_args(kernel, args)?;
-        let mut command = vec![b'L'];
-        for v in [
-            kernel as u32,
-            launch.grid.0,
-            launch.grid.1,
-            launch.block.0,
-            launch.block.1,
-            args.len() as u32,
-        ] {
-            command.extend(v.to_le_bytes());
-        }
-        for arg in args {
-            let (tag, value): (u8, u64) = match arg {
-                Arg::Buffer(b) => (0, u64::from(b.id)),
-                Arg::I32(v) => (1, i64::from(*v) as u64),
-                Arg::I64(v) => (2, *v as u64),
-                Arg::F32(v) => (3, u64::from(v.to_bits())),
-            };
-            command.push(tag);
-            command.extend(value.to_le_bytes());
-        }
-        self.send(&command)?;
-        self.launches += 1;
-        self.read(1).map(|_| ())
-    }
-}
+#[path = "support/host.rs"]
+mod host;
+use host::{HostBuffer, HostDevice};
 
 fn random(n: usize, seed: u64, scale: f32) -> Vec<f32> {
     let mut rng = Rng::seed_from_u64(seed);
@@ -1046,4 +677,234 @@ fn the_check_stops_with_an_error_when_the_device_cannot_train() {
     };
     let error = run_check(device, "x", &Spec { batch: 0, ..smoke_spec() }).unwrap_err().to_string();
     assert!(error.contains("at least 1"), "{error}");
+}
+
+/// A trainer on a new host device, with the weights of `model`, for a batch of 2 x 8.
+fn fresh(config: &ModelConfig, model: &MidManModel) -> Option<Trainer<HostDevice>> {
+    let device = HostDevice::start()?;
+    Some(Trainer::new(device, config, HYPER, 2, 8, &weights_of(model)).unwrap())
+}
+
+#[test]
+fn a_saved_run_is_put_on_the_device_at_its_step_and_goes_on_as_the_run_it_was_saved_from() {
+    let config = config(true, 2, 1);
+    let model = cpu_model(&config, 3);
+    let Some(mut first) = fresh(&config, &model) else {
+        return;
+    };
+    let mut second = fresh(&config, &model).unwrap();
+    let (inputs, targets) = batch(&config, 2, 8, 9);
+    first.step(&inputs, &targets, 0.01).unwrap();
+    first.step(&inputs, &targets, 0.01).unwrap();
+    let (params, moments) = (first.parameters().unwrap(), first.moments().unwrap());
+    let w: Vec<Weights<'_>> =
+        params.iter().map(|(n, s, d)| Weights { name: n, shape: s, data: d }).collect();
+    let m: Vec<SavedMoments<'_>> =
+        moments.iter().map(|(n, m, v)| SavedMoments { name: n, m, v }).collect();
+    second.restore(&SavedRun { step: 2, weights: &w, moments: &m }).unwrap();
+    assert_eq!(second.step_count(), 2);
+    // Both take the third step: the same loss, the same norm, and the same weights and moments
+    // after it, which they only do if the step count (the bias correction) and the moments came.
+    let (a, b) = (
+        first.step(&inputs, &targets, 0.01).unwrap(),
+        second.step(&inputs, &targets, 0.01).unwrap(),
+    );
+    close("loss", &[b.loss], &[a.loss], 1e-5);
+    close("norm", &[b.grad_norm], &[a.grad_norm], 1e-4);
+    assert_eq!((first.step_count(), second.step_count()), (3, 3));
+    for ((name, _, x), (_, _, y)) in
+        first.parameters().unwrap().iter().zip(second.parameters().unwrap().iter())
+    {
+        close(name, y, x, 1e-5);
+    }
+    for ((name, m1, v1), (_, m2, v2)) in
+        first.moments().unwrap().iter().zip(second.moments().unwrap().iter())
+    {
+        close(&format!("{name} m"), m2, m1, 1e-5);
+        close(&format!("{name} v"), v2, v1, 1e-5);
+    }
+}
+
+#[test]
+fn a_run_saved_before_any_step_puts_its_weights_on_the_device_and_nothing_else() {
+    let config = config(true, 2, 1);
+    let model = cpu_model(&config, 3);
+    let other = cpu_model(&config, 4);
+    let Some(mut trainer) = fresh(&config, &model) else {
+        return;
+    };
+    let w = weights_of(&other);
+    trainer.restore(&SavedRun { step: 0, weights: &w, moments: &[] }).unwrap();
+    assert_eq!(trainer.step_count(), 0);
+    for ((name, _, got), want) in trainer.parameters().unwrap().iter().zip(&w) {
+        assert_eq!(name, want.name);
+        assert_eq!(got.as_slice(), want.data, "{name}");
+    }
+    assert!(trainer
+        .moments()
+        .unwrap()
+        .iter()
+        .all(|(_, m, v)| m.iter().chain(v).all(|x| *x == 0.0)));
+}
+
+#[test]
+fn a_saved_run_with_anything_wrong_in_it_is_refused_by_name_and_changes_nothing() {
+    let config = config(true, 2, 1);
+    let model = cpu_model(&config, 3);
+    let other = cpu_model(&config, 4);
+    let Some(mut stepped) = fresh(&config, &model) else {
+        return;
+    };
+    let (inputs, targets) = batch(&config, 2, 8, 9);
+    stepped.step(&inputs, &targets, 0.01).unwrap();
+    let (params, moments) = (stepped.parameters().unwrap(), stepped.moments().unwrap());
+    let good_w: Vec<Weights<'_>> = weights_of(&other);
+    let good_m: Vec<SavedMoments<'_>> =
+        moments.iter().map(|(n, m, v)| SavedMoments { name: n, m, v }).collect();
+    // The trainer that has taken a step cannot be restored.
+    let e = stepped.restore(&SavedRun { step: 1, weights: &good_w, moments: &good_m }).unwrap_err();
+    assert!(e.to_string().contains("only a trainer that has taken no step can be restored"), "{e}");
+    assert_eq!(stepped.parameters().unwrap(), params, "a refused restore changed a weight");
+
+    let last = good_w.len() - 1;
+    let broken = |what: &str,
+                  w: &[Weights<'_>],
+                  step: u64,
+                  m: &[SavedMoments<'_>],
+                  wanted: &str| {
+        let mut trainer = fresh(&config, &model).unwrap();
+        let before = trainer.parameters().unwrap();
+        let e = trainer.restore(&SavedRun { step, weights: w, moments: m }).unwrap_err();
+        assert!(e.to_string().contains(wanted), "{what}: `{wanted}` not in `{e}`");
+        assert_eq!(trainer.step_count(), 0, "{what}");
+        assert_eq!(
+            trainer.parameters().unwrap(),
+            before,
+            "{what}: a refused restore changed a weight"
+        );
+        assert!(
+            trainer.moments().unwrap().iter().all(|(_, m, v)| m.iter().chain(v).all(|x| *x == 0.0)),
+            "{what}: a refused restore changed a moment"
+        );
+    };
+    let n = good_w.len();
+    broken(
+        "too few weights",
+        &good_w[..last],
+        0,
+        &[],
+        &format!("the model has {n} parameters, a saved run has {last} weights"),
+    );
+    let mut renamed = good_w.clone();
+    renamed[2].name = "nonsense";
+    broken(
+        "a weight missing",
+        &renamed,
+        0,
+        &[],
+        &format!("the saved weight {} is missing", good_w[2].name),
+    );
+    let mut twice = good_w.clone();
+    twice[last].name = good_w[0].name;
+    broken(
+        "a weight twice",
+        &twice,
+        0,
+        &[],
+        &format!("the saved weight {} is given twice", good_w[0].name),
+    );
+    let wrong = [1usize];
+    let mut shaped = good_w.clone();
+    shaped[1].shape = &wrong;
+    broken(
+        "a shape",
+        &shaped,
+        0,
+        &[],
+        &format!("the saved weight {} has shape [1]", good_w[1].name),
+    );
+    let short = vec![0.0f32; good_w[1].data.len() - 1];
+    let mut cut = good_w.clone();
+    cut[1].data = &short;
+    broken("a short weight", &cut, 0, &[], "numbers, not");
+    let mut nan = good_w[3].data.to_vec();
+    nan[0] = f32::NAN;
+    let mut poisoned = good_w.clone();
+    poisoned[3].data = &nan;
+    broken(
+        "a weight that is NaN",
+        &poisoned,
+        0,
+        &[],
+        &format!("saved weight {} holds a number that is not finite", good_w[3].name),
+    );
+
+    broken("moments at step 0", &good_w, 0, &good_m, "a run saved at step 0 has no moments");
+    broken(
+        "one moment at step 0",
+        &good_w,
+        0,
+        &good_m[..1],
+        "a run saved at step 0 has no moments",
+    );
+    let mn = good_m.len();
+    broken(
+        "too few moments",
+        &good_w,
+        1,
+        &good_m[..mn - 1],
+        &format!("the model has {n} parameters, a saved run has moments for {}", mn - 1),
+    );
+    let mut gone = good_m.clone();
+    gone[4].name = "nonsense";
+    broken(
+        "moments missing",
+        &good_w,
+        1,
+        &gone,
+        &format!("the saved moments of {} are missing", good_m[4].name),
+    );
+    let mut dup = good_m.clone();
+    dup[mn - 1].name = good_m[0].name;
+    broken(
+        "moments twice",
+        &good_w,
+        1,
+        &dup,
+        &format!("the saved moments of {} are given twice", good_m[0].name),
+    );
+    let few = vec![0.0f32; good_m[2].m.len() - 1];
+    let mut thin = good_m.clone();
+    thin[2].m = &few;
+    broken("a short first moment", &good_w, 1, &thin, "numbers, not");
+    let mut thin = good_m.clone();
+    thin[2].v = &few;
+    broken("a short second moment", &good_w, 1, &thin, "numbers, not");
+    let mut bad_m = good_m[5].m.to_vec();
+    bad_m[0] = f32::INFINITY;
+    let mut inf = good_m.clone();
+    inf[5].m = &bad_m;
+    broken("an infinite first moment", &good_w, 1, &inf, "hold a number that is not allowed");
+    let mut bad_v = good_m[5].v.to_vec();
+    bad_v[0] = -1e-3;
+    let mut neg = good_m.clone();
+    neg[5].v = &bad_v;
+    broken("a negative second moment", &good_w, 1, &neg, "hold a number that is not allowed");
+    let mut bad_v = good_m[5].v.to_vec();
+    bad_v[0] = f32::INFINITY;
+    let mut infv = good_m.clone();
+    infv[5].v = &bad_v;
+    broken("an infinite second moment", &good_w, 1, &infv, "hold a number that is not allowed");
+    let mut bad_v = good_m[5].v.to_vec();
+    bad_v[0] = f32::NAN;
+    let mut nanv = good_m.clone();
+    nanv[5].v = &bad_v;
+    broken("a NaN second moment", &good_w, 1, &nanv, "hold a number that is not allowed");
+    // A second moment of exactly 0 is allowed (a weight that has had no gradient).
+    let zero_v = vec![0.0f32; good_m[5].v.len()];
+    let mut zero = good_m.clone();
+    zero[5].v = &zero_v;
+    let mut ok = fresh(&config, &model).unwrap();
+    ok.restore(&SavedRun { step: 1, weights: &good_w, moments: &zero }).unwrap();
+    assert_eq!(ok.step_count(), 1);
 }

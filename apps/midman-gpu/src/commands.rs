@@ -2,7 +2,7 @@
 // NOTICE: Full documentation, design decisions, and fix history for this file
 // live in docs/midman-gpu.md, section "commands.rs"
 // ============================================================================
-//! The command line: `probe`, `step`, `help`, `version`, parsed by hand like the other programs
+//! The command line: `probe`, `step`, `train`, `help`, `version`, parsed by hand like the other programs
 //! (`docs/mid-cli.md` of mid-engine): `--json` gives one JSON document on one line with
 //! `schema`, `command` and `ok`; exit codes are 0 done, 1 the thing asked failed (a kernel gave
 //! a wrong answer), 2 usage, 3 environment (no CUDA, no card).
@@ -32,16 +32,15 @@ pub struct GpuError {
 }
 
 impl GpuError {
-    fn usage(message: impl Into<String>) -> GpuError {
+    pub(crate) fn usage(message: impl Into<String>) -> GpuError {
         GpuError { code: 2, kind: "usage", message: message.into() }
     }
 
-    fn environment(message: impl Into<String>) -> GpuError {
+    pub(crate) fn environment(message: impl Into<String>) -> GpuError {
         GpuError { code: 3, kind: "environment", message: message.into() }
     }
 
-    #[cfg(feature = "cuda")]
-    fn failed(message: impl Into<String>) -> GpuError {
+    pub(crate) fn failed(message: impl Into<String>) -> GpuError {
         GpuError { code: 1, kind: "failed", message: message.into() }
     }
 }
@@ -188,6 +187,12 @@ fn emit(out: &mut dyn Write, value: &Value) -> Result<(), GpuError> {
 /// to `err`.
 pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> u8 {
     let json_asked = args.iter().any(|a| a == "--json");
+    if args.first().map(String::as_str) == Some("train") {
+        return match train(&args[1..], out, err) {
+            Ok(code) => code,
+            Err(e) => fail("train", json_asked, &e, out, err),
+        };
+    }
     let (command, flags) = match parse(args) {
         Ok(parsed) => parsed,
         Err(e) => return fail("gpu", json_asked, &e, out, err),
@@ -233,6 +238,7 @@ fn help(json: bool, out: &mut dyn Write) -> Result<(), GpuError> {
                     "step",
                     "check a whole training step on the GPU against the CPU model, and time it",
                 ),
+                ("train", "train a model on the GPU over token shards, as the CPU trainer does"),
                 ("help", "this page"),
                 ("version", "print the version"),
             ]
@@ -252,6 +258,10 @@ fn help(json: bool, out: &mut dyn Write) -> Result<(), GpuError> {
     page.push_str("           and compare them with the CPU kernel (needs a build with --features cuda and an NVIDIA GPU)\n");
     page.push_str("  step     run MidMan's whole training step on the GPU: compare the loss, the gradient norm and the\n");
     page.push_str("           gradient of every parameter with the CPU model's, then time steps (needs --features cuda)\n");
+    page.push_str("  train    train a model on the GPU over token shards: the CPU trainer's data, schedule, state file\n");
+    page.push_str(
+        "           and weights, so a run can move between the two (needs --features cuda)\n",
+    );
     page.push_str("  help     this page\n  version  print the version\n\n");
     page.push_str("probe flags:\n");
     page.push_str("  --shapes A,B    only these shapes (");
@@ -269,8 +279,18 @@ fn help(json: bool, out: &mut dyn Write) -> Result<(), GpuError> {
     page.push_str("  --lr X          learning rate of the timed steps (default 0.003)\n");
     page.push_str("  --seed N        seed of the weights and the batch (default 1)\n");
     page.push_str("  --json          one JSON document on one line\n\n");
+    page.push_str("train flags (see `midman-training`'s train example, which they copy):\n");
     page.push_str(
-        "Exit codes: 0 done, 1 a kernel or the step gave a wrong answer, 2 usage error, 3 no CUDA or no GPU.\n",
+        "  --shards DIR --out DIR --preset NAME --steps N --batch N --seq N   required\n",
+    );
+    page.push_str(
+        "  --eval-shards DIR, --eval-set NAME=DIR   held-out data; --eval-every, --eval-batches\n",
+    );
+    page.push_str("  --minutes M      stop after saving when this many minutes have passed\n");
+    page.push_str("  --resume         continue the run in --out; with --anneal-steps N finish it with a decay\n");
+    page.push_str("  --seed, --max-lr, --min-lr, --warmup, --weight-decay, --clip, --save-every, --log-every, --json\n\n");
+    page.push_str(
+        "Exit codes: 0 done, 1 a kernel or the step gave a wrong answer or the run failed, 2 usage error, 3 no CUDA or no GPU.\n",
     );
     out.write_all(page.as_bytes())
         .map_err(|e| GpuError::environment(format!("cannot write the output: {e}")))
@@ -445,6 +465,44 @@ fn step_with_cuda(
         }
     }
     Ok(u8::from(!ok))
+}
+
+/// `midman-gpu train`: reads the flags, then runs on the card.
+fn train(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> Result<u8, GpuError> {
+    let parsed = crate::train::parse_args(args)?;
+    train_with_cuda(&parsed, out, err)
+}
+
+#[cfg(not(feature = "cuda"))]
+fn train_with_cuda(
+    _args: &crate::train::TrainArgs,
+    _out: &mut dyn Write,
+    _err: &mut dyn Write,
+) -> Result<u8, GpuError> {
+    Err(GpuError::environment(
+        "midman-gpu was built without the cuda feature: build it with `cargo build --release -p midman-gpu --features cuda`",
+    ))
+}
+
+#[cfg(feature = "cuda")]
+fn train_with_cuda(
+    args: &crate::train::TrainArgs,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> Result<u8, GpuError> {
+    let device = crate::cuda_device::CudaDevice::open().map_err(GpuError::environment)?;
+    let name = device.name().to_string();
+    let capability = device.capability();
+    let _ = writeln!(err, "device: {name} (compute capability {}.{})", capability.0, capability.1);
+    let summary = crate::train::run(device, &name, args, err)?;
+    let tokens_per_step = args.batch * args.seq;
+    if args.json {
+        emit(out, &report("train", true, summary.json(tokens_per_step)))?;
+    } else {
+        out.write_all(summary.text(tokens_per_step).as_bytes())
+            .map_err(|e| GpuError::environment(format!("cannot write the output: {e}")))?;
+    }
+    Ok(0)
 }
 
 #[cfg(not(feature = "cuda"))]

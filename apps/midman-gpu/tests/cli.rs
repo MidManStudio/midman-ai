@@ -33,6 +33,10 @@ fn help_and_version_are_text_or_one_line_of_json() {
         "square_4096",
         "Exit codes",
         "step flags:",
+        "train flags",
+        "--resume",
+        "--eval-set NAME=DIR",
+        "--minutes M",
         "--preset NAME",
         "--batch N",
         "--seq N",
@@ -56,7 +60,7 @@ fn help_and_version_are_text_or_one_line_of_json() {
     let commands = report.get("commands").and_then(Value::as_array).unwrap();
     let names: Vec<&str> =
         commands.iter().filter_map(|c| c.get("name").and_then(Value::as_str)).collect();
-    assert_eq!(names, ["probe", "step", "help", "version"]);
+    assert_eq!(names, ["probe", "step", "train", "help", "version"]);
 
     let (code, out, _) = gpu(&["version"]);
     assert_eq!((code, out.as_str()), (0, "midman-gpu 0.0.1\n"));
@@ -98,6 +102,90 @@ fn each_mistake_is_refused_with_exit_code_2_and_a_message() {
     let error = report.get("error").unwrap();
     assert_eq!(error.get("kind").and_then(Value::as_str), Some("usage"));
     assert!(error.get("message").and_then(Value::as_str).unwrap().contains("--min-ms"));
+}
+
+/// The flags of a valid `train` command, to which a test adds or from which it takes.
+const TRAIN: [&str; 14] = [
+    "train", "--shards", "d", "--out", "o", "--preset", "smoke", "--steps", "2", "--batch", "2",
+    "--seq", "8", "--json",
+];
+
+fn train_without(flag: &str) -> Vec<&'static str> {
+    let at = TRAIN.iter().position(|a| *a == flag).unwrap();
+    // Without the --json at the end: these are text reports.
+    TRAIN[..13]
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| *i != at && *i != at + 1)
+        .map(|(_, a)| *a)
+        .collect()
+}
+
+#[test]
+fn each_mistake_in_a_train_command_is_refused_with_its_message_before_any_device_is_asked() {
+    let with = |extra: &[&'static str]| {
+        let mut args: Vec<&str> = TRAIN.to_vec();
+        args.pop(); // the --json: these are text reports
+        args.extend(extra);
+        args
+    };
+    let cases: Vec<(Vec<&str>, &str)> = vec![
+        (vec!["train"], "--shards is required"),
+        (train_without("--out"), "--out is required"),
+        (train_without("--preset"), "--preset is required"),
+        (train_without("--steps"), "--steps is required"),
+        (train_without("--batch"), "--batch is required"),
+        (train_without("--seq"), "--seq is required"),
+        (with(&["--bogus", "1"]), "unknown argument `--bogus`"),
+        (with(&["--minutes"]), "--minutes needs a value"),
+        (with(&["--steps", "x"]), "`x` is not a number for --steps"),
+        (with(&["--preset", "huge"]), "--preset"),
+        (with(&["--anneal-steps", "3"]), "--anneal-steps needs --resume"),
+        (with(&["--resume", "--anneal-steps", "0"]), "--anneal-steps must be above zero"),
+        (with(&["--save-every", "0"]), "must be above zero"),
+        (with(&["--eval-every", "0"]), "must be above zero"),
+        (with(&["--log-every", "0"]), "must be above zero"),
+        (with(&["--eval-set", "Bad=x"]), "`Bad` is not a name for --eval-set"),
+        (with(&["--eval-set", "nodir"]), "`nodir` is not NAME=DIR for --eval-set"),
+        (with(&["--eval-set", "a=x", "--eval-set", "a=y"]), "--eval-set `a` is given twice"),
+    ];
+    for (args, message) in cases {
+        let (code, out, err) = gpu(&args);
+        assert_eq!((code, out.as_str()), (2, ""), "{args:?}");
+        assert!(err.contains(message), "{args:?}: {err}");
+        assert!(err.contains("usage: midman-gpu train --shards DIR"), "{args:?}: {err}");
+    }
+    // With --json the mistake is a document on the output.
+    let (code, out, err) = gpu(&["train", "--json"]);
+    assert_eq!((code, err.as_str()), (2, ""));
+    let error = json(&out);
+    assert_eq!(error.get("command").and_then(Value::as_str), Some("train"));
+    let error = error.get("error").unwrap();
+    assert_eq!(error.get("kind").and_then(Value::as_str), Some("usage"));
+    assert!(error.get("message").and_then(Value::as_str).unwrap().contains("--shards is required"));
+}
+
+#[cfg(not(feature = "cuda"))]
+#[test]
+fn a_build_without_cuda_says_so_for_train_after_checking_the_flags() {
+    let (code, out, err) = gpu(&TRAIN[..13]);
+    assert_eq!((code, out.as_str()), (3, ""));
+    assert!(err.contains("built without the cuda feature"), "{err}");
+    let (code, out, _) = gpu(&TRAIN);
+    assert_eq!(code, 3);
+    let error = json(&out);
+    assert_eq!(error.get("command").and_then(Value::as_str), Some("train"));
+    assert_eq!(
+        error.get("error").unwrap().get("kind").and_then(Value::as_str),
+        Some("environment")
+    );
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+fn train_without_a_card_gives_exit_code_3_and_with_one_fails_on_data_that_is_not_there() {
+    let (code, _, err) = gpu(&TRAIN[..13]);
+    assert!(code == 3 || code == 1, "exit {code}: {err}");
 }
 
 #[test]

@@ -55,4 +55,6 @@ pub use classes::{
 pub use config::TrainConfig;
 pub use quant_report::{detect_preset, parse_bits, render_markdown, render_tsv, Row};
 pub use state::{load_state, progress_of, state_to_file, Progress, STATE_FORMAT, STATE_VERSION};
-pub use trainer::{evaluate_model, EvalReport, StepReport, Trainer};
+pub use trainer::{
+    eval_batch, eval_plan, evaluate_model, EvalPlan, EvalReport, StepReport, Trainer,
+};

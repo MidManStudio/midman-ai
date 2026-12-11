@@ -35,5 +35,11 @@ midman-nn           = { path = "../../crates/midman-nn" }
 # The check (check.rs) makes a model with the CPU model's own code and compares the device with it.
 midman-model        = { path = "../../crates/midman-model" }
 midman-optim        = { path = "../../crates/midman-optim" }
+# The train command (train.rs) keeps the same data, schedule, state file and held-out batches as
+# the CPU trainer, so a run can be moved between the two: it reads shards with midman-data,
+# writes checkpoints with midman-checkpoint and takes its settings and batches from midman-training.
+midman-data         = { path = "../../crates/midman-data" }
+midman-checkpoint   = { path = "../../crates/midman-checkpoint" }
+midman-training     = { path = "../../crates/midman-training" }
 # Bindings to the CUDA driver and NVRTC (MIT or Apache-2.0). The kernels are ours; no framework.
 cudarc = { version = "0.19", optional = true, default-features = false, features = ["std", "driver", "nvrtc", "dynamic-loading", "cuda-12020"] }

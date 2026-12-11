@@ -385,6 +385,8 @@ name = "midman-gpu"
 version = "0.0.1"
 dependencies = [
  "cudarc",
+ "midman-checkpoint",
+ "midman-data",
  "midman-foundation",
  "midman-model",
  "midman-model-config",
@@ -392,6 +394,7 @@ dependencies = [
  "midman-optim",
  "midman-tensor",
  "midman-tools",
+ "midman-training",
 ]
 
 [[package]]

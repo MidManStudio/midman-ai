@@ -84,16 +84,26 @@ pub fn evaluate_model(
 
 /// How an evaluation walks through its data: the batches, and the rows they hold.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct EvalPlan {
-    pub(crate) batch: usize,
-    pub(crate) batches: usize,
-    pub(crate) rows: usize,
-    pub(crate) seq: usize,
+pub struct EvalPlan {
+    /// Sequences in a batch: the run's batch size, or all there are if the data holds fewer.
+    pub batch: usize,
+    /// How many batches are taken.
+    pub batches: usize,
+    /// Sequences taken in all.
+    pub rows: usize,
+    /// Tokens in a sequence.
+    pub seq: usize,
 }
 
 /// Checks that `data` can be evaluated by a model with `vocab_size` tokens and works out the
-/// batches. Shared by every evaluation, so that they all look at the same sequences.
-pub(crate) fn eval_plan(
+/// batches. Shared by every evaluation, so that they all look at the same sequences: the
+/// evaluation of a model on the CPU, of the per-class table, and of a model on a GPU.
+///
+/// # Errors
+///
+/// Returns an error if `data` has another vocabulary than the model's, if it is empty, or if
+/// `max_batches` or `batch_size` is zero.
+pub fn eval_plan(
     vocab_size: usize,
     data: &Sequences,
     batch_size: usize,
@@ -120,11 +130,11 @@ pub(crate) fn eval_plan(
 }
 
 /// The inputs and the targets (the inputs shifted by one) of batch `b` of a plan.
-pub(crate) fn eval_batch(
-    data: &Sequences,
-    plan: &EvalPlan,
-    b: usize,
-) -> Result<(Vec<usize>, Vec<usize>)> {
+///
+/// # Errors
+///
+/// Returns an error if the data has no sequence a row of the batch points at.
+pub fn eval_batch(data: &Sequences, plan: &EvalPlan, b: usize) -> Result<(Vec<usize>, Vec<usize>)> {
     let seq = plan.seq;
     let mut inputs = Vec::with_capacity(plan.batch * seq);
     let mut targets = Vec::with_capacity(plan.batch * seq);
