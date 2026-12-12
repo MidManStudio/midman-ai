@@ -33,6 +33,7 @@ static dim3 gridDim;
 static pthread_barrier_t barrier_;
 static pthread_mutex_t atomic_lock = PTHREAD_MUTEX_INITIALIZER;
 #define __global__
+#define __device__
 #define __shared__ static
 #define __syncthreads() pthread_barrier_wait(&barrier_)
 static float atomicAdd(float* p, float v) {

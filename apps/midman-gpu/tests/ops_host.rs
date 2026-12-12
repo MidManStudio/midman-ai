@@ -44,6 +44,7 @@ static dim3 gridDim;
 static pthread_barrier_t barrier_;
 static pthread_mutex_t atomic_lock = PTHREAD_MUTEX_INITIALIZER;
 #define __global__
+#define __device__
 #define __shared__ static
 #define __syncthreads() pthread_barrier_wait(&barrier_)
 static float atomicAdd(float* p, float v) {
@@ -579,6 +580,24 @@ fn attention_and_its_three_gradients_match_the_cpu_attention_for_every_head_shar
         (1, 9, 4, 1, 32, 1.0),
         (1, 1, 2, 1, 4, 1.0),
         (1, 8, 2, 1, 8, 20.0),
+        // The tiled versions (heads of 16, 32 and 64), on times that are not a block of 64: one
+        // block and a half, a block and one more query, exactly a block, three blocks; tiles of
+        // 64, 32 and 16 keys, so that a block runs through several; key/value heads shared by two
+        // query heads; and the large scores again.
+        (1, 70, 4, 2, 16, 1.0),
+        (1, 64, 2, 1, 16, 1.0),
+        (2, 40, 4, 2, 32, 1.0),
+        (1, 130, 2, 1, 32, 1.0),
+        (1, 66, 4, 2, 64, 1.0),
+        (1, 65, 2, 1, 64, 20.0),
+        // A time that is a block and one query, at scores of the usual size, where the one query's
+        // block has a tile that starts at the query itself (its key is the query's own, which the
+        // large scores above put far from the largest weight): heads of 16 (tiles of 64) and 64
+        // (tiles of 16).
+        (1, 65, 2, 1, 16, 1.0),
+        (1, 65, 2, 2, 64, 1.0),
+        // The largest head, which has no tiled version.
+        (1, 5, 2, 1, 128, 1.0),
     ] {
         let rows = batch * t;
         let widen = |v: Vec<f32>| v.into_iter().map(|x| x * spread).collect::<Vec<f32>>();
@@ -619,9 +638,9 @@ fn attention_and_its_three_gradients_match_the_cpu_attention_for_every_head_shar
                 floats("dk", &vec![f32::NAN; rows * kv * hd]),
                 floats("dv", &vec![f32::NAN; rows * kv * hd]),
                 ints("p", &[batch as i32, t as i32, heads as i32, kv as i32, hd as i32]),
-                geometry("g0", ops::linear(batch * heads * t)),
+                geometry("g0", ops::attention(batch * heads, t)),
                 geometry("g1", ops::linear(rows * heads)),
-                geometry("g2", ops::linear(batch * kv * t)),
+                geometry("g2", ops::attention(batch * kv, t)),
             ],
         )
         .unwrap();

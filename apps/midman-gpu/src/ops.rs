@@ -13,7 +13,8 @@
 /// Threads in a block for every kernel that gives each thread one element or one row.
 pub const BLOCK: u32 = 256;
 
-/// The size of the largest head the attention kernels hold in registers.
+/// The size of the largest head the attention kernels hold in registers (the plain versions: the
+/// tiled ones are for heads of 16, 32 and 64).
 pub const MAX_HEAD: usize = 128;
 
 /// How a kernel is launched: blocks in the grid and threads in a block, each in x, y, z.
@@ -44,6 +45,24 @@ pub fn matmul(m: usize, n: usize) -> Launch {
 /// numbers, and at most 1,024 blocks (the kernel's threads step through the array).
 pub fn sum_of_squares(n: usize) -> Launch {
     Launch { grid: (blocks(n, BLOCK * 8).min(1024), 1, 1), block: (BLOCK, 1, 1) }
+}
+
+/// Threads in a block of the attention kernels: one for each query (or key) of a run of
+/// `ATT_B` of them along the time. The kernel source has the same number as `ATT_B`.
+pub const ATTN_BLOCK: u32 = 64;
+
+/// The most blocks a grid may have in y, which the attention launches use for the heads.
+pub const MAX_GRID_Y: usize = 65_535;
+
+/// The attention kernels (`attn_fwd`, `attn_bwd_dq`, `attn_bwd_dkv`): blocks of [`ATTN_BLOCK`]
+/// threads along the time `t`, in x, and one row of them for each of `heads` in y: for the
+/// forward pass and the gradient of the queries `batch * heads` (query heads), for the gradient of
+/// the keys and values `batch * kv_heads`. `heads` is at most [`MAX_GRID_Y`].
+pub fn attention(heads: usize, t: usize) -> Launch {
+    Launch {
+        grid: (blocks(t, ATTN_BLOCK), u32::try_from(heads.max(1)).unwrap_or(u32::MAX), 1),
+        block: (ATTN_BLOCK, 1, 1),
+    }
 }
 
 /// A kernel that one thread does alone (a mean, the clipping factor).
@@ -326,21 +345,33 @@ extern "C" __global__ void rope_bwd(float* dx, const float* cs, const float* sn,
     }
 }
 
-// Causal attention, one thread for each (batch, head, query): the keys up to the query are run
-// through once with an online softmax, so the t x t table of weights is never kept. q is
-// [rows, heads * hd], k and v are [rows, kv_heads * hd]; head h reads key/value head
-// h / (heads / kv_heads). out has the shape of q, and lse the log of the softmax's sum, one
-// for each (row, head), which the backward pass uses to rebuild the weights.
-extern "C" __global__ void attn_fwd(const float* q, const float* k, const float* v, float* out,
-                                    float* lse, int batch, int t, int heads, int kv_heads, int hd) {
-    long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= (long long)batch * heads * t) {
+// ---- Causal attention ----
+//
+// q is [rows, heads * hd], k and v are [rows, kv_heads * hd]; head h reads key/value head
+// h / (heads / kv_heads). out has the shape of q, and lse the log of the softmax's sum, one for
+// each (row, head), which the backward pass uses to rebuild the weights (the t x t table of
+// weights is never kept). The launch is a line of blocks of ATT_B threads along the time for each
+// (batch, head) (each (batch, key/value head) for dk and dv), in the y of the grid, and one
+// thread for each query (key). A head of 16, 32 or 64 numbers (every kernel has the three
+// "tiled" versions below, which are chosen when the block is ATT_B wide) stages the keys and
+// values (the queries and gradients) of a tile in shared memory, so that a block reads them once
+// and not once for each thread; any other head size, or another block width, runs the "plain"
+// versions, which read everything from global memory and are correct and slow. Every thread of a
+// block takes part in every barrier, so no thread leaves early in a tiled version; `live` says
+// whether a thread has a query (key) at all.
+#define ATT_B 64
+#define ATT_TILE 1024
+
+static __device__ void attn_fwd_plain(const float* q, const float* k, const float* v, float* out,
+                                      float* lse, int batch, int t, int heads, int kv_heads,
+                                      int hd) {
+    int tq = blockIdx.x * blockDim.x + threadIdx.x;
+    if (tq >= t) {
         return;
     }
-    int tq = (int)(i % t);
-    long long rest = i / t;
-    int h = (int)(rest % heads);
-    int b = (int)(rest / heads);
+    int bh = blockIdx.y;
+    int h = bh % heads;
+    int b = bh / heads;
     int g = h / (heads / kv_heads);
     long long row = (long long)b * t + tq;
     const float* qp = q + (row * heads + h) * hd;
@@ -377,6 +408,95 @@ extern "C" __global__ void attn_fwd(const float* q, const float* k, const float*
     lse[row * heads + h] = m + logf(l);
 }
 
+template <int HD>
+static __device__ void attn_fwd_tiled(const float* q, const float* k, const float* v, float* out,
+                                      float* lse, int batch, int t, int heads, int kv_heads) {
+    const int TL = ATT_TILE / HD;
+    __shared__ float qs[ATT_B * (HD + 1)];
+    __shared__ float ks[ATT_TILE];
+    __shared__ float vs[ATT_TILE];
+    int bh = blockIdx.y;
+    int h = bh % heads;
+    int b = bh / heads;
+    int g = h / (heads / kv_heads);
+    int tq = blockIdx.x * ATT_B + threadIdx.x;
+    bool live = tq < t;
+    long long row = (long long)b * t + tq;
+    float scale = 1.0f / sqrtf((float)HD);
+    float acc[HD];
+    for (int d = 0; d < HD; d++) {
+        qs[threadIdx.x * (HD + 1) + d] = live ? q[(row * heads + h) * HD + d] : 0.0f;
+        acc[d] = 0.0f;
+    }
+    float m = -3.0e38f;
+    float l = 0.0f;
+    int last = blockIdx.x * ATT_B + ATT_B - 1;
+    if (last > t - 1) {
+        last = t - 1;
+    }
+    for (int k0 = 0; k0 <= last; k0 += TL) {
+        __syncthreads();
+        for (int idx = threadIdx.x; idx < ATT_TILE; idx += ATT_B) {
+            int tk = k0 + idx / HD;
+            float kk = 0.0f;
+            float vv = 0.0f;
+            if (tk <= last) {
+                long long at = (((long long)b * t + tk) * kv_heads + g) * HD + idx % HD;
+                kk = k[at];
+                vv = v[at];
+            }
+            ks[idx] = kk;
+            vs[idx] = vv;
+        }
+        __syncthreads();
+        if (live) {
+            int jn = tq - k0 + 1;
+            if (jn > TL) {
+                jn = TL;
+            }
+            const float* qr = qs + threadIdx.x * (HD + 1);
+            for (int j = 0; j < jn; j++) {
+                const float* kj = ks + j * HD;
+                const float* vj = vs + j * HD;
+                float s = 0.0f;
+                for (int d = 0; d < HD; d++) {
+                    s += qr[d] * kj[d];
+                }
+                s *= scale;
+                float mn = fmaxf(m, s);
+                float alpha = expf(m - mn);
+                float p = expf(s - mn);
+                l = l * alpha + p;
+                for (int d = 0; d < HD; d++) {
+                    acc[d] = acc[d] * alpha + p * vj[d];
+                }
+                m = mn;
+            }
+        }
+    }
+    if (live) {
+        float invl = 1.0f / l;
+        float* op = out + (row * heads + h) * HD;
+        for (int d = 0; d < HD; d++) {
+            op[d] = acc[d] * invl;
+        }
+        lse[row * heads + h] = m + logf(l);
+    }
+}
+
+extern "C" __global__ void attn_fwd(const float* q, const float* k, const float* v, float* out,
+                                    float* lse, int batch, int t, int heads, int kv_heads, int hd) {
+    if (blockDim.x == ATT_B && hd == 16) {
+        attn_fwd_tiled<16>(q, k, v, out, lse, batch, t, heads, kv_heads);
+    } else if (blockDim.x == ATT_B && hd == 32) {
+        attn_fwd_tiled<32>(q, k, v, out, lse, batch, t, heads, kv_heads);
+    } else if (blockDim.x == ATT_B && hd == 64) {
+        attn_fwd_tiled<64>(q, k, v, out, lse, batch, t, heads, kv_heads);
+    } else {
+        attn_fwd_plain(q, k, v, out, lse, batch, t, heads, kv_heads, hd);
+    }
+}
+
 // dsum[row, head] = the sum over the head's numbers of dout * out; one thread for each.
 extern "C" __global__ void attn_bwd_prep(const float* dout, const float* out, float* dsum,
                                          int rows_heads, int hd) {
@@ -390,19 +510,19 @@ extern "C" __global__ void attn_bwd_prep(const float* dout, const float* out, fl
     }
 }
 
-// dq, one thread for each (batch, head, query): the weights are rebuilt from lse, and each key
-// adds ds * k to the gradient, ds = p * (dout . v - dsum).
-extern "C" __global__ void attn_bwd_dq(const float* q, const float* k, const float* v,
-                                       const float* dout, const float* lse, const float* dsum,
-                                       float* dq, int batch, int t, int heads, int kv_heads, int hd) {
-    long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= (long long)batch * heads * t) {
+// dq: the weights are rebuilt from lse, and each key adds ds * k to the gradient of its query,
+// ds = p * (dout . v - dsum).
+static __device__ void attn_bwd_dq_plain(const float* q, const float* k, const float* v,
+                                         const float* dout, const float* lse, const float* dsum,
+                                         float* dq, int batch, int t, int heads, int kv_heads,
+                                         int hd) {
+    int tq = blockIdx.x * blockDim.x + threadIdx.x;
+    if (tq >= t) {
         return;
     }
-    int tq = (int)(i % t);
-    long long rest = i / t;
-    int h = (int)(rest % heads);
-    int b = (int)(rest / heads);
+    int bh = blockIdx.y;
+    int h = bh % heads;
+    int b = bh / heads;
     int g = h / (heads / kv_heads);
     long long row = (long long)b * t + tq;
     const float* qp = q + (row * heads + h) * hd;
@@ -436,21 +556,111 @@ extern "C" __global__ void attn_bwd_dq(const float* q, const float* k, const flo
     }
 }
 
-// dk and dv, one thread for each (batch, key/value head, key): the queries from the key on, of
-// every query head that shares the key/value head, add to the gradient. There are no atomics,
-// so the order of the additions is the same every time.
-extern "C" __global__ void attn_bwd_dkv(const float* q, const float* k, const float* v,
-                                        const float* dout, const float* lse, const float* dsum,
-                                        float* dk, float* dv, int batch, int t, int heads,
-                                        int kv_heads, int hd) {
-    long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= (long long)batch * kv_heads * t) {
+template <int HD>
+static __device__ void attn_bwd_dq_tiled(const float* q, const float* k, const float* v,
+                                         const float* dout, const float* lse, const float* dsum,
+                                         float* dq, int batch, int t, int heads, int kv_heads) {
+    const int TL = ATT_TILE / HD;
+    __shared__ float qs[ATT_B * (HD + 1)];
+    __shared__ float dos[ATT_B * (HD + 1)];
+    __shared__ float ks[ATT_TILE];
+    __shared__ float vs[ATT_TILE];
+    int bh = blockIdx.y;
+    int h = bh % heads;
+    int b = bh / heads;
+    int g = h / (heads / kv_heads);
+    int tq = blockIdx.x * ATT_B + threadIdx.x;
+    bool live = tq < t;
+    long long row = (long long)b * t + tq;
+    float scale = 1.0f / sqrtf((float)HD);
+    float lse_i = live ? lse[row * heads + h] : 0.0f;
+    float dsum_i = live ? dsum[row * heads + h] : 0.0f;
+    float acc[HD];
+    for (int d = 0; d < HD; d++) {
+        long long at = (row * heads + h) * HD + d;
+        qs[threadIdx.x * (HD + 1) + d] = live ? q[at] : 0.0f;
+        dos[threadIdx.x * (HD + 1) + d] = live ? dout[at] : 0.0f;
+        acc[d] = 0.0f;
+    }
+    int last = blockIdx.x * ATT_B + ATT_B - 1;
+    if (last > t - 1) {
+        last = t - 1;
+    }
+    for (int k0 = 0; k0 <= last; k0 += TL) {
+        __syncthreads();
+        for (int idx = threadIdx.x; idx < ATT_TILE; idx += ATT_B) {
+            int tk = k0 + idx / HD;
+            float kk = 0.0f;
+            float vv = 0.0f;
+            if (tk <= last) {
+                long long at = (((long long)b * t + tk) * kv_heads + g) * HD + idx % HD;
+                kk = k[at];
+                vv = v[at];
+            }
+            ks[idx] = kk;
+            vs[idx] = vv;
+        }
+        __syncthreads();
+        if (live) {
+            int jn = tq - k0 + 1;
+            if (jn > TL) {
+                jn = TL;
+            }
+            const float* qr = qs + threadIdx.x * (HD + 1);
+            const float* dor = dos + threadIdx.x * (HD + 1);
+            for (int j = 0; j < jn; j++) {
+                const float* kj = ks + j * HD;
+                const float* vj = vs + j * HD;
+                float s = 0.0f;
+                float dp = 0.0f;
+                for (int d = 0; d < HD; d++) {
+                    s += qr[d] * kj[d];
+                    dp += dor[d] * vj[d];
+                }
+                float p = expf(s * scale - lse_i);
+                float ds = p * (dp - dsum_i);
+                for (int d = 0; d < HD; d++) {
+                    acc[d] += ds * kj[d];
+                }
+            }
+        }
+    }
+    if (live) {
+        float* dqp = dq + (row * heads + h) * HD;
+        for (int d = 0; d < HD; d++) {
+            dqp[d] = acc[d] * scale;
+        }
+    }
+}
+
+extern "C" __global__ void attn_bwd_dq(const float* q, const float* k, const float* v,
+                                       const float* dout, const float* lse, const float* dsum,
+                                       float* dq, int batch, int t, int heads, int kv_heads, int hd) {
+    if (blockDim.x == ATT_B && hd == 16) {
+        attn_bwd_dq_tiled<16>(q, k, v, dout, lse, dsum, dq, batch, t, heads, kv_heads);
+    } else if (blockDim.x == ATT_B && hd == 32) {
+        attn_bwd_dq_tiled<32>(q, k, v, dout, lse, dsum, dq, batch, t, heads, kv_heads);
+    } else if (blockDim.x == ATT_B && hd == 64) {
+        attn_bwd_dq_tiled<64>(q, k, v, dout, lse, dsum, dq, batch, t, heads, kv_heads);
+    } else {
+        attn_bwd_dq_plain(q, k, v, dout, lse, dsum, dq, batch, t, heads, kv_heads, hd);
+    }
+}
+
+// dk and dv, one thread for each key: the queries from the key on, of every query head that
+// shares the key/value head, add to the gradient. There are no atomics, so the order of the
+// additions is the same every time.
+static __device__ void attn_bwd_dkv_plain(const float* q, const float* k, const float* v,
+                                          const float* dout, const float* lse, const float* dsum,
+                                          float* dk, float* dv, int batch, int t, int heads,
+                                          int kv_heads, int hd) {
+    int tk = blockIdx.x * blockDim.x + threadIdx.x;
+    if (tk >= t) {
         return;
     }
-    int tk = (int)(i % t);
-    long long rest = i / t;
-    int g = (int)(rest % kv_heads);
-    int b = (int)(rest / kv_heads);
+    int bh = blockIdx.y;
+    int g = bh % kv_heads;
+    int b = bh / kv_heads;
     int groups = heads / kv_heads;
     long long krow = (long long)b * t + tk;
     const float* kp = k + (krow * kv_heads + g) * hd;
@@ -487,6 +697,114 @@ extern "C" __global__ void attn_bwd_dkv(const float* q, const float* k, const fl
     for (int d = 0; d < hd; d++) {
         dkp[d] = dka[d];
         dvp[d] = dva[d];
+    }
+}
+
+template <int HD>
+static __device__ void attn_bwd_dkv_tiled(const float* q, const float* k, const float* v,
+                                          const float* dout, const float* lse, const float* dsum,
+                                          float* dk, float* dv, int batch, int t, int heads,
+                                          int kv_heads) {
+    const int TL = ATT_TILE / HD;
+    __shared__ float kb[ATT_B * (HD + 1)];
+    __shared__ float vb[ATT_B * (HD + 1)];
+    __shared__ float qs[ATT_TILE];
+    __shared__ float dos[ATT_TILE];
+    __shared__ float ls[ATT_TILE / HD];
+    __shared__ float dss[ATT_TILE / HD];
+    int bh = blockIdx.y;
+    int g = bh % kv_heads;
+    int b = bh / kv_heads;
+    int groups = heads / kv_heads;
+    int first = blockIdx.x * ATT_B;
+    int tk = first + threadIdx.x;
+    bool live = tk < t;
+    long long krow = (long long)b * t + tk;
+    float scale = 1.0f / sqrtf((float)HD);
+    float dka[HD];
+    float dva[HD];
+    for (int d = 0; d < HD; d++) {
+        long long at = (krow * kv_heads + g) * HD + d;
+        kb[threadIdx.x * (HD + 1) + d] = live ? k[at] : 0.0f;
+        vb[threadIdx.x * (HD + 1) + d] = live ? v[at] : 0.0f;
+        dka[d] = 0.0f;
+        dva[d] = 0.0f;
+    }
+    for (int hh = 0; hh < groups; hh++) {
+        int h = g * groups + hh;
+        for (int q0 = first - first % TL; q0 < t; q0 += TL) {
+            __syncthreads();
+            for (int idx = threadIdx.x; idx < ATT_TILE; idx += ATT_B) {
+                int tq = q0 + idx / HD;
+                float a = 0.0f;
+                float c = 0.0f;
+                if (tq < t) {
+                    long long at = (((long long)b * t + tq) * heads + h) * HD + idx % HD;
+                    a = q[at];
+                    c = dout[at];
+                }
+                qs[idx] = a;
+                dos[idx] = c;
+            }
+            for (int j = threadIdx.x; j < TL; j += ATT_B) {
+                int tq = q0 + j;
+                long long at = ((long long)b * t + tq) * heads + h;
+                ls[j] = tq < t ? lse[at] : 0.0f;
+                dss[j] = tq < t ? dsum[at] : 0.0f;
+            }
+            __syncthreads();
+            if (live) {
+                int j0 = tk - q0;
+                if (j0 < 0) {
+                    j0 = 0;
+                }
+                int j1 = t - q0;
+                if (j1 > TL) {
+                    j1 = TL;
+                }
+                const float* kr = kb + threadIdx.x * (HD + 1);
+                const float* vr = vb + threadIdx.x * (HD + 1);
+                for (int j = j0; j < j1; j++) {
+                    const float* qj = qs + j * HD;
+                    const float* dj = dos + j * HD;
+                    float s = 0.0f;
+                    float dp = 0.0f;
+                    for (int d = 0; d < HD; d++) {
+                        s += qj[d] * kr[d];
+                        dp += dj[d] * vr[d];
+                    }
+                    float p = expf(s * scale - ls[j]);
+                    float ds = p * (dp - dss[j]);
+                    for (int d = 0; d < HD; d++) {
+                        dka[d] += ds * scale * qj[d];
+                        dva[d] += p * dj[d];
+                    }
+                }
+            }
+        }
+    }
+    if (live) {
+        float* dkp = dk + (krow * kv_heads + g) * HD;
+        float* dvp = dv + (krow * kv_heads + g) * HD;
+        for (int d = 0; d < HD; d++) {
+            dkp[d] = dka[d];
+            dvp[d] = dva[d];
+        }
+    }
+}
+
+extern "C" __global__ void attn_bwd_dkv(const float* q, const float* k, const float* v,
+                                        const float* dout, const float* lse, const float* dsum,
+                                        float* dk, float* dv, int batch, int t, int heads,
+                                        int kv_heads, int hd) {
+    if (blockDim.x == ATT_B && hd == 16) {
+        attn_bwd_dkv_tiled<16>(q, k, v, dout, lse, dsum, dk, dv, batch, t, heads, kv_heads);
+    } else if (blockDim.x == ATT_B && hd == 32) {
+        attn_bwd_dkv_tiled<32>(q, k, v, dout, lse, dsum, dk, dv, batch, t, heads, kv_heads);
+    } else if (blockDim.x == ATT_B && hd == 64) {
+        attn_bwd_dkv_tiled<64>(q, k, v, dout, lse, dsum, dk, dv, batch, t, heads, kv_heads);
+    } else {
+        attn_bwd_dkv_plain(q, k, v, dout, lse, dsum, dk, dv, batch, t, heads, kv_heads, hd);
     }
 }
 
@@ -739,5 +1057,48 @@ mod tests {
     #[test]
     fn the_largest_head_the_kernels_hold_matches_their_array_size() {
         assert!(SOURCE.contains(&format!("#define MAXHD {MAX_HEAD}")));
+    }
+
+    #[test]
+    fn the_attention_launch_is_a_line_of_blocks_along_the_time_for_each_head() {
+        assert_eq!(ATTN_BLOCK, 64);
+        assert!(SOURCE.contains(&format!("#define ATT_B {ATTN_BLOCK}")));
+        let l = attention(48, 256);
+        assert_eq!((l.grid, l.block), ((4, 48, 1), (64, 1, 1)));
+        assert_eq!(attention(1, 1).grid, (1, 1, 1));
+        assert_eq!(attention(2, 64).grid, (1, 2, 1));
+        assert_eq!(attention(2, 65).grid, (2, 2, 1));
+        assert_eq!(attention(3, 129).grid, (3, 3, 1));
+        // Never an empty grid, and too many heads saturate rather than wrap.
+        assert_eq!(attention(0, 0).grid, (1, 1, 1));
+        assert_eq!(attention(usize::MAX, 10).grid.1, u32::MAX);
+        assert_eq!(MAX_GRID_Y, 65_535);
+    }
+
+    #[test]
+    fn the_tiled_attention_is_chosen_for_three_head_sizes_by_every_one_of_the_three_kernels() {
+        for hd in [16, 32, 64] {
+            let dispatch = format!("blockDim.x == ATT_B && hd == {hd}");
+            assert_eq!(SOURCE.matches(&dispatch).count(), 3, "{hd}");
+        }
+        assert_eq!(SOURCE.matches("blockDim.x == ATT_B && hd == ").count(), 9);
+        assert!(SOURCE.contains("#define ATT_TILE 1024"));
+    }
+
+    #[test]
+    fn the_shared_memory_of_a_tiled_attention_block_fits_the_48_kilobytes_a_block_may_declare() {
+        // The arrays of each kernel, in numbers: the rows of the block's own queries (or keys)
+        // are padded by one number, the tile is 1,024 numbers wide.
+        let (block, tile) = (64usize, 1024usize);
+        for hd in [16usize, 32, 64] {
+            let fwd = block * (hd + 1) + 2 * tile;
+            let dq = 2 * block * (hd + 1) + 2 * tile;
+            let dkv = 2 * block * (hd + 1) + 2 * tile + 2 * (tile / hd);
+            for (name, numbers) in [("fwd", fwd), ("dq", dq), ("dkv", dkv)] {
+                assert!(numbers * 4 <= 48 * 1024, "{name} at head {hd}: {} bytes", numbers * 4);
+            }
+        }
+        // The largest is the key and value gradient at 64: 41,600 bytes.
+        assert_eq!((2 * block * 65 + 2 * tile + 2 * (tile / 64)) * 4, 41_600);
     }
 }

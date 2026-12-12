@@ -117,6 +117,22 @@ fn compare(
     steps: usize,
     expect_clipping: bool,
 ) {
+    compare_with(config, hyper, batch_size, seq, steps, expect_clipping, 2e-4);
+}
+
+/// `compare`, with the weights after a step allowed `weight_tol` (relative). An AdamW step moves a
+/// weight by about the learning rate times the sign of its gradient, so a weight whose gradient is
+/// about 1e-9 (the keys' projections of a long sequence have many) can come out a few thousandths
+/// from the CPU's; the gradients themselves, compared to 1e-3 of their norm, are the real check.
+fn compare_with(
+    config: &ModelConfig,
+    hyper: Hyper,
+    batch_size: usize,
+    seq: usize,
+    steps: usize,
+    expect_clipping: bool,
+    weight_tol: f32,
+) {
     let Some(device) = HostDevice::start() else {
         return;
     };
@@ -166,7 +182,7 @@ fn compare(
         for (name, shape, data) in gpu.parameters().unwrap() {
             let p = cpu.parameters().into_iter().find(|p| p.name() == name).unwrap();
             assert_eq!(shape, p.shape(), "{name}");
-            close(&format!("{name} after step {step}"), &data, p.data(), 2e-4);
+            close(&format!("{name} after step {step}"), &data, p.data(), weight_tol);
         }
         assert_eq!(gpu.step_count(), step as u64 + 1);
     }
@@ -200,6 +216,22 @@ fn a_batch_that_needs_several_blocks_for_every_kernel_trains_as_the_cpu_model_do
     // when the work is more than one block of 256 threads: here the attention has 512 threads for
     // the queries and 512 for the keys, and the activations have 1,024 numbers or more.
     compare(&config(false, 8, 8), Hyper { clip_norm: 0.5, ..HYPER }, 4, 16, 2, true);
+}
+
+/// A model with a head of `hd` numbers and times up to 80, for the tiled attention.
+fn wide(hd: usize, heads: usize, kv_heads: usize) -> ModelConfig {
+    ModelConfig { d_model: hd * heads, d_ff: 48, max_seq_len: 80, ..config(true, heads, kv_heads) }
+}
+
+#[test]
+fn a_model_whose_heads_are_tiled_trains_as_the_cpu_model_does_over_times_of_several_blocks() {
+    // Heads of 16, 32 and 64 numbers take the tiled attention kernels, which stage the keys, values,
+    // queries and gradients of a tile in shared memory; a time of 70 is a block of 64 and six
+    // more, so that the second block has a few threads and the tiles are crossed more than
+    // once. The head of 16 shares each key/value head between two query heads.
+    compare_with(&wide(16, 4, 2), Hyper { clip_norm: 0.5, ..HYPER }, 1, 70, 2, true, 3e-2);
+    compare_with(&wide(32, 2, 1), Hyper { clip_norm: 1.0e3, ..HYPER }, 1, 70, 2, false, 3e-2);
+    compare_with(&wide(64, 2, 2), Hyper { clip_norm: 1.0e3, ..HYPER }, 1, 66, 2, false, 3e-2);
 }
 
 #[test]
@@ -284,6 +316,11 @@ fn a_trainer_is_refused_for_every_wrong_size_setting_or_weight() {
     };
     said(make(&config, HYPER, 0, 4, &weights), "at least 1");
     said(make(&config, HYPER, 2, 17, &weights), "above the model's 16");
+    // Four heads in a batch of 16,384 are 65,536 rows of blocks, one more than a grid has in y.
+    said(
+        make(&config, HYPER, 16_384, 4, &weights),
+        "batch x heads is 65536, above the 65535 the attention launches can have in y",
+    );
     said(
         make(&ModelConfig { n_heads: 3, ..config.clone() }, HYPER, 2, 4, &weights),
         "d_model must be divisible by the number of heads",

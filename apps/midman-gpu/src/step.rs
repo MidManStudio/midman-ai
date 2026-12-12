@@ -13,7 +13,7 @@
 //! gradients, its clipping and its optimiser over several steps.
 
 use crate::device::{Arg, Device, Kernel};
-use crate::ops::{self, MAX_HEAD};
+use crate::ops::{self, MAX_GRID_Y, MAX_HEAD};
 use midman_foundation::{Error, Result};
 use midman_model_config::ModelConfig;
 use midman_nn::RotaryTables;
@@ -142,6 +142,12 @@ impl Sizes {
         let widest = [n, config.d_model, kv, config.d_ff, config.vocab_size, n * config.n_heads];
         if widest.iter().any(|&x| x == 0 || i32::try_from(x).is_err()) {
             return bad("a size is zero or does not fit in 32 bits");
+        }
+        if batch.saturating_mul(config.n_heads) > MAX_GRID_Y {
+            return bad(&format!(
+                "batch x heads is {}, above the {MAX_GRID_Y} the attention launches can have in y",
+                batch.saturating_mul(config.n_heads)
+            ));
         }
         Ok(Sizes {
             batch,
@@ -882,7 +888,7 @@ impl<D: Device> Trainer<D> {
             g.rope(false, &a.k, (&*cos, &*sin), s.kv_heads, &s)?;
             g.dev.launch(
                 Kernel::AttnFwd,
-                ops::linear(s.batch * s.heads * s.seq),
+                ops::attention(s.batch * s.heads, s.seq),
                 &[
                     Arg::Buffer(&a.q),
                     Arg::Buffer(&a.k),
@@ -1031,7 +1037,7 @@ impl<D: Device> Trainer<D> {
             )?;
             g.dev.launch(
                 Kernel::AttnBwdDq,
-                ops::linear(s.batch * s.heads * s.seq),
+                ops::attention(s.batch * s.heads, s.seq),
                 &[
                     Arg::Buffer(&a.q),
                     Arg::Buffer(&a.k),
@@ -1049,7 +1055,7 @@ impl<D: Device> Trainer<D> {
             )?;
             g.dev.launch(
                 Kernel::AttnBwdDkv,
-                ops::linear(s.batch * s.kv_heads * s.seq),
+                ops::attention(s.batch * s.kv_heads, s.seq),
                 &[
                     Arg::Buffer(&a.q),
                     Arg::Buffer(&a.k),
