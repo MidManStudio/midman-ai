@@ -35,6 +35,10 @@ pub struct Writer<'m> {
     new_tokens: usize,
     dropped_tokens: usize,
     finish: Option<Finish>,
+    /// The space or tab the prompt ended in and the model was not given: the first text that
+    /// comes loses it if it starts with it (see `held_back` in model.rs). `None` once that
+    /// has been decided.
+    held: Option<char>,
 }
 
 impl<'m> Writer<'m> {
@@ -45,6 +49,7 @@ impl<'m> Writer<'m> {
         dropped_tokens: usize,
         max_new: usize,
         stop: Vec<u32>,
+        held: Option<char>,
     ) -> Writer<'m> {
         Writer {
             model,
@@ -57,7 +62,16 @@ impl<'m> Writer<'m> {
             new_tokens: 0,
             dropped_tokens,
             finish: None,
+            held,
         }
+    }
+
+    /// Takes the held-back space or tab off the front of the first text there is, if the text
+    /// starts with it (once: later text is not touched, and nor is text that starts with
+    /// anything else). An empty text decides nothing: a token that ends in the middle of a
+    /// character comes out empty, and the text it completes is the first text.
+    fn heal(&mut self, text: &mut String) {
+        heal_text(&mut self.held, text);
     }
 
     /// Writes up to `max_tokens` more tokens (fewer if the text ends first) and returns the
@@ -105,6 +119,7 @@ impl<'m> Writer<'m> {
         if self.finish.is_some() {
             text.push_str(&self.stream.finish());
         }
+        self.heal(&mut text);
         Ok(Step { text, finish: self.finish })
     }
 
@@ -116,6 +131,8 @@ impl<'m> Writer<'m> {
             return Step { text: String::new(), finish: self.finish };
         }
         self.finish = Some(Finish::Stopped);
+        // What the stream has left is a half character written as what it is, never a space, so
+        // nothing here has the held-back character to lose.
         Step { text: self.stream.finish(), finish: self.finish }
     }
 
@@ -137,5 +154,60 @@ impl<'m> Writer<'m> {
     /// New tokens written so far.
     pub fn new_tokens(&self) -> usize {
         self.new_tokens
+    }
+}
+
+/// The rule of [`Writer::heal`]: the first text that is not empty loses `held` if it starts with
+/// it, and then `held` is gone, whatever the text started with.
+fn heal_text(held: &mut Option<char>, text: &mut String) {
+    if text.is_empty() {
+        return;
+    }
+    if let Some(held) = held.take() {
+        if text.starts_with(held) {
+            text.drain(..held.len_utf8());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::heal_text;
+
+    fn healed(held: Option<char>, texts: &[&str]) -> Vec<String> {
+        let mut held = held;
+        texts
+            .iter()
+            .map(|t| {
+                let mut text = (*t).to_string();
+                heal_text(&mut held, &mut text);
+                text
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_first_text_loses_the_held_space_once_and_nothing_else_is_touched() {
+        assert_eq!(healed(Some(' '), &[" a", " b"]), ["a", " b"]);
+        // Only one of a run of spaces.
+        assert_eq!(healed(Some(' '), &["  a"]), [" a"]);
+        // A tab is a tab and a space is a space.
+        assert_eq!(healed(Some('\t'), &["\ta", "\tb"]), ["a", "\tb"]);
+        assert_eq!(healed(Some('\t'), &[" a"]), [" a"]);
+        assert_eq!(healed(Some(' '), &["\ta"]), ["\ta"]);
+        // Text that starts with something else ends the question: a later space stays.
+        assert_eq!(healed(Some(' '), &["a", " b"]), ["a", " b"]);
+        // Nothing held, nothing lost.
+        assert_eq!(healed(None, &[" a", " b"]), [" a", " b"]);
+        // The text that is only the space becomes empty and the question is closed.
+        assert_eq!(healed(Some(' '), &[" ", " a"]), ["", " a"]);
+    }
+
+    #[test]
+    fn an_empty_text_decides_nothing() {
+        // A token that ends in the middle of a character comes out empty; the text it completes is
+        // the first text.
+        assert_eq!(healed(Some(' '), &["", "", " a", " b"]), ["", "", "a", " b"]);
+        assert_eq!(healed(Some(' '), &["", "é"]), ["", "é"]);
     }
 }

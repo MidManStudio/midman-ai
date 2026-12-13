@@ -361,6 +361,13 @@ extern "C" __global__ void rope_bwd(float* dx, const float* cs, const float* sn,
 // whether a thread has a query (key) at all.
 #define ATT_B 64
 #define ATT_TILE 1024
+// The shared memory of each kernel, in numbers: ONE array in the kernel itself, which the tiled
+// version of the head size at hand cuts up (the arrays a template declares would be added up for
+// the three head sizes, and a block may declare 48 KB in all). The sizes are those of the head of
+// 64, the largest; the key and value gradient's tile bounds (ATT_TILE / 16) are the largest.
+#define ATT_SMEM_FWD (ATT_B * 65 + 2 * ATT_TILE)
+#define ATT_SMEM_DQ (2 * ATT_B * 65 + 2 * ATT_TILE)
+#define ATT_SMEM_DKV (2 * ATT_B * 65 + 2 * ATT_TILE + 2 * (ATT_TILE / 16))
 
 static __device__ void attn_fwd_plain(const float* q, const float* k, const float* v, float* out,
                                       float* lse, int batch, int t, int heads, int kv_heads,
@@ -409,12 +416,13 @@ static __device__ void attn_fwd_plain(const float* q, const float* k, const floa
 }
 
 template <int HD>
-static __device__ void attn_fwd_tiled(const float* q, const float* k, const float* v, float* out,
-                                      float* lse, int batch, int t, int heads, int kv_heads) {
+static __device__ void attn_fwd_tiled(float* smem, const float* q, const float* k, const float* v,
+                                      float* out, float* lse, int batch, int t, int heads,
+                                      int kv_heads) {
     const int TL = ATT_TILE / HD;
-    __shared__ float qs[ATT_B * (HD + 1)];
-    __shared__ float ks[ATT_TILE];
-    __shared__ float vs[ATT_TILE];
+    float* qs = smem;
+    float* ks = qs + ATT_B * (HD + 1);
+    float* vs = ks + ATT_TILE;
     int bh = blockIdx.y;
     int h = bh % heads;
     int b = bh / heads;
@@ -486,12 +494,13 @@ static __device__ void attn_fwd_tiled(const float* q, const float* k, const floa
 
 extern "C" __global__ void attn_fwd(const float* q, const float* k, const float* v, float* out,
                                     float* lse, int batch, int t, int heads, int kv_heads, int hd) {
+    __shared__ float smem[ATT_SMEM_FWD];
     if (blockDim.x == ATT_B && hd == 16) {
-        attn_fwd_tiled<16>(q, k, v, out, lse, batch, t, heads, kv_heads);
+        attn_fwd_tiled<16>(smem, q, k, v, out, lse, batch, t, heads, kv_heads);
     } else if (blockDim.x == ATT_B && hd == 32) {
-        attn_fwd_tiled<32>(q, k, v, out, lse, batch, t, heads, kv_heads);
+        attn_fwd_tiled<32>(smem, q, k, v, out, lse, batch, t, heads, kv_heads);
     } else if (blockDim.x == ATT_B && hd == 64) {
-        attn_fwd_tiled<64>(q, k, v, out, lse, batch, t, heads, kv_heads);
+        attn_fwd_tiled<64>(smem, q, k, v, out, lse, batch, t, heads, kv_heads);
     } else {
         attn_fwd_plain(q, k, v, out, lse, batch, t, heads, kv_heads, hd);
     }
@@ -557,14 +566,15 @@ static __device__ void attn_bwd_dq_plain(const float* q, const float* k, const f
 }
 
 template <int HD>
-static __device__ void attn_bwd_dq_tiled(const float* q, const float* k, const float* v,
-                                         const float* dout, const float* lse, const float* dsum,
-                                         float* dq, int batch, int t, int heads, int kv_heads) {
+static __device__ void attn_bwd_dq_tiled(float* smem, const float* q, const float* k,
+                                         const float* v, const float* dout, const float* lse,
+                                         const float* dsum, float* dq, int batch, int t, int heads,
+                                         int kv_heads) {
     const int TL = ATT_TILE / HD;
-    __shared__ float qs[ATT_B * (HD + 1)];
-    __shared__ float dos[ATT_B * (HD + 1)];
-    __shared__ float ks[ATT_TILE];
-    __shared__ float vs[ATT_TILE];
+    float* qs = smem;
+    float* dos = qs + ATT_B * (HD + 1);
+    float* ks = dos + ATT_B * (HD + 1);
+    float* vs = ks + ATT_TILE;
     int bh = blockIdx.y;
     int h = bh % heads;
     int b = bh / heads;
@@ -636,12 +646,13 @@ static __device__ void attn_bwd_dq_tiled(const float* q, const float* k, const f
 extern "C" __global__ void attn_bwd_dq(const float* q, const float* k, const float* v,
                                        const float* dout, const float* lse, const float* dsum,
                                        float* dq, int batch, int t, int heads, int kv_heads, int hd) {
+    __shared__ float smem[ATT_SMEM_DQ];
     if (blockDim.x == ATT_B && hd == 16) {
-        attn_bwd_dq_tiled<16>(q, k, v, dout, lse, dsum, dq, batch, t, heads, kv_heads);
+        attn_bwd_dq_tiled<16>(smem, q, k, v, dout, lse, dsum, dq, batch, t, heads, kv_heads);
     } else if (blockDim.x == ATT_B && hd == 32) {
-        attn_bwd_dq_tiled<32>(q, k, v, dout, lse, dsum, dq, batch, t, heads, kv_heads);
+        attn_bwd_dq_tiled<32>(smem, q, k, v, dout, lse, dsum, dq, batch, t, heads, kv_heads);
     } else if (blockDim.x == ATT_B && hd == 64) {
-        attn_bwd_dq_tiled<64>(q, k, v, dout, lse, dsum, dq, batch, t, heads, kv_heads);
+        attn_bwd_dq_tiled<64>(smem, q, k, v, dout, lse, dsum, dq, batch, t, heads, kv_heads);
     } else {
         attn_bwd_dq_plain(q, k, v, dout, lse, dsum, dq, batch, t, heads, kv_heads, hd);
     }
@@ -701,17 +712,17 @@ static __device__ void attn_bwd_dkv_plain(const float* q, const float* k, const 
 }
 
 template <int HD>
-static __device__ void attn_bwd_dkv_tiled(const float* q, const float* k, const float* v,
-                                          const float* dout, const float* lse, const float* dsum,
-                                          float* dk, float* dv, int batch, int t, int heads,
-                                          int kv_heads) {
+static __device__ void attn_bwd_dkv_tiled(float* smem, const float* q, const float* k,
+                                          const float* v, const float* dout, const float* lse,
+                                          const float* dsum, float* dk, float* dv, int batch,
+                                          int t, int heads, int kv_heads) {
     const int TL = ATT_TILE / HD;
-    __shared__ float kb[ATT_B * (HD + 1)];
-    __shared__ float vb[ATT_B * (HD + 1)];
-    __shared__ float qs[ATT_TILE];
-    __shared__ float dos[ATT_TILE];
-    __shared__ float ls[ATT_TILE / HD];
-    __shared__ float dss[ATT_TILE / HD];
+    float* kb = smem;
+    float* vb = kb + ATT_B * (HD + 1);
+    float* qs = vb + ATT_B * (HD + 1);
+    float* dos = qs + ATT_TILE;
+    float* ls = dos + ATT_TILE;
+    float* dss = ls + TL;
     int bh = blockIdx.y;
     int g = bh % kv_heads;
     int b = bh / kv_heads;
@@ -797,12 +808,13 @@ extern "C" __global__ void attn_bwd_dkv(const float* q, const float* k, const fl
                                         const float* dout, const float* lse, const float* dsum,
                                         float* dk, float* dv, int batch, int t, int heads,
                                         int kv_heads, int hd) {
+    __shared__ float smem[ATT_SMEM_DKV];
     if (blockDim.x == ATT_B && hd == 16) {
-        attn_bwd_dkv_tiled<16>(q, k, v, dout, lse, dsum, dk, dv, batch, t, heads, kv_heads);
+        attn_bwd_dkv_tiled<16>(smem, q, k, v, dout, lse, dsum, dk, dv, batch, t, heads, kv_heads);
     } else if (blockDim.x == ATT_B && hd == 32) {
-        attn_bwd_dkv_tiled<32>(q, k, v, dout, lse, dsum, dk, dv, batch, t, heads, kv_heads);
+        attn_bwd_dkv_tiled<32>(smem, q, k, v, dout, lse, dsum, dk, dv, batch, t, heads, kv_heads);
     } else if (blockDim.x == ATT_B && hd == 64) {
-        attn_bwd_dkv_tiled<64>(q, k, v, dout, lse, dsum, dk, dv, batch, t, heads, kv_heads);
+        attn_bwd_dkv_tiled<64>(smem, q, k, v, dout, lse, dsum, dk, dv, batch, t, heads, kv_heads);
     } else {
         attn_bwd_dkv_plain(q, k, v, dout, lse, dsum, dk, dv, batch, t, heads, kv_heads, hd);
     }
@@ -1085,20 +1097,64 @@ mod tests {
         assert!(SOURCE.contains("#define ATT_TILE 1024"));
     }
 
+    /// The text of the attention kernels in the source.
+    fn attention_source() -> &'static str {
+        let start = SOURCE.find("// ---- Causal attention ----").unwrap();
+        let end = SOURCE.find("// act = silu(gate) * up").unwrap();
+        &SOURCE[start..end]
+    }
+
     #[test]
-    fn the_shared_memory_of_a_tiled_attention_block_fits_the_48_kilobytes_a_block_may_declare() {
-        // The arrays of each kernel, in numbers: the rows of the block's own queries (or keys)
-        // are padded by one number, the tile is 1,024 numbers wide.
+    fn a_kernel_declares_its_shared_memory_once_because_the_arrays_of_every_head_size_would_add_up()
+    {
+        // Drop 50 declared the arrays in the tiled templates, and a kernel with the versions for
+        // three head sizes then had 84,352 bytes (the key and value gradient), against the 49,152
+        // a block may declare: the driver refused the module (CUDA_ERROR_INVALID_PTX). The three
+        // entries have one array each, and nothing else in the attention declares any.
+        let text = attention_source();
+        assert_eq!(text.matches("__shared__").count(), 3, "{}", text.matches("__shared__").count());
+        for (entry, size) in [
+            ("attn_fwd", "ATT_SMEM_FWD"),
+            ("attn_bwd_dq", "ATT_SMEM_DQ"),
+            ("attn_bwd_dkv", "ATT_SMEM_DKV"),
+        ] {
+            let at = text.find(&format!("extern \"C\" __global__ void {entry}(")).unwrap();
+            let body = &text[at..];
+            let declared = body.find(&format!("__shared__ float smem[{size}];")).unwrap();
+            let next = body[1..].find("extern \"C\"").map_or(body.len(), |n| n + 1);
+            assert!(declared < next, "{entry} declares {size} in another kernel");
+        }
+        for define in [
+            "#define ATT_SMEM_FWD (ATT_B * 65 + 2 * ATT_TILE)",
+            "#define ATT_SMEM_DQ (2 * ATT_B * 65 + 2 * ATT_TILE)",
+            "#define ATT_SMEM_DKV (2 * ATT_B * 65 + 2 * ATT_TILE + 2 * (ATT_TILE / 16))",
+        ] {
+            assert!(text.contains(define), "{define}");
+        }
+    }
+
+    #[test]
+    fn the_shared_memory_each_tiled_version_cuts_up_fits_its_kernels_array_and_48_kilobytes() {
+        // The numbers each version takes from the array (rows of the block's own queries or keys
+        // are padded by one number; the tile is 1,024 numbers; the key and value gradient also
+        // keeps a tile's lse and dsum), against the kernel's array and what a block may declare.
         let (block, tile) = (64usize, 1024usize);
+        let (fwd_size, dq_size, dkv_size) = (
+            block * 65 + 2 * tile,
+            2 * block * 65 + 2 * tile,
+            2 * block * 65 + 2 * tile + 2 * (tile / 16),
+        );
         for hd in [16usize, 32, 64] {
             let fwd = block * (hd + 1) + 2 * tile;
             let dq = 2 * block * (hd + 1) + 2 * tile;
             let dkv = 2 * block * (hd + 1) + 2 * tile + 2 * (tile / hd);
-            for (name, numbers) in [("fwd", fwd), ("dq", dq), ("dkv", dkv)] {
-                assert!(numbers * 4 <= 48 * 1024, "{name} at head {hd}: {} bytes", numbers * 4);
-            }
+            assert!(fwd <= fwd_size && dq <= dq_size && dkv <= dkv_size, "head {hd}");
         }
-        // The largest is the key and value gradient at 64: 41,600 bytes.
-        assert_eq!((2 * block * 65 + 2 * tile + 2 * (tile / 64)) * 4, 41_600);
+        // The head of 64 is the one that needs the most, and the sizes are exactly what ptxas
+        // reported for the kernels (24,832, 41,472 and 41,984 bytes).
+        assert_eq!((fwd_size * 4, dq_size * 4, dkv_size * 4), (24_832, 41_472, 41_984));
+        for bytes in [fwd_size * 4, dq_size * 4, dkv_size * 4] {
+            assert!(bytes <= 48 * 1024, "{bytes}");
+        }
     }
 }

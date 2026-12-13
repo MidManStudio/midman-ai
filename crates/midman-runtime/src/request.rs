@@ -10,7 +10,9 @@ use midman_foundation::{Error, Result};
 /// usually given.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Request {
-    /// The text to continue. Empty (with no suffix) starts from `<|endoftext|>`.
+    /// The text to continue. Empty (with no suffix) starts from `<|endoftext|>`. A prompt that
+    /// ends in one space or tab is given to the model without it, and the new text loses it if it
+    /// starts with it, so the text still continues the prompt as it was given.
     pub prompt: String,
     /// Text that comes after the gap: with a suffix the model fills in the middle
     /// (fill-in-the-middle) between `prompt` and `suffix`.

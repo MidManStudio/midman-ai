@@ -467,3 +467,126 @@ fn no_end_keeps_the_model_from_ending_the_text() {
         .unwrap();
     assert_eq!(stopped.finish, Finish::Stopped);
 }
+
+/// The text of a request written one token at a time, as the chat page does.
+fn written(model: &LoadedModel, request: &Request) -> String {
+    let mut writer = model.start(request).unwrap();
+    let mut text = String::new();
+    while writer.finish().is_none() {
+        text.push_str(&writer.step(1).unwrap().text);
+    }
+    text
+}
+
+#[test]
+fn a_prompt_that_ends_in_one_space_or_tab_gives_the_model_the_text_without_it() {
+    let (model, tokenizer) = loaded();
+    let ids = |text: &str| model.prompt_tokens(&request(text, 4)).unwrap().0;
+    let plain = |text: &str| tokenizer.encode(text, SpecialMode::AsText);
+    // One space or one tab is held back, and only one of a run.
+    assert_eq!(ids("ab "), plain("ab"));
+    assert_eq!(ids("ab\t"), plain("ab"));
+    assert_eq!(ids("ab   "), plain("ab  "));
+    assert_eq!(ids("fn f() {\n    "), plain("fn f() {\n   "));
+    assert_eq!(ids("  "), plain(" "));
+    // Nothing else: a newline, a space inside, a character that only looks like one, a text that
+    // would be left empty (a prompt of one space or one tab is given as it is).
+    for text in ["ab\n", "a b", "ab\u{a0}", "ab\r", " ", "\t", "ab é"] {
+        let want = if text == "ab é" { plain("ab é") } else { plain(text) };
+        assert_eq!(ids(text), want, "{text:?}");
+    }
+    assert_eq!(ids("ab é"), plain("ab é"));
+    // A prompt cut to fit the window is cut after the space is held back (the count dropped
+    // is of the tokens that were made).
+    let window = model.info().window;
+    let long = format!("{} ", "a".repeat(window));
+    let (kept, dropped) = model.prompt_tokens(&request(&long, 4)).unwrap();
+    let room = 4.min(window / 2).max(1);
+    assert_eq!(kept.len(), window - room);
+    assert_eq!(dropped, window - (window - room));
+    // A prompt that recognizes special tokens holds back its last space too.
+    let special = Request { special: true, ..request("<|command|> ", 4) };
+    let (ids, _) = model.prompt_tokens(&special).unwrap();
+    assert_eq!(ids, tokenizer.encode("<|command|>", SpecialMode::Recognize));
+    // A fill is not touched: the prefix keeps its space.
+    let fill = Request { suffix: Some("}".to_string()), ..request("fn f() { ", 4) };
+    let (ids, _) = model.prompt_tokens(&fill).unwrap();
+    let prefix = tokenizer.encode("fn f() { ", SpecialMode::AsText);
+    assert_eq!(ids.len(), prefix.len() + 1 + 1 + 1 + 1);
+    assert_eq!(&ids[1..1 + prefix.len()], &prefix[..]);
+}
+
+#[test]
+fn the_text_after_a_prompt_that_ends_in_a_space_is_the_text_after_the_prompt_without_it_less_that_space(
+) {
+    let (model, _) = loaded();
+    let mut started_with = [0usize; 2];
+    for (which, (held, plain, with)) in
+        [(' ', "ab", "ab "), ('\t', "ab", "ab\t")].into_iter().enumerate()
+    {
+        // Seeds until three of them start with the space (or tab), so that the strip is seen
+        // happening and not only the texts that start with something else.
+        for seed in 0..20_000u64 {
+            if started_with[which] >= 3 {
+                break;
+            }
+            let base =
+                Request { temperature: 4.0, top_k: 0, top_p: 1.0, seed, ..request(plain, 3) };
+            let held_request = Request { prompt: with.to_string(), ..base.clone() };
+            let without = written(&model, &base);
+            let healed = written(&model, &held_request);
+            // The model is given the same tokens and so writes the same; the prompt has the space
+            // already, so the text that starts with it loses it once.
+            let want = without.strip_prefix(held).unwrap_or(&without);
+            assert_eq!(healed, want, "seed {seed} for {with:?}");
+            if without.starts_with(held) {
+                started_with[which] += 1;
+            }
+            // generate and the writer give the same.
+            let mut pieces = String::new();
+            let output = model
+                .generate(&held_request, |p| {
+                    pieces.push_str(p);
+                    true
+                })
+                .unwrap();
+            assert_eq!(
+                (pieces.as_str(), output.text.as_str()),
+                (healed.as_str(), healed.as_str()),
+                "seed {seed}"
+            );
+            assert_eq!(output.prompt_tokens, plain.len());
+        }
+    }
+    // The comparison would be blind if the model never started with the space (or tab).
+    assert!(started_with[0] >= 3 && started_with[1] >= 3, "{started_with:?}");
+}
+
+#[test]
+fn stopping_before_any_text_does_not_lose_the_space_of_a_later_text() {
+    let (model, _) = loaded();
+    let req = Request { prompt: "ab ".to_string(), ..request("ab ", 4) };
+    let mut writer = model.start(&req).unwrap();
+    let step = writer.stop();
+    assert_eq!(step.text, "");
+    assert_eq!(writer.finish(), Some(Finish::Stopped));
+}
+
+#[test]
+fn a_fill_keeps_a_space_the_model_starts_with() {
+    let (model, _) = loaded();
+    // A fill is not healed: its prefix keeps its space, the model gets it, and a new text that
+    // starts with a space keeps that too. Seeds until one does.
+    let found = (0..20_000u64).any(|seed| {
+        let fill = Request {
+            suffix: Some("}".to_string()),
+            temperature: 4.0,
+            top_k: 0,
+            top_p: 1.0,
+            seed,
+            ..request("fn f() { ", 2)
+        };
+        written(&model, &fill).starts_with(' ')
+    });
+    assert!(found, "no seed started a fill with a space");
+}
