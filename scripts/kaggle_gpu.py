@@ -41,6 +41,20 @@ UNUSABLE_ACCELERATORS = ("NvidiaTeslaP100",)
 # CPU model and timed (`midman-gpu step`), at the size of the Mini model's usual batch.
 DEFAULT_STEP_ARGS = "--preset mini --batch 8 --seq 256 --steps 20"
 
+# What the kernel runs after the step: a short real training (`midman-gpu train`) on the card, over
+# the Rust sources of the repository itself (every tenth file held out), in two phases: the first
+# stops on a time budget of a quarter of a minute (a stop, saved), the second resumes it and
+# finishes it with a decay of 100 steps. The sequence length is that of the shards the kernel
+# builds (256). An empty text turns the whole training run off.
+DEFAULT_TRAIN_ARGS = (
+    "--preset mini --batch 8 --seq 256 --seed 1 --max-lr 0.003 --warmup 20 "
+    "--eval-every 100 --eval-batches 8 --save-every 100 --log-every 10"
+)
+# The steps of the schedule and the decay the phases use.
+TRAIN_STEPS = 2000
+TRAIN_MINUTES = 0.25
+TRAIN_DECAY = 100
+
 # The states `kaggle kernels status` reports in which the kernel is done.
 FINISHED = ("COMPLETE", "ERROR", "CANCEL_ACKNOWLEDGED", "CANCEL_REQUESTED")
 
@@ -75,8 +89,9 @@ REPO = %(repo)s
 REF = %(ref)s
 PROBE_ARGS = %(args)s
 STEP_ARGS = %(step_args)s
+TRAIN_ARGS = %(train_args)s
 OUT = os.environ.get("MIDMAN_OUT", "/kaggle/working")
-status = {"stage": "start", "ok": False, "probe_exit": None, "step_exit": None, "notes": []}
+status = {"stage": "start", "ok": False, "probe_exit": None, "step_exit": None, "train_enabled": bool(TRAIN_ARGS), "train_skipped": None, "train_exit": None, "resume_exit": None, "notes": []}
 
 
 def save():
@@ -118,6 +133,32 @@ def find_nvrtc():
     os.environ["LD_LIBRARY_PATH"] = ":".join(dirs + [os.environ.get("LD_LIBRARY_PATH", "")])
 
 
+def make_lists():
+    """The Rust files of the repository, every tenth one held out, as the lists the tokenizer and
+    the shard builder read."""
+    listed = subprocess.run("cd repo && git ls-files '*.rs'", shell=True, capture_output=True, text=True)
+    files = sorted(listed.stdout.split())
+    held = files[9::10]
+    taken = set(held)
+    train = [f for f in files if f not in taken]
+    for name, chosen in (("train-files.txt", train), ("held-files.txt", held)):
+        with open("repo/" + name, "w") as f:
+            f.write(chr(10).join(chosen) + chr(10))
+    status["notes"].append("training run data: %%d files, %%d of them held out" %% (len(train), len(held)))
+    return 0
+
+
+# The data of the training run: the tokenizer and the shards, with the programs the Train workflow uses.
+SPECIALS = " ".join("--special '" + t + "'" for t in ("<|endoftext|>", "<|pad|>", "<|fim_prefix|>", "<|fim_middle|>", "<|fim_suffix|>", "<|command|>", "<|output|>", "<|exit_status|>"))
+DATA_STEPS = [
+    ("data build", "cd repo && cargo build --release --locked -p midman-tokenizer --example train && cargo build --release --locked -p midman-data --example build_shards"),
+    ("data lists", make_lists),
+    ("data tokenizer", "cd repo && ./target/release/examples/train --vocab 4096 --out tokenizer.txt " + SPECIALS + " --list train-files.txt --eval-list held-files.txt"),
+    ("data shards", "cd repo && mkdir -p shards/train shards/held && ./target/release/examples/build_shards --tokenizer tokenizer.txt --out shards/train --seq-len 256 --shard-tokens 4000000 < train-files.txt && ./target/release/examples/build_shards --tokenizer tokenizer.txt --out shards/held --seq-len 256 --shard-tokens 4000000 < held-files.txt"),
+]
+TRAIN_CMD = "cd repo && ./target/release/midman-gpu train --shards shards/train --eval-shards shards/held --out run " + TRAIN_ARGS
+
+
 try:
     sh("nvidia-smi", "nvidia-smi")
     sh("nvcc --version; ls -d /usr/local/cuda* 2>/dev/null; ldconfig -p | grep -E 'libcuda|nvrtc'", "cuda libraries")
@@ -139,7 +180,21 @@ try:
         # The training step runs whether or not the probe was right: what each says is its own.
         step_code = sh("cd repo && ./target/release/midman-gpu step --json " + STEP_ARGS + " > " + OUT + "/step.json", "step")
         status["step_exit"] = step_code
-        status["ok"] = code == 0 and step_code == 0
+        train_ok = True
+        if TRAIN_ARGS:
+            train_ok = False
+            for stage, cmd in DATA_STEPS:
+                code_data = cmd() if callable(cmd) else sh(cmd, stage)
+                if code_data != 0:
+                    status["train_skipped"] = stage
+                    break
+            if status["train_skipped"] is None:
+                status["train_exit"] = sh(TRAIN_CMD + " --steps %(train_steps)d --minutes %(train_minutes)s --json > " + OUT + "/train_a.json", "train")
+                status["resume_exit"] = sh(TRAIN_CMD + " --steps %(train_steps)d --resume --anneal-steps %(train_decay)d --json > " + OUT + "/train_b.json", "resume")
+                for name in ("train.tsv", "eval.tsv"):
+                    sh("cp repo/run/" + name + " " + OUT + "/ 2>/dev/null || true", "copy " + name)
+                train_ok = status["train_exit"] == 0 and status["resume_exit"] == 0
+        status["ok"] = code == 0 and step_code == 0 and train_ok
     else:
         status["notes"].append("stopped at " + failed)
 except Exception as e:
@@ -150,10 +205,13 @@ print(json.dumps(status), flush=True)
 '''
 
 
-def kernel_script(repo, ref, args="", step_args=DEFAULT_STEP_ARGS):
-    """The Python script that runs on Kaggle for this repository, commit, probe arguments and
-    training-step arguments."""
-    return SCRIPT % {"repo": json.dumps(repo), "ref": json.dumps(ref), "args": json.dumps(args), "step_args": json.dumps(step_args)}
+def kernel_script(repo, ref, args="", step_args=DEFAULT_STEP_ARGS, train_args=DEFAULT_TRAIN_ARGS):
+    """The Python script that runs on Kaggle for this repository, commit, probe arguments,
+    training-step arguments and training-run arguments (empty for no training run)."""
+    return SCRIPT % {
+        "repo": json.dumps(repo), "ref": json.dumps(ref), "args": json.dumps(args), "step_args": json.dumps(step_args),
+        "train_args": json.dumps(train_args), "train_steps": TRAIN_STEPS, "train_minutes": TRAIN_MINUTES, "train_decay": TRAIN_DECAY,
+    }
 
 
 def parse_status(text):
@@ -167,7 +225,7 @@ def prepare(args):
     with open(os.path.join(args.dir, "kernel-metadata.json"), "w") as f:
         json.dump(kernel_metadata(args.username, args.slug, args.title, args.accelerator), f, indent=1)
     with open(os.path.join(args.dir, "script.py"), "w") as f:
-        f.write(kernel_script(args.repo, args.ref, args.args, args.step_args))
+        f.write(kernel_script(args.repo, args.ref, args.args, args.step_args, args.train_args))
     print("prepared %s/%s in %s" % (args.username, args.slug, args.dir))
     return 0
 
@@ -230,6 +288,81 @@ def summarize_step(out_dir, status):
     return lines, bool(step.get("ok"))
 
 
+def read_json_line(path):
+    """The last line of a file as JSON, or None."""
+    try:
+        with open(path) as f:
+            return json.loads(f.read().strip().splitlines()[-1])
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def read_tsv(path):
+    """The rows of a tab-separated log after its header, as lists of numbers (empty if there is none)."""
+    try:
+        with open(path) as f:
+            rows = [line.split("\t") for line in f.read().splitlines()[1:] if line.strip()]
+        return [[float(v) for v in row] for row in rows]
+    except (OSError, ValueError):
+        return []
+
+
+def summarize_train(out_dir, status):
+    """The lines about the short training run (`midman-gpu train`, two phases) and whether it was
+    right: the first phase stopped on its time budget and saved; the second resumed it and finished
+    it with a decay, to the step the first stopped at plus the decay; the loss fell. A run that did
+    not ask for one has none."""
+    if not status.get("train_enabled"):
+        return [], True
+    lines = ["", "## Training run on the card", ""]
+    if status.get("train_skipped"):
+        lines.append("The training run did not start: the stage `%s` failed (read the kernel log)." % status["train_skipped"])
+        return lines, False
+    first = read_json_line(os.path.join(out_dir, "train_a.json"))
+    second = read_json_line(os.path.join(out_dir, "train_b.json"))
+    if first is None or second is None or "error" in first or "error" in second:
+        for name, phase, exit_code in (("first phase", first, status.get("train_exit")), ("second phase", second, status.get("resume_exit"))):
+            if phase is None:
+                lines.append("The %s gave no result (exit code `%s`; read the kernel log)." % (name, exit_code))
+            elif "error" in phase:
+                lines.append("The %s gave an error: `%s`." % (name, phase["error"].get("message")))
+        return lines, False
+    problems = []
+    if status.get("train_exit") != 0 or status.get("resume_exit") != 0:
+        problems.append("an exit code was not 0 (first %s, second %s)" % (status.get("train_exit"), status.get("resume_exit")))
+    if first.get("finished"):
+        problems.append("the first phase finished instead of stopping on its time budget, so no resume was tested")
+    if first.get("steps", 0) < 20:
+        problems.append("the first phase took only %s steps" % first.get("steps"))
+    if not second.get("finished"):
+        problems.append("the second phase did not finish")
+    if second.get("steps") != first.get("steps", 0) + TRAIN_DECAY or second.get("total_steps") != second.get("steps"):
+        problems.append("the second phase ended at step %s of %s, not at %s (the step the first stopped at plus the decay)" % (second.get("steps"), second.get("total_steps"), first.get("steps", 0) + TRAIN_DECAY))
+    train_log = read_tsv(os.path.join(out_dir, "train.tsv"))
+    eval_log = read_tsv(os.path.join(out_dir, "eval.tsv"))
+    if len(train_log) < 2 or train_log[-1][1] >= train_log[0][1]:
+        problems.append("the training loss did not fall (%s)" % ("no log" if len(train_log) < 2 else "%.3f -> %.3f" % (train_log[0][1], train_log[-1][1])))
+    if len(eval_log) < 2 or eval_log[-1][1] >= eval_log[0][1]:
+        problems.append("the held-out loss did not fall (%s)" % ("no log" if len(eval_log) < 2 else "%.3f -> %.3f" % (eval_log[0][1], eval_log[-1][1])))
+    lines.append("Mini on the Rust sources of the repository (every tenth file held out), batch 8 x 256 tokens, written and read back in the CPU trainer's files.")
+    lines += ["", "| phase | steps taken | steps in all | seconds | tokens/s | last training loss | held-out loss |", "|---|---|---|---|---|---|---|"]
+    for name, phase in (("1: stopped on its budget", first), ("2: resumed, decay of %d steps" % TRAIN_DECAY, second)):
+        held = ", ".join("%s %.3f" % (h.get("name"), h.get("loss", 0)) for h in phase.get("held_out", []))
+        lines.append("| %s | %s | %s | %.1f | %.0f | %s | %s |" % (
+            name, phase.get("steps_taken"), phase.get("steps"), phase.get("seconds", 0), phase.get("tokens_per_second", 0),
+            "%.3f" % phase["last_loss"] if "last_loss" in phase else "-", held or "-"))
+    if len(train_log) >= 2:
+        lines += ["", "Training loss, first and last logged: %.3f at step %d -> %.3f at step %d." % (train_log[0][1], train_log[0][0], train_log[-1][1], train_log[-1][0])]
+    if len(eval_log) >= 2:
+        lines.append("Held-out loss, first and last: %.3f at step %d -> %.3f at step %d." % (eval_log[0][1], eval_log[0][0], eval_log[-1][1], eval_log[-1][0]))
+    lines.append("")
+    if problems:
+        lines += ["Result: **WRONG**."] + ["- " + p for p in problems]
+        return lines, False
+    lines.append("Result: **right**.")
+    return lines, True
+
+
 def profile_lines(profile, timing):
     """The table of where a step's time goes, kernel by kernel (`midman-gpu step --profile-steps`).
     Each launch in the profiled steps is followed by a wait, so the steps are slower than the timed
@@ -260,7 +393,7 @@ def summarize(args):
     except (OSError, ValueError):
         print("\n".join(lines + ["No status.json came back: the kernel did not run the script.", ""]))
         return 1
-    lines.append("Stage reached: `%s`; probe exit code: `%s`; training step exit code: `%s`." % (status.get("stage"), status.get("probe_exit"), status.get("step_exit")))
+    lines.append("Stage reached: `%s`; probe exit code: `%s`; training step exit code: `%s`; training run exit codes: `%s` and `%s`." % (status.get("stage"), status.get("probe_exit"), status.get("step_exit"), status.get("train_exit"), status.get("resume_exit")))
     for note in status.get("notes", []):
         lines.append("- " + str(note))
     lines.append("")
@@ -291,8 +424,9 @@ def summarize(args):
             row["shape"], row["kernel"], row["ms"], row["gflops"], row["error"],
             "" if row.get("correct", True) else " WRONG"))
     step_lines, step_ok = summarize_step(args.out, status)
-    print("\n".join(lines + step_lines))
-    return 0 if probe.get("ok") and step_ok and status.get("ok") else 1
+    train_lines, train_ok = summarize_train(args.out, status)
+    print("\n".join(lines + step_lines + train_lines))
+    return 0 if probe.get("ok") and step_ok and train_ok and status.get("ok") else 1
 
 
 def main(argv=None):
@@ -307,6 +441,7 @@ def main(argv=None):
     p.add_argument("--ref", required=True)
     p.add_argument("--args", default="")
     p.add_argument("--step-args", default=DEFAULT_STEP_ARGS)
+    p.add_argument("--train-args", default=DEFAULT_TRAIN_ARGS)
     p.add_argument("--accelerator", default=DEFAULT_ACCELERATOR)
     p = sub.add_parser("wait")
     p.add_argument("--kernel", required=True)
@@ -323,6 +458,8 @@ def main(argv=None):
             parser.error("--args has characters a shell command should not get: %r" % args.args)
         if not re.fullmatch(r"[A-Za-z0-9_ ,.=-]*", args.step_args):
             parser.error("--step-args has characters a shell command should not get: %r" % args.step_args)
+        if not re.fullmatch(r"[A-Za-z0-9_ ,.=-]*", args.train_args):
+            parser.error("--train-args has characters a shell command should not get: %r" % args.train_args)
         if args.accelerator in UNUSABLE_ACCELERATORS:
             parser.error("--accelerator %s is the GPU Kaggle gives when none is named, and its documentation says it is not usable with the default image: use NvidiaTeslaT4" % args.accelerator)
         if not re.fullmatch(r"Nvidia[A-Za-z0-9]+", args.accelerator):

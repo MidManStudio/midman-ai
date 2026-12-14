@@ -11,6 +11,7 @@ import ast
 import io
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -38,7 +39,8 @@ def run_script(script, results, out_dir, raise_on=None):
         if raise_on and raise_on in cmd:
             raise OSError("no such thing")
         code = next((c for word, c in results.items() if word in cmd), 0)
-        return types.SimpleNamespace(returncode=code)
+        # What `git ls-files` says: twenty-five Rust files.
+        return types.SimpleNamespace(returncode=code, stdout=chr(10).join("crates/x/src/f%d.rs" % i for i in range(25)))
 
     real = subprocess.run
     subprocess.run = fake_run
@@ -148,7 +150,7 @@ class ScriptTests(unittest.TestCase):
         self.assertNotIn('REPO = "x"; rm', tricky)
 
     def test_a_good_run_builds_with_cuda_runs_the_probe_and_writes_status(self):
-        script = kaggle_gpu.kernel_script("https://github.com/a/b", "abc123", "--min-ms 50")
+        script = kaggle_gpu.kernel_script("https://github.com/a/b", "abc123", "--min-ms 50", train_args="")
         with tempfile.TemporaryDirectory() as out:
             commands = run_script(script, {}, out)
             status = read_json(os.path.join(out, "status.json"))
@@ -165,7 +167,7 @@ class ScriptTests(unittest.TestCase):
         self.assertEqual(status["step_exit"], 0)
 
     def test_the_step_arguments_are_the_ones_given_and_the_step_runs_whatever_the_probe_said(self):
-        script = kaggle_gpu.kernel_script("https://github.com/a/b", "abc123", "", "--preset small --steps 5")
+        script = kaggle_gpu.kernel_script("https://github.com/a/b", "abc123", "", "--preset small --steps 5", train_args="")
         ast.parse(script)
         self.assertIn('STEP_ARGS = "--preset small --steps 5"', script)
         with tempfile.TemporaryDirectory() as out:
@@ -233,6 +235,145 @@ class ScriptTests(unittest.TestCase):
                     finally:
                         sys.stderr = old
                 self.assertEqual(raised.exception.code, 2, bad)
+
+
+class TrainingRunScriptTests(unittest.TestCase):
+    """The kernel's short training run (`midman-gpu train`), after the probe and the step."""
+
+    def run_in_repo(self, results, script=None):
+        """Runs the script in a directory with a `repo` folder; returns (commands, status, files)."""
+        script = script or kaggle_gpu.kernel_script("https://github.com/a/b", "abc123")
+        with tempfile.TemporaryDirectory() as work:
+            os.mkdir(os.path.join(work, "repo"))
+            out = os.path.join(work, "out")
+            os.mkdir(out)
+            here = os.getcwd()
+            os.chdir(work)
+            try:
+                commands = run_script(script, results, out)
+            finally:
+                os.chdir(here)
+            status = read_json(os.path.join(out, "status.json"))
+            files = {}
+            for name in ("train-files.txt", "held-files.txt"):
+                path = os.path.join(work, "repo", name)
+                if os.path.exists(path):
+                    with open(path) as f:
+                        text = f.read()
+                    files[name] = text.split()
+                    files["raw " + name] = text
+        return commands, status, files
+
+    def test_the_data_is_built_then_the_run_trains_stops_resumes_and_copies_its_logs(self):
+        commands, status, files = self.run_in_repo({})
+        self.assertTrue(status["ok"])
+        self.assertEqual((status["train_skipped"], status["train_exit"], status["resume_exit"], status["train_enabled"]), (None, 0, 0, True))
+        joined = "\n".join(commands)
+        order = [joined.index(w) for w in (
+            "midman-gpu step --json", "cargo build --release --locked -p midman-tokenizer --example train",
+            "-p midman-data --example build_shards", "git ls-files '*.rs'", "examples/train --vocab 4096 --out tokenizer.txt",
+            "build_shards --tokenizer tokenizer.txt --out shards/train", "--out shards/held",
+            "midman-gpu train --shards shards/train --eval-shards shards/held --out run --preset mini", "--resume --anneal-steps 100", "cp repo/run/train.tsv", "cp repo/run/eval.tsv")]
+        self.assertEqual(order, sorted(order))
+        # The tokenizer is given the eight special tokens, in the order the vocabulary has them.
+        tokenizer = next(c for c in commands if "examples/train --vocab" in c)
+        specials = re.findall(r"--special '([^']+)'", tokenizer)
+        self.assertEqual(specials, ["<|endoftext|>", "<|pad|>", "<|fim_prefix|>", "<|fim_middle|>", "<|fim_suffix|>", "<|command|>", "<|output|>", "<|exit_status|>"])
+        self.assertIn("--list train-files.txt --eval-list held-files.txt", tokenizer)
+        # One shard builder for the training files and one for the held-out files, each reading its list.
+        shards = next(c for c in commands if "build_shards --tokenizer" in c)
+        self.assertEqual(shards.count("--seq-len 256"), 2)
+        self.assertIn("< train-files.txt", shards)
+        self.assertIn("< held-files.txt", shards)
+
+    def test_every_tenth_file_is_held_out_and_the_rest_train(self):
+        _, status, files = self.run_in_repo({})
+        listed = ["crates/x/src/f%d.rs" % i for i in range(25)]
+        listed.sort()
+        self.assertEqual(files["held-files.txt"], listed[9::10])
+        self.assertEqual(files["train-files.txt"], [f for f in listed if f not in listed[9::10]])
+        self.assertEqual(len(files["held-files.txt"]) + len(files["train-files.txt"]), 25)
+        self.assertIn("training run data: 23 files, 2 of them held out", status["notes"])
+        # One name on each line and a newline after the last, as the tools that read the lists expect.
+        for name in ("train-files.txt", "held-files.txt"):
+            self.assertTrue(files["raw " + name].endswith(chr(10)), name)
+            self.assertEqual(files["raw " + name].count(chr(10)), len(files[name]), name)
+
+    def test_the_two_phases_differ_in_their_budget_their_resume_and_their_files(self):
+        commands, _, _ = self.run_in_repo({})
+        first = next(c for c in commands if "midman-gpu train" in c and "--resume" not in c)
+        second = next(c for c in commands if "midman-gpu train" in c and "--resume" in c)
+        self.assertIn("--steps 2000 --minutes 0.25", first)
+        self.assertTrue(first.endswith("--json > " + os.environ.get("MIDMAN_OUT", "") + "/train_a.json") or first.endswith("/train_a.json"), first)
+        self.assertIn("--resume --anneal-steps 100 --json", second)
+        self.assertNotIn("--minutes", second)
+        self.assertTrue(second.endswith("/train_b.json"), second)
+        # The same settings in both, or the saved run would not be accepted.
+        common = kaggle_gpu.DEFAULT_TRAIN_ARGS
+        self.assertIn(common, first)
+        self.assertIn(common, second)
+        self.assertEqual((kaggle_gpu.TRAIN_STEPS, kaggle_gpu.TRAIN_MINUTES, kaggle_gpu.TRAIN_DECAY), (2000, 0.25, 100))
+
+    def test_the_sequence_the_run_asks_for_is_the_one_the_shards_are_built_with(self):
+        self.assertIn("--seq 256", kaggle_gpu.DEFAULT_TRAIN_ARGS)
+        script = kaggle_gpu.kernel_script("https://github.com/a/b", "abc123")
+        self.assertEqual(script.count("--seq-len 256"), 2)
+        self.assertIn("--preset mini", kaggle_gpu.DEFAULT_TRAIN_ARGS)
+        self.assertIn("--vocab 4096", script)
+
+    def test_a_data_stage_that_fails_stops_the_run_and_says_which(self):
+        for word, stage in (
+            ("-p midman-tokenizer --example train", "data build"),
+            ("examples/train --vocab 4096", "data tokenizer"),
+            ("build_shards --tokenizer", "data shards"),
+        ):
+            commands, status, _ = self.run_in_repo({word: 101})
+            self.assertEqual(status["train_skipped"], stage, word)
+            self.assertFalse(status["ok"], word)
+            self.assertIsNone(status["train_exit"], word)
+            self.assertFalse(any("midman-gpu train" in c for c in commands), word)
+            # The probe and the step ran before it and are as they were.
+            self.assertEqual((status["probe_exit"], status["step_exit"]), (0, 0))
+
+    def test_a_phase_that_fails_makes_the_run_not_ok_and_the_other_phase_still_runs(self):
+        commands, status, _ = self.run_in_repo({"--minutes 0.25": 3})
+        self.assertEqual((status["train_exit"], status["resume_exit"], status["ok"]), (3, 0, False))
+        commands, status, _ = self.run_in_repo({"--resume": 4})
+        self.assertEqual((status["train_exit"], status["resume_exit"], status["ok"]), (0, 4, False))
+
+    def test_the_logs_are_copied_whatever_the_phases_said(self):
+        commands, _, _ = self.run_in_repo({"--minutes 0.25": 3})
+        copies = [c for c in commands if c.startswith("cp repo/run/")]
+        self.assertEqual(len(copies), 2)
+        self.assertTrue(all("|| true" in c for c in copies))
+
+    def test_no_training_arguments_means_no_training_run(self):
+        script = kaggle_gpu.kernel_script("https://github.com/a/b", "abc123", train_args="")
+        commands, status, files = self.run_in_repo({}, script)
+        self.assertFalse(any("midman-gpu train" in c or "build_shards" in c or "git ls-files" in c for c in commands))
+        self.assertEqual((status["train_enabled"], status["train_exit"], status["ok"]), (False, None, True))
+        self.assertEqual(files, {})
+
+    def test_the_training_arguments_are_quoted_into_the_script_and_a_flag_sets_them(self):
+        script = kaggle_gpu.kernel_script("https://github.com/a/b", "abc123", train_args="--preset small --batch 4")
+        ast.parse(script)
+        self.assertIn('TRAIN_ARGS = "--preset small --batch 4"', script)
+        tricky = kaggle_gpu.kernel_script("https://github.com/a/b", "abc123", train_args='x"; rm -rf /; "')
+        ast.parse(tricky)
+        self.assertNotIn('TRAIN_ARGS = "x"; rm', tricky)
+        with tempfile.TemporaryDirectory() as d:
+            argv = ["prepare", "--dir", d, "--username", "u", "--repo", "https://github.com/a/b", "--ref", "abc", "--train-args", "--preset tiny"]
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(kaggle_gpu.main(argv), 0)
+            with open(os.path.join(d, "script.py")) as f:
+                self.assertIn('TRAIN_ARGS = "--preset tiny"', f.read())
+            with self.assertRaises(SystemExit) as raised, redirect_stdout(io.StringIO()), open(os.devnull, "w") as quiet:
+                old, sys.stderr = sys.stderr, quiet
+                try:
+                    kaggle_gpu.main(["prepare", "--dir", d, "--username", "u", "--repo", "https://github.com/a/b", "--ref", "abc", "--train-args", "--x; rm -rf /"])
+                finally:
+                    sys.stderr = old
+            self.assertEqual(raised.exception.code, 2)
 
 
 class AcceleratorFlagTests(unittest.TestCase):
@@ -324,6 +465,113 @@ class SummaryTests(unittest.TestCase):
         self.assertIn("Device: **Tesla T4** (compute capability 7.5)", text)
         self.assertIn("| mini_up | regtile | 1500 | 20.0 | 75x |", text)
         self.assertIn("| mini_up | naive | 0.500 | 400 | 1.0e-06 |", text)
+
+    TRAIN_A = {"schema": 1, "command": "train", "ok": True, "device": "Tesla T4", "parameters": 3443136, "steps": 240, "total_steps": 2000,
+               "tokens": 491520, "finished": False, "steps_taken": 240, "seconds": 15.2, "tokens_per_second": 32000.0, "last_loss": 4.5,
+               "held_out": [{"name": "all", "loss": 5.1, "tokens": 16384}]}
+    TRAIN_B = {"schema": 1, "command": "train", "ok": True, "device": "Tesla T4", "parameters": 3443136, "steps": 340, "total_steps": 340,
+               "tokens": 696320, "finished": True, "steps_taken": 100, "seconds": 3.4, "tokens_per_second": 30000.0, "last_loss": 3.9,
+               "held_out": [{"name": "all", "loss": 4.4, "tokens": 16384}]}
+    TRAIN_STATUS = dict(GOOD_STATUS, train_enabled=True, train_skipped=None, train_exit=0, resume_exit=0)
+
+    def train_summary(self, status, first, second, train_tsv="step\tloss\tgrad_norm\tlr\ttokens\tseconds\n10\t8.2\t1\t0.001\t20480\t1\n340\t3.9\t1\t0.0001\t696320\t20\n",
+                      eval_tsv="step\teval_loss\ttokens\n100\t6.9\t16384\n340\t4.4\t16384\n"):
+        with tempfile.TemporaryDirectory() as d:
+            self.write(d, status, self.PROBE, self.STEP)
+            for name, value in (("train_a.json", first), ("train_b.json", second)):
+                if value is not None:
+                    with open(os.path.join(d, name), "w") as f:
+                        f.write("noise\n" + json.dumps(value) + "\n")
+            for name, value in (("train.tsv", train_tsv), ("eval.tsv", eval_tsv)):
+                if value is not None:
+                    with open(os.path.join(d, name), "w") as f:
+                        f.write(value)
+            out = io.StringIO()
+            with redirect_stdout(out):
+                code = kaggle_gpu.summarize(types.SimpleNamespace(out=d))
+        return code, out.getvalue()
+
+    def test_a_good_training_run_is_a_table_of_its_two_phases_and_exit_0(self):
+        code, text = self.train_summary(self.TRAIN_STATUS, self.TRAIN_A, self.TRAIN_B)
+        self.assertEqual(code, 0, text)
+        for want in (
+            "## Training run on the card",
+            "| 1: stopped on its budget | 240 | 240 | 15.2 | 32000 | 4.500 | all 5.100 |",
+            "| 2: resumed, decay of 100 steps | 100 | 340 | 3.4 | 30000 | 3.900 | all 4.400 |",
+            "Training loss, first and last logged: 8.200 at step 10 -> 3.900 at step 340.",
+            "Held-out loss, first and last: 6.900 at step 100 -> 4.400 at step 340.",
+            "Result: **right**.",
+            "training run exit codes: `0` and `0`",
+        ):
+            self.assertIn(want, text)
+        self.assertLess(text.index("## Training step on the card"), text.index("## Training run on the card"))
+
+    def test_a_run_that_asked_for_no_training_has_no_section_and_is_judged_as_before(self):
+        code, text = self.summary(self.GOOD_STATUS, self.PROBE, self.STEP)
+        self.assertEqual(code, 0)
+        self.assertNotIn("Training run on the card", text)
+        code, text = self.summary(dict(self.GOOD_STATUS, train_enabled=False), self.PROBE, self.STEP)
+        self.assertEqual(code, 0)
+        self.assertNotIn("Training run on the card", text)
+
+    def test_each_way_a_training_run_can_be_wrong_is_said(self):
+        good = (self.TRAIN_STATUS, self.TRAIN_A, self.TRAIN_B)
+        cases = [
+            ("the first phase finished", (good[0], dict(self.TRAIN_A, finished=True), good[2]), "the first phase finished instead of stopping on its time budget"),
+            ("a first phase of a few steps", (good[0], dict(self.TRAIN_A, steps=19, steps_taken=19), dict(self.TRAIN_B, steps=119, total_steps=119)), "the first phase took only 19 steps"),
+            ("a second phase that did not finish", (good[0], good[1], dict(self.TRAIN_B, finished=False)), "the second phase did not finish"),
+            ("a second phase at another step", (good[0], good[1], dict(self.TRAIN_B, steps=339, total_steps=339)), "ended at step 339 of 339, not at 340"),
+            ("a second phase whose total is not its step", (good[0], good[1], dict(self.TRAIN_B, total_steps=2000)), "ended at step 340 of 2000, not at 340"),
+            ("an exit code", (dict(self.TRAIN_STATUS, resume_exit=2), good[1], good[2]), "an exit code was not 0 (first 0, second 2)"),
+        ]
+        for what, (status, first, second), message in cases:
+            code, text = self.train_summary(status, first, second)
+            self.assertEqual(code, 1, what)
+            self.assertIn("Result: **WRONG**.", text, what)
+            self.assertIn(message, text, what)
+        code, text = self.train_summary(good[0], good[1], good[2], train_tsv="step\tloss\n10\t3.0\n340\t3.5\n")
+        self.assertEqual(code, 1)
+        self.assertIn("the training loss did not fall (3.000 -> 3.500)", text)
+        # A loss that stood still did not fall, and one logged loss is no log.
+        code, text = self.train_summary(good[0], good[1], good[2], train_tsv="step\tloss\n10\t3.0\n340\t3.0\n")
+        self.assertEqual(code, 1)
+        self.assertIn("the training loss did not fall (3.000 -> 3.000)", text)
+        code, text = self.train_summary(good[0], good[1], good[2], train_tsv="step\tloss\n10\t3.0\n")
+        self.assertEqual(code, 1)
+        self.assertIn("the training loss did not fall (no log)", text)
+        code, text = self.train_summary(good[0], good[1], good[2], eval_tsv="step\teval_loss\ttokens\n100\t4.0\t1\n340\t4.0\t1\n")
+        self.assertEqual(code, 1)
+        self.assertIn("the held-out loss did not fall (4.000 -> 4.000)", text)
+        code, text = self.train_summary(good[0], good[1], good[2], train_tsv=None, eval_tsv=None)
+        self.assertEqual(code, 1)
+        self.assertIn("the training loss did not fall (no log)", text)
+        self.assertIn("the held-out loss did not fall (no log)", text)
+
+    def test_a_phase_with_no_result_or_an_error_is_said_and_not_ok(self):
+        code, text = self.train_summary(dict(self.TRAIN_STATUS, train_exit=101), None, self.TRAIN_B)
+        self.assertEqual(code, 1)
+        self.assertIn("The first phase gave no result (exit code `101`; read the kernel log).", text)
+        self.assertNotIn("The second phase gave no result", text)
+        error = {"schema": 1, "command": "train", "ok": False, "error": {"kind": "environment", "message": "no cuda"}}
+        code, text = self.train_summary(self.TRAIN_STATUS, self.TRAIN_A, error)
+        self.assertEqual(code, 1)
+        self.assertIn("The second phase gave an error: `no cuda`.", text)
+        code, text = self.train_summary(self.TRAIN_STATUS, None, None)
+        self.assertEqual(code, 1)
+        self.assertIn("The first phase gave no result", text)
+        self.assertIn("The second phase gave no result", text)
+
+    def test_a_run_whose_data_stage_failed_says_which_and_is_not_ok(self):
+        code, text = self.train_summary(dict(self.TRAIN_STATUS, train_skipped="data shards", train_exit=None, resume_exit=None, ok=False), None, None)
+        self.assertEqual(code, 1)
+        self.assertIn("The training run did not start: the stage `data shards` failed", text)
+        self.assertNotIn("| phase |", text)
+
+    def test_a_phase_without_a_last_loss_or_held_out_sets_has_dashes(self):
+        first = {k: v for k, v in self.TRAIN_A.items() if k not in ("last_loss", "held_out")}
+        code, text = self.train_summary(self.TRAIN_STATUS, first, self.TRAIN_B)
+        self.assertEqual(code, 0, text)
+        self.assertIn("| 1: stopped on its budget | 240 | 240 | 15.2 | 32000 | - | - |", text)
 
     def test_the_training_step_is_reported_with_its_checks_its_timing_and_its_verdict(self):
         code, text = self.summary(self.GOOD_STATUS, self.PROBE, self.STEP)
