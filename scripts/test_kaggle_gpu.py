@@ -39,7 +39,9 @@ def run_script(script, results, out_dir, raise_on=None):
         if raise_on and raise_on in cmd:
             raise OSError("no such thing")
         code = next((c for word, c in results.items() if word in cmd), 0)
-        # What `git ls-files` says: twenty-five Rust files.
+        # What `git ls-files` says: twenty-five Rust files; and `nvidia-smi -L`: two cards.
+        if "nvidia-smi -L" in cmd:
+            return types.SimpleNamespace(returncode=0, stdout="Warning: something else" + chr(10) + "GPU 0: Tesla T4 (UUID: GPU-aaa)" + chr(10) + "GPU 1: Tesla T4 (UUID: GPU-bbb)" + chr(10))
         return types.SimpleNamespace(returncode=code, stdout=chr(10).join("crates/x/src/f%d.rs" % i for i in range(25)))
 
     real = subprocess.run
@@ -263,6 +265,10 @@ class TrainingRunScriptTests(unittest.TestCase):
                     files[name] = text.split()
                     files["raw " + name] = text
         return commands, status, files
+
+    def test_the_cards_on_the_machine_are_listed_in_the_status(self):
+        _, status, _ = self.run_in_repo({})
+        self.assertEqual(status["gpus"], ["GPU 0: Tesla T4", "GPU 1: Tesla T4"])
 
     def test_the_data_is_built_then_the_run_trains_stops_resumes_and_copies_its_logs(self):
         commands, status, files = self.run_in_repo({})
@@ -490,6 +496,15 @@ class SummaryTests(unittest.TestCase):
             with redirect_stdout(out):
                 code = kaggle_gpu.summarize(types.SimpleNamespace(out=d))
         return code, out.getvalue()
+
+    def test_the_summary_says_how_many_cards_the_machine_has_when_the_status_knows(self):
+        code, text = self.summary(dict(self.GOOD_STATUS, gpus=["GPU 0: Tesla T4", "GPU 1: Tesla T4"]), self.PROBE, self.STEP)
+        self.assertEqual(code, 0)
+        self.assertIn("GPUs on the machine: 2 (Tesla T4, Tesla T4).", text)
+        code, text = self.summary(dict(self.GOOD_STATUS, gpus=[]), self.PROBE, self.STEP)
+        self.assertIn("GPUs on the machine: 0 listed.", text)
+        code, text = self.summary(self.GOOD_STATUS, self.PROBE, self.STEP)
+        self.assertNotIn("GPUs on the machine", text)
 
     def test_a_good_training_run_is_a_table_of_its_two_phases_and_exit_0(self):
         code, text = self.train_summary(self.TRAIN_STATUS, self.TRAIN_A, self.TRAIN_B)

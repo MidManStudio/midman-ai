@@ -161,6 +161,9 @@ TRAIN_CMD = "cd repo && ./target/release/midman-gpu train --shards shards/train 
 
 try:
     sh("nvidia-smi", "nvidia-smi")
+    listing = subprocess.run("nvidia-smi -L", shell=True, capture_output=True, text=True)
+    status["gpus"] = [line.split(" (UUID")[0] for line in listing.stdout.splitlines() if line.startswith("GPU ")]
+    save()
     sh("nvcc --version; ls -d /usr/local/cuda* 2>/dev/null; ldconfig -p | grep -E 'libcuda|nvrtc'", "cuda libraries")
     find_nvrtc()
     os.environ["PATH"] = os.path.expanduser("~/.cargo/bin") + ":" + os.environ["PATH"]
@@ -393,6 +396,8 @@ def summarize(args):
     except (OSError, ValueError):
         print("\n".join(lines + ["No status.json came back: the kernel did not run the script.", ""]))
         return 1
+    if status.get("gpus") is not None:
+        lines.append("GPUs on the machine: %d%s." % (len(status["gpus"]), " (" + ", ".join(g.split(": ", 1)[-1] for g in status["gpus"]) + ")" if status["gpus"] else " listed"))
     lines.append("Stage reached: `%s`; probe exit code: `%s`; training step exit code: `%s`; training run exit codes: `%s` and `%s`." % (status.get("stage"), status.get("probe_exit"), status.get("step_exit"), status.get("train_exit"), status.get("resume_exit")))
     for note in status.get("notes", []):
         lines.append("- " + str(note))
