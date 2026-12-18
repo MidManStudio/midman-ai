@@ -12,12 +12,14 @@ import io
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import types
 import unittest
-from contextlib import redirect_stdout
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import kaggle_gpu  # noqa: E402
@@ -161,6 +163,7 @@ class ScriptTests(unittest.TestCase):
         joined = "\n".join(commands)
         order = [joined.index(w) for w in ("nvidia-smi", "rustup", "git clone --depth 1 https://github.com/a/b", "git fetch --depth 1 origin abc123", "cargo build --release --locked -p midman-gpu --features cuda", "midman-gpu probe --json --min-ms 50")]
         self.assertEqual(order, sorted(order))
+        self.assertIn("git fetch --depth 1 origin abc123 && git checkout FETCH_HEAD", joined)
         self.assertIn("/probe.json", commands[-2])
         self.assertTrue(commands[-2].startswith("cd repo && ./target/release/midman-gpu probe"))
         # The training step runs after the probe, with its own arguments and its own file.
@@ -705,6 +708,507 @@ class SummaryTests(unittest.TestCase):
         code, text = self.summary({"stage": "done", "ok": True, "probe_exit": 0, "notes": []}, probe)
         self.assertEqual(code, 0)
         self.assertIn("| square_4096 | regtile | 2000 | - | - |", text)
+
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+@contextmanager
+def environment(**values):
+    """The environment variables changed for a while (None removes one)."""
+    before = {name: os.environ.get(name) for name in values}
+
+    def apply(wanted):
+        for name, value in wanted.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
+
+    apply(values)
+    try:
+        yield
+    finally:
+        apply(before)
+
+
+def put(path, text):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w") as f:
+        f.write(text)
+
+
+DATA = [("code_mb", "30"), ("reserve", "code:synth=50 code:own=5"), ("seq", "256")]
+RUN = "--preset mini --steps 40 --batch 8 --seq 256"
+
+# What the commands of a run that went well would have left in the repository.
+MADE = {
+    "held-sets.txt": "rust-code\nsynth-in\nset2\nNot_A_Name\n",
+    "tokenizer.txt": "tok",
+    "ingest-raw.txt": "raw",
+    "policy-report.tsv": "p",
+    "notices.tsv": "n",
+    "corpus-report.txt": "c",
+    "synth-report.txt": "synth",
+    "filter-report.txt": "f",
+    "filter-rejects.tsv": "r",
+    "step-summary.md": "### corpus",
+    "run-out/state.safetensors": "state",
+    "run-out/weights.safetensors": "weights",
+    "run-out/train.tsv": "t",
+    "run-out/eval.tsv": "e",
+    "run-out/eval-rust-code.tsv": "e",
+    "run-out/summary.txt": "s",
+    "shards/held-rust-code/0.mmtokens": "1",
+    "shards/held/0.mmtokens": "all",
+    "shards/train/0.mmtokens": "train",
+    "data-src/big.rs": "fetched",
+}
+
+
+class TrainScriptTests(unittest.TestCase):
+    def run_train(self, results=None, takes=None, made=MADE, raise_on=None, minutes=20):
+        """Runs the training kernel's script with the commands faked: `results` maps a word of a
+        command to its exit code, `takes` to the seconds it takes; `made` is what is in the
+        repository afterwards. Returns (commands, status, out, work)."""
+        root = tempfile.TemporaryDirectory()
+        self.addCleanup(root.cleanup)
+        out, work = os.path.join(root.name, "out"), os.path.join(root.name, "work")
+        os.makedirs(out)
+        for name, text in made.items():
+            put(os.path.join(work, "repo", name), text)
+        script = kaggle_gpu.train_kernel_script("https://x/r.git", "abc123", DATA, RUN, minutes)
+        now = [5000.0]
+        commands = []
+
+        def fake_run(cmd, **kwargs):
+            commands.append(cmd)
+            now[0] += next((s for word, s in (takes or {}).items() if word in cmd), 1)
+            if raise_on and raise_on in cmd:
+                raise OSError("no such thing")
+            if cmd == "nvidia-smi -L":
+                return types.SimpleNamespace(returncode=0, stdout="GPU 0: Tesla T4 (UUID: a)\nGPU 1: Tesla T4 (UUID: b)\n")
+            return types.SimpleNamespace(returncode=next((c for word, c in (results or {}).items() if word in cmd), 0), stdout="")
+
+        real_run, real_time = subprocess.run, time.time
+        subprocess.run, time.time = fake_run, lambda: now[0]
+        try:
+            with environment(MIDMAN_OUT=out, MIDMAN_WORK=work, PATH=os.environ["PATH"], LD_LIBRARY_PATH=os.environ.get("LD_LIBRARY_PATH")):
+                with redirect_stdout(io.StringIO()):
+                    exec(compile(script, "kaggle-train", "exec"), {"__name__": "__main__"})
+        finally:
+            subprocess.run, time.time = real_run, real_time
+        return commands, read_json(os.path.join(out, "status.json")), out, work
+
+    def command(self, commands, word):
+        found = [c for c in commands if word in c]
+        self.assertEqual(len(found), 1, (word, commands))
+        return found[0]
+
+    def test_the_data_is_made_by_the_train_workflows_steps_and_the_model_trained_on_it(self):
+        commands, status, out, work = self.run_train()
+        order = [commands.index(self.command(commands, w)) for w in ("sh.rustup.rs", "git clone", "cargo build", "import yaml", "workflow_steps.py", "midman-gpu train")]
+        self.assertEqual(order, sorted(order))
+        clone = self.command(commands, "git clone")
+        self.assertTrue(clone.startswith("cd %s && " % work), clone)
+        self.assertIn("git clone --depth 1 https://x/r.git repo && cd repo && git fetch --depth 1 origin abc123 && git checkout FETCH_HEAD", clone)
+        self.assertIn("-p midman-gpu --features cuda", self.command(commands, "cargo build"))
+        data = self.command(commands, "workflow_steps.py")
+        self.assertTrue(data.startswith("cd %s/repo && timeout 180m python3 scripts/workflow_steps.py --workflow .github/workflows/train.yml " % work), data)
+        self.assertIn("--steps policy,fetch,notices,corpus,filter,synth,tokenizer,shards ", data)
+        self.assertIn("--input code_mb=30 --input 'reserve=code:synth=50 code:own=5' --input seq=256 ", data)
+        self.assertIn('--step-output "toolchain.version=$(rustc --version)" --run-id kaggle --run-number 1 --workdir .', data)
+        train = self.command(commands, "midman-gpu train")
+        self.assertEqual(train, "cd %s/repo && ./target/release/midman-gpu train --shards shards/train --eval-shards shards/held --out run-out "
+                                "--eval-set rust-code=shards/held-rust-code --eval-set synth-in=shards/held-synth-in --eval-set set2=shards/held-set2 "
+                                "--preset mini --steps 40 --batch 8 --seq 256 --minutes 20 --json > %s/train.json" % (work, out))
+        self.assertEqual((status["ok"], status["stage"], status["data_exit"], status["train_exit"], status["minutes"]), (True, "done", 0, 0, 20))
+        self.assertEqual(status["ref"], "abc123")
+        self.assertEqual(status["data_inputs"], [list(p) for p in DATA])
+        self.assertEqual(status["gpus"], ["GPU 0: Tesla T4", "GPU 1: Tesla T4"])
+        self.assertEqual(status["notes"][-1], "held-out set left out, not a name: 'Not_A_Name'")
+
+    def test_only_the_results_are_kept_as_the_train_artifact_lays_them_out(self):
+        _, status, out, _ = self.run_train()
+        kept = sorted(os.path.relpath(os.path.join(d, n), out) for d, _, names in os.walk(out) for n in names)
+        want = ["train-run/" + n for n in MADE if n not in ("step-summary.md", "shards/held/0.mmtokens", "shards/train/0.mmtokens", "data-src/big.rs")]
+        self.assertEqual(kept, sorted(want + ["status.json", "step-summary.md"]))
+        self.assertIn(["train-run/run-out/weights.safetensors", 7], status["files"])
+        self.assertEqual(sorted(n for n, _ in status["files"]), sorted(want + ["step-summary.md"]))
+
+    def test_a_failing_stage_stops_the_run_and_still_keeps_what_there_is(self):
+        commands, status, out, _ = self.run_train(results={"workflow_steps.py": 1})
+        self.assertFalse(any("midman-gpu train" in c for c in commands))
+        self.assertEqual((status["ok"], status["data_exit"], status["train_exit"]), (False, 1, None))
+        self.assertFalse(any("stopped after" in n for n in status["notes"]))
+        self.assertTrue(os.path.isfile(os.path.join(out, "train-run", "ingest-raw.txt")))
+        commands, status, _, _ = self.run_train(results={"cargo build": 101}, made={})
+        self.assertFalse(any("workflow_steps.py" in c or "midman-gpu train" in c for c in commands))
+        self.assertEqual((status["ok"], status["data_exit"]), (False, None))
+        self.assertEqual(status["notes"][-1], "stopped at build")
+        self.assertEqual(status["files"], [])
+        _, status, out, _ = self.run_train(results={"midman-gpu train": 1})
+        self.assertEqual((status["ok"], status["data_exit"], status["train_exit"]), (False, 0, 1))
+        self.assertTrue(os.path.isfile(os.path.join(out, "train-run", "run-out", "train.tsv")))
+
+    def test_data_steps_that_take_too_long_are_stopped_and_it_is_said(self):
+        commands, status, _, _ = self.run_train(results={"workflow_steps.py": 124})
+        self.assertFalse(any("midman-gpu train" in c for c in commands))
+        self.assertEqual((status["ok"], status["data_exit"]), (False, 124))
+        self.assertIn("the data steps were stopped after 180 minutes", status["notes"])
+        self.assertEqual(kaggle_gpu.DATA_MINUTES, 180)
+
+    def test_an_exception_is_written_down_and_the_results_are_still_kept(self):
+        _, status, out, _ = self.run_train(raise_on="workflow_steps.py")
+        self.assertEqual((status["stage"], status["ok"]), ("done", False))
+        self.assertIn("exception: OSError('no such thing')", status["notes"])
+        self.assertTrue(os.path.isfile(os.path.join(out, "train-run", "tokenizer.txt")))
+
+    def test_the_training_gets_what_is_left_of_the_session(self):
+        # 720 minutes of session less 45 of margin is 675; the data takes all but a little.
+        commands, status, _, _ = self.run_train(takes={"workflow_steps.py": 660 * 60}, minutes=600)
+        self.assertEqual(status["minutes"], 15)
+        self.assertIn("--minutes 15 --json", self.command(commands, "midman-gpu train"))
+        self.assertIn("training budget cut to 15 minutes: the session ends at 720", status["notes"])
+        commands, status, _, _ = self.run_train(takes={"workflow_steps.py": 675 * 60}, minutes=600)
+        self.assertFalse(any("midman-gpu train" in c for c in commands))
+        self.assertEqual((status["ok"], status["minutes"], status["train_exit"]), (False, None, None))
+        self.assertIn("no time left in the session to train", status["notes"])
+        _, status, _, _ = self.run_train(takes={"workflow_steps.py": 74 * 60}, minutes=600)
+        self.assertEqual(status["minutes"], 600)
+        self.assertFalse(any("cut" in n for n in status["notes"]))
+
+    def test_the_edges_of_the_session_budget(self):
+        # Six commands of one second come before the data steps. 674 minutes and 6 seconds in leaves one minute.
+        commands, status, _, _ = self.run_train(takes={"workflow_steps.py": 674 * 60}, minutes=600)
+        self.assertEqual(status["minutes"], 1)
+        self.assertIn("--minutes 1 --json", self.command(commands, "midman-gpu train"))
+        # Exactly the minutes asked for are left: nothing is cut and nothing is said.
+        _, status, _, _ = self.run_train(takes={"workflow_steps.py": 75 * 60 - 6}, minutes=600)
+        self.assertEqual(status["minutes"], 600)
+        self.assertFalse(any("cut" in n for n in status["notes"]))
+        _, status, _, _ = self.run_train(takes={"workflow_steps.py": 76 * 60 - 6}, minutes=600)
+        self.assertEqual(status["minutes"], 599)
+        self.assertIn("training budget cut to 599 minutes: the session ends at 720", status["notes"])
+
+    def test_a_file_that_cannot_be_copied_is_noted_and_the_others_are_still_kept(self):
+        real = shutil.copy
+
+        def copy(path, target):
+            if "weights" in path:
+                raise OSError("disk full")
+            return real(path, target)
+
+        shutil.copy = copy
+        try:
+            _, status, out, _ = self.run_train()
+        finally:
+            shutil.copy = real
+        self.assertIn("could not keep train-run/run-out/weights.safetensors: disk full", status["notes"])
+        self.assertNotIn("train-run/run-out/weights.safetensors", [n for n, _ in status["files"]])
+        self.assertTrue(os.path.isfile(os.path.join(out, "train-run", "run-out", "state.safetensors")))
+
+
+class PrepareTrainTests(unittest.TestCase):
+    def arguments(self, folder, *extra):
+        return ["prepare-train", "--dir", folder, "--username", "someone", "--repo", "https://github.com/o/r.git", "--ref", "abc",
+                "--preset", "mini", "--steps", "16000", "--batch", "8", "--seq", "256", "--minutes", "20"] + list(extra)
+
+    def prepare(self, *extra):
+        with tempfile.TemporaryDirectory() as folder:
+            out = io.StringIO()
+            with redirect_stdout(out):
+                self.assertEqual(kaggle_gpu.main(self.arguments(folder, *extra)), 0)
+            with open(os.path.join(folder, "script.py")) as f:
+                script = f.read()
+            values = {}
+            for node in ast.parse(script).body:
+                if isinstance(node, ast.Assign) and getattr(node.targets[0], "id", None) in ("REPO", "REF", "DATA_INPUTS", "RUN_ARGS", "MINUTES"):
+                    values[node.targets[0].id] = ast.literal_eval(node.value)
+            return read_json(os.path.join(folder, "kernel-metadata.json")), values, out.getvalue()
+
+    def refused(self, message, *extra):
+        with tempfile.TemporaryDirectory() as folder:
+            err = io.StringIO()
+            with self.assertRaises(SystemExit) as raised, redirect_stderr(err), redirect_stdout(io.StringIO()):
+                kaggle_gpu.main(self.arguments(folder, *extra))
+            self.assertEqual(raised.exception.code, 2)
+            self.assertIn(message, err.getvalue())
+            self.assertEqual(os.listdir(folder), [], "a refused run writes nothing")
+
+    def test_the_kernel_is_written_with_the_settings(self):
+        meta, values, said = self.prepare("--data", "code_mb=30", "--data", "reserve=code:synth=50", "--seed", "7", "--max-lr", "0.003")
+        self.assertEqual(meta["id"], "someone/midman-gpu-train")
+        self.assertEqual(re.sub(r"[^a-z0-9]+", "-", meta["title"].lower()), "midman-gpu-train", "Kaggle makes the slug from the title")
+        self.assertEqual(meta["accelerator"], "NvidiaTeslaT4")
+        self.assertEqual(values["REPO"], "https://github.com/o/r.git")
+        self.assertEqual(values["REF"], "abc")
+        self.assertEqual(values["MINUTES"], 20)
+        self.assertEqual(values["DATA_INPUTS"], [["code_mb", "30"], ["reserve", "code:synth=50"], ["seed", "7"], ["seq", "256"]])
+        self.assertEqual(values["RUN_ARGS"], "--preset mini --steps 16000 --batch 8 --seq 256 --seed 7 --max-lr 0.003 --log-every 100 --eval-every 500 --eval-batches 16 --save-every 500")
+        self.assertIn("data: code_mb=30; reserve=code:synth=50; seed=7; seq=256\n", said)
+        self.assertIn("training: %s --minutes 20\n" % values["RUN_ARGS"], said)
+
+    def test_the_further_settings_are_added_and_win(self):
+        _, values, _ = self.prepare("--data", "code_mb=30", "--data-more", " code_mb=50 ; near_dup=true;; manifest=data/manifest.txt ",
+                                    "--run-more", "--log-every 10 --clip 0.5 --warmup 0 --min-lr 1e-5 --weight-decay .05 --save-every 1 --eval-every 2 --eval-batches 3")
+        self.assertEqual(values["DATA_INPUTS"], [["code_mb", "50"], ["manifest", "data/manifest.txt"], ["near_dup", "true"], ["seed", "1"], ["seq", "256"]])
+        self.assertTrue(values["RUN_ARGS"].endswith("--save-every 500 --log-every 10 --clip 0.5 --warmup 0 --min-lr 1e-5 --weight-decay .05 --save-every 1 --eval-every 2 --eval-batches 3"), values["RUN_ARGS"])
+
+    def test_bad_settings_are_refused_before_any_gpu_time(self):
+        self.refused("--preset is `huge`", "--preset", "huge")
+        for flag in ("--steps", "--batch", "--seq"):
+            self.refused("%s is `0`, not a whole number of at least 1" % flag, flag, "0")
+            self.refused("%s is `x;rm`" % flag, flag, "x;rm")
+        self.refused("--seed is `-1`", "--seed=-1")
+        self.refused("--max-lr is `fast`, not a number", "--max-lr", "fast")
+        self.refused("--max-lr must be above zero", "--max-lr", "0.0")
+        self.refused("--minutes is `0`", "--minutes", "0")
+        self.refused("--minutes is `1.5`", "--minutes", "1.5")
+        self.refused("--minutes is 661: at most 660", "--minutes", "661")
+        self.refused("`--clip` has an odd word", "--run-more=--clip")
+        for flag in ("--shards", "--out", "--minutes", "--resume", "--seq", "--preset", "--json", ";reboot"):
+            self.refused("--run-more may not give `%s`" % flag, "--run-more", "%s 1" % flag)
+        self.refused("--log-every is `0`", "--run-more", "--log-every 0")
+        self.refused("--clip is `$(id)`, not a number", "--run-more", "--clip $(id)")
+        self.refused("give `seq` as --seq", "--data", "seq=128")
+        self.refused("give `seed` as --seed", "--data-more", "seed=2")
+        self.refused("`code_mb` is not NAME=VALUE", "--data", "code_mb")
+        self.refused("has characters it should not", "--data", "manifest=$(id)")
+        self.refused("has characters it should not", "--data", "Code_mb=1")
+        self.refused("code_mb is `lots`, not a number", "--data", "code_mb=lots")
+        self.refused("docs_mb must be above zero", "--data", "docs_mb=0")
+        self.refused("vocab is `100`, not a whole number of at least 264", "--data", "vocab=100")
+        self.refused("is not KIND:NAME=PERCENT", "--data", "reserve=code:synth")
+        for word in ("code:synth=91", "docs:synth=10", "code:synth=2.5"):
+            self.refused("a whole number up to 90, not `%s`" % word, "--data", "reserve=code:own=5 " + word)
+        self.refused("the workflow has no input `code_gb`", "--data", "code_gb=1")
+        self.refused("not one of false, true", "--data", "quality_filter=maybe")
+        self.refused("--repo has characters", "--repo", "x y")
+        self.refused("--ref has characters", "--ref", "a;b")
+        self.refused("is the GPU Kaggle gives when none is named", "--accelerator", "NvidiaTeslaP100")
+        self.refused("is not a Kaggle GPU ID", "--accelerator", "gpu")
+        self.refused("data steps cannot run", "--workflow", "/nowhere/train.yml")
+
+    def test_the_edges_that_are_allowed(self):
+        _, values, _ = self.prepare("--minutes", "660", "--seed", "0", "--data", "vocab=264", "--data", "reserve=code:synth=90 docs:own=2.5")
+        self.assertEqual(values["MINUTES"], 660)
+        with tempfile.TemporaryDirectory() as folder, redirect_stdout(io.StringIO()):
+            args = ["prepare-train", "--dir", folder, "--username", "u", "--repo", "r", "--ref", "f", "--preset", "tiny", "--steps", "1", "--batch", "1", "--seq", "1", "--minutes", "1", "--max-lr", "1"]
+            self.assertEqual(kaggle_gpu.main(args), 0)
+        for preset in ("smoke", "tiny", "mini", "small", "base", "medium", "large"):
+            with tempfile.TemporaryDirectory() as folder, redirect_stdout(io.StringIO()):
+                self.assertEqual(kaggle_gpu.main(self.arguments(folder, "--preset", preset)), 0, preset)
+        self.assertEqual(kaggle_gpu.PRESETS, ("smoke", "tiny", "mini", "small", "base", "medium", "large"))
+        for number in ("1e-5", ".05", "5.", "2E+3", "0.003"):
+            self.prepare("--max-lr", number)
+
+    def test_empty_and_odd_values_are_refused_not_crashed_on(self):
+        self.refused("--steps is ``", "--steps", "")
+        self.refused("--minutes is ``", "--minutes", "")
+        self.refused("--seed is ``", "--seed=")
+        self.refused("--max-lr is ``, not a number", "--max-lr", "")
+        self.refused("--max-lr is `1e`, not a number", "--max-lr", "1e")
+        self.refused("--max-lr is `1x`, not a number", "--max-lr", "1x")
+        self.refused("--max-lr is `-1`, not a number", "--max-lr=-1")
+        self.refused("--max-lr is `e5`, not a number", "--max-lr", "e5")
+        self.refused("--warmup is `-1`", "--run-more=--warmup -1")
+        self.refused("--clip is `1x`, not a number", "--run-more=--clip 1x")
+        self.refused("vocab is `263`", "--data", "vocab=263")
+        self.refused("vocab is ``", "--data", "vocab=")
+        self.refused("docs_mb is `0.0`", "--data", "docs_mb=0.0") if False else self.refused("docs_mb must be above zero", "--data", "docs_mb=0.0")
+        self.refused("code_mb must be above zero", "--data", "code_mb=0")
+        self.refused("the reserve word `code:synth=50x` is not KIND:NAME=PERCENT", "--data", "reserve=code:synth=50x")
+        self.refused("the reserve word `code:own=` is not KIND:NAME=PERCENT", "--data", "reserve=code:own=")
+        self.refused("the reserve word `other:own=5` is not KIND:NAME=PERCENT", "--data", "reserve=other:own=5")
+
+    def test_the_data_steps_are_all_of_the_train_workflows_steps_before_training(self):
+        workflow = kaggle_gpu.workflow_steps.load_workflow(kaggle_gpu.TRAIN_WORKFLOW)
+        ids = []
+        for step in workflow["jobs"]["train"]["steps"]:
+            if step.get("id") == "previous":
+                break
+            if "run" in step and step.get("id") not in (None, "toolchain"):
+                ids.append(step["id"])
+        self.assertEqual(ids, list(kaggle_gpu.DATA_STEPS))
+
+    def test_the_trainers_flags_are_all_accounted_for(self):
+        with open(os.path.join(ROOT, "apps", "midman-gpu", "src", "train.rs")) as f:
+            usage = next(line for line in f if line.startswith("pub const USAGE"))
+        ours = {"--preset", "--steps", "--batch", "--seq", "--seed", "--max-lr"}
+        script = {"--shards", "--out", "--eval-shards", "--eval-set", "--minutes", "--resume", "--anneal-steps", "--json"}
+        more = set(kaggle_gpu.RUN_MORE_WHOLE) | set(kaggle_gpu.RUN_MORE_NUMBER)
+        self.assertEqual(set(re.findall(r"--[a-z-]+", usage)), ours | script | more)
+
+
+class PushAndStateTests(unittest.TestCase):
+    def push(self, code, text):
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            result = kaggle_gpu.push(types.SimpleNamespace(dir="k"), run=lambda folder: (code, text))
+        self.assertIn(text, out.getvalue())
+        return result, err.getvalue()
+
+    def test_a_refused_push_fails_although_the_command_line_exits_0(self):
+        self.assertEqual(self.push(0, "Kernel version 3 successfully pushed.  Please check progress at https://x"), (0, ""))
+        for code, text in ((0, "Kernel push error: Maximum batch GPU session count of 2 reached"), (1, "401 Unauthorized"), (1, "successfully pushed")):
+            result, err = self.push(code, text)
+            self.assertEqual(result, 1, text)
+            self.assertIn("was not started", err)
+
+    def test_push_and_state_call_the_kaggle_command_line(self):
+        calls = []
+
+        def fake_run(cmd, **kwargs):
+            calls.append(cmd)
+            return types.SimpleNamespace(returncode=0, stdout='u/k has status "KernelWorkerStatus.RUNNING"\n', stderr="note\n")
+
+        real = subprocess.run
+        subprocess.run = fake_run
+        try:
+            self.assertEqual(kaggle_gpu.kaggle_push("kaggle-kernel"), (0, 'u/k has status "KernelWorkerStatus.RUNNING"\nnote\n'))
+            out = io.StringIO()
+            with redirect_stdout(out):
+                self.assertEqual(kaggle_gpu.main(["state", "--kernel", "u/k"]), 0)
+        finally:
+            subprocess.run = real
+        self.assertEqual(out.getvalue(), "RUNNING\n")
+        self.assertEqual(calls, [["kaggle", "kernels", "push", "-p", "kaggle-kernel"], ["kaggle", "kernels", "status", "u/k"]])
+
+    def test_a_state_kaggle_does_not_give_is_unknown_with_its_reason(self):
+        for code, text in ((1, "Cannot access kernel: Permission denied"), (0, "nothing to see"), (1, 'x has status "COMPLETE"')):
+            out, err = io.StringIO(), io.StringIO()
+            with redirect_stdout(out), redirect_stderr(err):
+                self.assertEqual(kaggle_gpu.state(types.SimpleNamespace(kernel="u/k"), status=lambda k, c=code, t=text: (c, t)), 0)
+            self.assertEqual(out.getvalue(), "UNKNOWN\n")
+            self.assertIn(text, err.getvalue())
+
+
+RESULT = {"schema": 1, "command": "train", "ok": True, "device": "Tesla T4", "parameters": 3443136, "steps": 9000, "total_steps": 16000,
+          "tokens": 18432000, "finished": False, "steps_taken": 9000, "seconds": 1200.0, "tokens_per_second": 15360.0}
+GOOD = {"stage": "done", "ok": True, "ref": "0123456789abcdef", "gpus": ["GPU 0: Tesla T4", "GPU 1: Tesla T4"], "data_inputs": [["code_mb", "30"], ["seq", "256"]],
+        "run_args": "--preset mini", "minutes_asked": 20, "minutes": 20, "data_exit": 0, "train_exit": 0, "files": [["train-run/tokenizer.txt", 3]], "notes": ["a note"]}
+TRAIN_TSV = "step\tloss\tgrad_norm\tlr\ttokens\tseconds\n100\t5.5\t1\t0.002\t1\t1\n9000\t2.25\t1\t0.001\t2\t2\n"
+EVAL_TSV = "step\teval_loss\ttokens\n500\t4.5\t1\n9000\t2.5\t1\n"
+
+
+class TrainSummaryTests(unittest.TestCase):
+    def summary(self, status=GOOD, result=RESULT, train=TRAIN_TSV, evals=None, weights=True, tokenizer=True, run_id="777"):
+        with tempfile.TemporaryDirectory() as out:
+            if status is not None:
+                put(os.path.join(out, "status.json"), json.dumps(status))
+            if result is not None:
+                put(os.path.join(out, "train.json"), json.dumps(result) + "\n")
+            run = os.path.join(out, "train-run", "run-out")
+            if train is not None:
+                put(os.path.join(run, "train.tsv"), train)
+            for name, text in (evals if evals is not None else {"eval.tsv": EVAL_TSV, "eval-rust-code.tsv": EVAL_TSV.replace("2.5\t", "3.5\t")}).items():
+                put(os.path.join(run, name), text)
+            if weights:
+                put(os.path.join(run, "weights.safetensors"), "w")
+            if tokenizer:
+                put(os.path.join(out, "train-run", "tokenizer.txt"), "t")
+            said = io.StringIO()
+            with redirect_stdout(said):
+                code = kaggle_gpu.main(["train-summary", "--out", out, "--run-id", run_id])
+            return code, said.getvalue()
+
+    def test_a_good_run_says_what_it_did_and_how_to_try_the_model(self):
+        code, text = self.summary()
+        self.assertEqual(code, 0, text)
+        for wanted in ("GPUs on the machine: 2 (Tesla T4, Tesla T4).", "Commit `0123456789ab`.", "- data: code_mb=30; seq=256",
+                       "- training: `--preset mini`, budget 20 of the 20 minutes asked for", "- a note",
+                       "The run **stopped on its time budget** at step 9000 of 16000 on Tesla T4: 3443136 parameters, 18432000 tokens seen; 9000 steps in 1200 s (15360 tokens/s).",
+                       "Training loss, first and last logged: 5.500 at step 100 -> 2.250 at step 9000.",
+                       "| all | 4.500 | 2.500 | 9000 |", "| rust-code | 4.500 | 3.500 | 9000 |",
+                       "the run id `777`", "- `train-run/tokenizer.txt` (3 bytes)", "Result: **right**."):
+            self.assertIn(wanted, text)
+        code, text = self.summary(result=dict(RESULT, finished=True), run_id="")
+        self.assertEqual(code, 0)
+        self.assertIn("The run **finished** at step 9000", text)
+        self.assertNotIn("run id", text)
+
+    def wrong(self, *messages, **kwargs):
+        code, text = self.summary(**kwargs)
+        self.assertEqual(code, 1, text)
+        self.assertIn("Result: **WRONG**.", text)
+        for message in messages:
+            self.assertIn(message, text)
+        return text
+
+    def test_the_held_out_table_has_the_whole_held_out_set_first_and_then_the_sets_by_name(self):
+        # "abc" sorts before "all", and as file names "eval-abc-x.tsv" comes before "eval-abc.tsv".
+        evals = {name: EVAL_TSV for name in ("eval-synth-in.tsv", "eval.tsv", "eval-rust-code.tsv", "eval-fim.tsv", "eval-abc.tsv", "eval-abc-x.tsv")}
+        _, text = self.summary(evals=evals)
+        rows = [line.split(" | ")[0][2:] for line in text.splitlines() if line.startswith("| ") and line.endswith(" | 9000 |")]
+        self.assertEqual(rows, ["all", "abc", "abc-x", "fim", "rust-code", "synth-in"])
+
+    def test_what_goes_wrong_is_said(self):
+        text = self.wrong("- the data steps did not finish", status=dict(GOOD, data_exit=1, train_exit=None), result=None, weights=False)
+        self.assertNotIn("did not end well", text)
+        self.assertNotIn("run id", text)
+        text = self.wrong("- the data steps did not finish", status=dict(GOOD, data_exit=None, train_exit=None, notes=["stopped at build"]), result=None, weights=False)
+        self.assertIn("- stopped at build", text)
+        self.wrong("- the training did not end well (exit code 3)", "- the trainer gave an error: `no usable CUDA device`",
+                   status=dict(GOOD, train_exit=3), result={"ok": False, "error": {"message": "no usable CUDA device"}})
+        self.wrong("- the trainer wrote no result", result=None)
+        self.wrong("- there is no run-out/weights.safetensors", weights=False)
+        self.wrong("- there is no tokenizer.txt", tokenizer=False)
+        self.wrong("- there is no run-out/weights.safetensors and no tokenizer.txt", weights=False, tokenizer=False)
+        self.wrong("- the training loss did not fall", train=TRAIN_TSV.replace("2.25", "5.5"))
+        self.wrong("- the training loss did not fall", train=TRAIN_TSV.replace("2.25", "6.0"))
+        code, text = self.summary(status=None)
+        self.assertEqual(code, 1)
+        self.assertIn("No status.json came back", text)
+
+    def test_logs_that_are_short_or_missing_are_left_out(self):
+        code, text = self.summary(train="step\tloss\n100\t5.5\n", evals={})
+        self.assertEqual(code, 0, text)
+        self.assertNotIn("Training loss", text)
+        self.assertNotIn("held-out set", text)
+        code, text = self.summary(evals={"eval.tsv": EVAL_TSV, "eval-rust-code.tsv": "step\teval_loss\ttokens\n"})
+        self.assertEqual(code, 0, text)
+        self.assertIn("| all | 4.500 | 2.500 | 9000 |", text)
+        self.assertNotIn("rust-code", text)
+        code, text = self.summary(train=None, evals={"eval.tsv": "step\teval_loss\ttokens\n"}, status=dict(GOOD, gpus=None, files=[]))
+        self.assertEqual(code, 0, text)
+        self.assertNotIn("held-out set", text)
+        self.assertNotIn("GPUs on", text)
+        self.assertNotIn("Files kept", text)
+
+
+class OtherRunTests(unittest.TestCase):
+    def summarize(self, status, **env):
+        with tempfile.TemporaryDirectory() as out:
+            put(os.path.join(out, "status.json"), json.dumps(status))
+            said = io.StringIO()
+            with environment(**env), redirect_stdout(said):
+                code = kaggle_gpu.main(["summarize", "--out", out])
+            return code, said.getvalue()
+
+    def test_the_files_of_another_run_of_the_kernel_are_not_reported_as_this_ones(self):
+        status = {"stage": "done", "ok": True, "run": "11.1", "probe_exit": 0, "notes": []}
+        code, text = self.summarize(status, GITHUB_RUN_ID="12", GITHUB_RUN_ATTEMPT="1")
+        self.assertEqual(code, 1)
+        self.assertIn("another run of the kernel (`11.1`, not `12.1`)", text)
+        code, text = self.summarize(status, GITHUB_RUN_ID="11", GITHUB_RUN_ATTEMPT="2")
+        self.assertIn("not `11.2`", text)
+        for env, run in (({"GITHUB_RUN_ID": "11", "GITHUB_RUN_ATTEMPT": "1"}, "11.1"), ({"GITHUB_RUN_ID": None, "GITHUB_RUN_ATTEMPT": None}, "11.1"), ({"GITHUB_RUN_ID": "12", "GITHUB_RUN_ATTEMPT": None}, "")):
+            _, text = self.summarize(dict(status, run=run), **env)
+            self.assertNotIn("another run", text)
+            self.assertIn("no probe result", text)
+
+    def test_the_probes_script_carries_the_run_that_prepared_it(self):
+        for env, run in (({"GITHUB_RUN_ID": "99", "GITHUB_RUN_ATTEMPT": "3"}, "99.3"), ({"GITHUB_RUN_ID": "99", "GITHUB_RUN_ATTEMPT": None}, "99.1"), ({"GITHUB_RUN_ID": None, "GITHUB_RUN_ATTEMPT": None}, "")):
+            with environment(**env), tempfile.TemporaryDirectory() as folder, redirect_stdout(io.StringIO()):
+                kaggle_gpu.main(["prepare", "--dir", folder, "--username", "u", "--slug", "s", "--title", "t", "--repo", "r", "--ref", "f"])
+                with open(os.path.join(folder, "script.py")) as f:
+                    script = f.read()
+            self.assertIn('\nRUN = "%s"\n' % run, script)
+        results = tempfile.TemporaryDirectory()
+        self.addCleanup(results.cleanup)
+        run_script(kaggle_gpu.kernel_script("r", "f", run="5.1"), {}, results.name)
+        self.assertEqual(read_json(os.path.join(results.name, "status.json"))["run"], "5.1")
 
 
 if __name__ == "__main__":

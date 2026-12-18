@@ -255,7 +255,7 @@ What would count (a judgement, not a measurement): about 1,000 GFLOP/s or more o
 **What it does:** The command line in-process and once as the real binary: help and version in text and in one line of JSON (the help lists `step` and its flags, and the JSON help the four commands in order); each mistake refused with exit code 2 and its message (and as a document with `--json`), the `step` ones too (a probe flag, a preset that is not one or is too big, a batch of 0, a word for a number, a learning rate of 0, a negative sequence, a stray argument, a flag with no value); the limits of `--min-ms` are inclusive; a build without `cuda` says so with exit 3 for `step` as well, after the flags have been checked, and a machine with no card exits 3 (or 0 where there is one).
 
 ## CI and Workflows
-`gpu-probe.yml` builds and runs the program on a Kaggle GPU (see `docs/ci-and-workflows.md`). The other workflows build and test the crate without the `cuda` feature; the tests that need a C++ compiler skip where there is none.
+`gpu-probe.yml` builds and runs the program on a Kaggle GPU (see `docs/ci-and-workflows.md`). `gpu-train.yml` (drop 54) starts a real training run there, with the corpus made by the Train workflow's own data steps, and brings the model back in the layout of a Train artifact (`start`, `status` and `collect`). The other workflows build and test the crate without the `cuda` feature; the tests that need a C++ compiler skip where there is none.
 
 ## What is not verified
 - **The profile has never run on a card** (its table is what the first run will show), and `Device::finish` of the CUDA device is the one line of it that cannot be tested here.
