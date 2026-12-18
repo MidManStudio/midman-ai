@@ -1,0 +1,276 @@
+# .github/workflows/gpu-train.yml
+#
+# midman-ai GPU train: a real training run on a free Kaggle GPU (two Tesla T4 cards, about 30
+# hours a week). A run takes hours and a GitHub job should not wait that long, so the work is
+# split in three, chosen with `mode`:
+#   start    builds the kernel for this commit and starts it on Kaggle, then ends. On Kaggle the
+#            kernel builds midman-gpu, makes the corpus with the steps of the Train workflow
+#            (scripts/workflow_steps.py runs them), trains with `midman-gpu train` for `minutes`
+#            minutes and keeps the result. The settings are checked first (scripts/kaggle_gpu.py
+#            prepare-train), so a typo costs no GPU time. It refuses to start while the last run
+#            is still queued or running: the kernel holds one result;
+#   status   says what state the last run is in and what is left of the weekly GPU quota;
+#   collect  when the run is done, brings its result back, writes the report to the summary and
+#            uploads the model as the artifact train-run-<run id>, the name the midman-ai CLI,
+#            Quant eval and Generate workflows read. Give them the run id of THIS run (the
+#            summary says it); `latest` looks at Train runs only.
+# The data is made on Kaggle while the GPU waits, and the quota counts that time too.
+#
+# Needs two repository secrets: KAGGLE_USERNAME, and KAGGLE_KEY (the key of a legacy
+# kaggle.json) or KAGGLE_API_TOKEN (a newer token). The Kaggle account must be phone-verified.
+# Nothing here costs money.
+#
+# Notes: docs/ci-and-workflows.md, sections "gpu-train.yml" and "kaggle_gpu.py".
+
+name: midman-ai GPU train
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'status (what is the last run doing, how much quota is left), start (a new run on Kaggle), or collect (bring a finished run back)'
+        type: choice
+        default: status
+        options:
+          - status
+          - start
+          - collect
+      preset:
+        description: 'start: model size'
+        type: choice
+        default: mini
+        options:
+          - mini
+          - tiny
+          - small
+          - base
+          - medium
+          - large
+          - smoke
+      steps:
+        description: 'start: steps the learning-rate schedule is made for (a run that is cut off by minutes does not reach its end)'
+        type: string
+        default: '16000'
+      batch:
+        description: 'start: sequences in a batch'
+        type: string
+        default: '8'
+      seq:
+        description: 'start: tokens in a sequence (the data is built with the same)'
+        type: string
+        default: '256'
+      minutes:
+        description: 'start: time budget of the training on the card, 1 to 660 (the session ends at 720 minutes and saves nothing then)'
+        type: string
+        default: '20'
+      max_lr:
+        description: 'start: learning rate at the end of warmup'
+        type: string
+        default: '2e-3'
+      seed:
+        description: 'start: seed of the weights, the sample and the order of the data'
+        type: string
+        default: '1'
+      code_mb:
+        description: 'start: megabytes of code in the sample (the Train workflow input of the same name)'
+        type: string
+        default: '30'
+      docs_mb:
+        description: 'start: megabytes of documentation in the sample'
+        type: string
+        default: '5'
+      vocab:
+        description: 'start: vocabulary size'
+        type: string
+        default: '4096'
+      reserve:
+        description: 'start: shares of the sample given first, as in Train, for example code:synth=50 code:own=5'
+        type: string
+        default: 'code:synth=50'
+      data_more:
+        description: 'start: more inputs of the Train workflow, NAME=VALUE separated by semicolons, for example near_dup=true;quality_filter=true'
+        type: string
+        default: ''
+      run_more:
+        description: 'start: more flags of the trainer, a flag and a number each: --warmup --min-lr --weight-decay --clip --save-every --eval-every --eval-batches --log-every'
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: midman-ai-gpu-train
+  cancel-in-progress: false
+
+jobs:
+  train:
+    name: Training on a Kaggle GPU
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      MODE: ${{ inputs.mode }}
+      PRESET: ${{ inputs.preset }}
+      STEPS: ${{ inputs.steps }}
+      BATCH: ${{ inputs.batch }}
+      SEQ: ${{ inputs.seq }}
+      MINUTES: ${{ inputs.minutes }}
+      MAX_LR: ${{ inputs.max_lr }}
+      SEED: ${{ inputs.seed }}
+      CODE_MB: ${{ inputs.code_mb }}
+      DOCS_MB: ${{ inputs.docs_mb }}
+      VOCAB: ${{ inputs.vocab }}
+      RESERVE: ${{ inputs.reserve }}
+      DATA_MORE: ${{ inputs.data_more }}
+      RUN_MORE: ${{ inputs.run_more }}
+      SLUG: midman-gpu-train
+    steps:
+      - uses: actions/checkout@v7
+
+      # The secrets are given to this step only, and passed on (when they are set) through the
+      # job's environment: an empty KAGGLE_KEY or KAGGLE_API_TOKEN in the environment could
+      # take the place of the one that is set.
+      - name: Check the Kaggle secrets
+        env:
+          KAGGLE_USERNAME: ${{ secrets.KAGGLE_USERNAME }}
+          KAGGLE_KEY: ${{ secrets.KAGGLE_KEY }}
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+        run: |
+          set -eu
+          if [ -z "$KAGGLE_USERNAME" ] || { [ -z "$KAGGLE_KEY" ] && [ -z "$KAGGLE_API_TOKEN" ]; }; then
+            echo "::error title=midman-ai GPU train::set the repository secrets KAGGLE_USERNAME and KAGGLE_KEY (or KAGGLE_API_TOKEN): Kaggle > Settings > API, then GitHub > Settings > Secrets and variables > Actions"
+            exit 1
+          fi
+          echo "KAGGLE_USERNAME=$KAGGLE_USERNAME" >> "$GITHUB_ENV"
+          if [ -n "$KAGGLE_KEY" ]; then echo "KAGGLE_KEY=$KAGGLE_KEY" >> "$GITHUB_ENV"; fi
+          if [ -n "$KAGGLE_API_TOKEN" ]; then echo "KAGGLE_API_TOKEN=$KAGGLE_API_TOKEN" >> "$GITHUB_ENV"; fi
+
+      - name: Install the Kaggle command line
+        run: |
+          set -eu
+          python3 -m pip install --quiet --user kaggle
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Ask Kaggle for the state of the last run and the quota
+        id: state
+        run: |
+          set -u
+          state=$(python3 scripts/kaggle_gpu.py state --kernel "$KAGGLE_USERNAME/$SLUG") || state=UNKNOWN
+          echo "state=$state" >> "$GITHUB_OUTPUT"
+          {
+            echo "### Last run of the kernel \`$SLUG\`: **$state**"
+            echo ""
+            echo "On Kaggle: Your Work > Code > midman-gpu train. A kernel that was never started is UNKNOWN."
+            echo ""
+            echo "Weekly quota:"
+            echo ""
+            echo '```'
+            kaggle quota 2>&1 || echo "the quota could not be read"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "last run: $state"
+
+      - name: Start a run
+        if: inputs.mode == 'start'
+        env:
+          STATE: ${{ steps.state.outputs.state }}
+        run: |
+          set -euo pipefail
+          case "$STATE" in
+            QUEUED|RUNNING)
+              echo "::error title=midman-ai GPU train::the last run is still $STATE. Collect it when it is done, or stop it on Kaggle, before starting another: the kernel holds one result"
+              exit 1
+              ;;
+          esac
+          python3 scripts/kaggle_gpu.py prepare-train --dir kaggle-kernel --username "$KAGGLE_USERNAME" \
+            --repo "https://github.com/${GITHUB_REPOSITORY}.git" --ref "$GITHUB_SHA" \
+            --preset "$PRESET" --steps "$STEPS" --batch "$BATCH" --seq "$SEQ" --minutes "$MINUTES" \
+            --max-lr "$MAX_LR" --seed "$SEED" \
+            --data "code_mb=$CODE_MB" --data "docs_mb=$DOCS_MB" --data "vocab=$VOCAB" --data "reserve=$RESERVE" \
+            --data-more="$DATA_MORE" --run-more="$RUN_MORE" | tee plan.txt
+          python3 scripts/kaggle_gpu.py push --dir kaggle-kernel
+          {
+            echo "### Started"
+            echo ""
+            echo '```'
+            cat plan.txt
+            echo '```'
+            echo ""
+            echo "Commit \`$GITHUB_SHA\`. It runs on Kaggle now: queue, build, data, then training for up to $MINUTES minutes."
+            echo "Run this workflow again with mode **status** to see how it is doing, and with mode **collect** when it is COMPLETE."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Collect the run
+        id: collect
+        if: inputs.mode == 'collect'
+        env:
+          STATE: ${{ steps.state.outputs.state }}
+        run: |
+          set -uo pipefail
+          case "$STATE" in
+            QUEUED|RUNNING)
+              echo "The last run is still $STATE: nothing to collect yet. Run this workflow again with mode collect later." | tee -a "$GITHUB_STEP_SUMMARY"
+              exit 0
+              ;;
+            COMPLETE|ERROR|CANCEL_ACKNOWLEDGED|CANCEL_REQUESTED)
+              ;;
+            *)
+              echo "::error title=midman-ai GPU train::Kaggle gives no state for the kernel (UNKNOWN): was a run ever started, and are the secrets right? Run this workflow with mode start first"
+              exit 1
+              ;;
+          esac
+          mkdir -p kaggle-out
+          kaggle kernels output "$KAGGLE_USERNAME/$SLUG" -p kaggle-out || echo "no output to fetch"
+          ls -la kaggle-out || true
+          status=0
+          python3 scripts/kaggle_gpu.py train-summary --out kaggle-out --run-id "$GITHUB_RUN_ID" > summary.md || status=$?
+          cat summary.md >> "$GITHUB_STEP_SUMMARY"
+          if [ -f kaggle-out/step-summary.md ]; then
+            {
+              echo ""
+              echo "<details><summary>What the data steps wrote</summary>"
+              echo ""
+              cat kaggle-out/step-summary.md
+              echo ""
+              echo "</details>"
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+          if [ -f "kaggle-out/$SLUG.log" ]; then
+            {
+              echo ""
+              echo "<details><summary>Kernel log (last 120 lines)</summary>"
+              echo ""
+              echo '```'
+              tail -n 120 "kaggle-out/$SLUG.log"
+              echo '```'
+              echo "</details>"
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+          if [ -f kaggle-out/train-run/run-out/weights.safetensors ] && [ -f kaggle-out/train-run/tokenizer.txt ]; then
+            echo "model=yes" >> "$GITHUB_OUTPUT"
+          fi
+          exit "$status"
+
+      # The same layout as the artifact of a Train run, so that the CLI, Quant eval and Generate
+      # workflows can use it by this run's id.
+      - name: Upload the model
+        if: always() && steps.collect.outputs.model == 'yes'
+        uses: actions/upload-artifact@v7
+        with:
+          name: train-run-${{ github.run_id }}
+          path: kaggle-out/train-run/
+          retention-days: 14
+          if-no-files-found: error
+
+      - name: Upload the reports
+        if: always() && steps.collect.conclusion != 'skipped'
+        uses: actions/upload-artifact@v7
+        with:
+          name: midman-ai-gpu-train-${{ github.run_id }}
+          path: |
+            kaggle-out/status.json
+            kaggle-out/train.json
+            kaggle-out/step-summary.md
+            kaggle-out/*.log
+          retention-days: 14
+          if-no-files-found: ignore
