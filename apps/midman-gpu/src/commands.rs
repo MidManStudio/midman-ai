@@ -497,11 +497,24 @@ fn train_with_cuda(
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> Result<u8, GpuError> {
-    let device = crate::cuda_device::CudaDevice::open().map_err(GpuError::environment)?;
-    let name = device.name().to_string();
-    let capability = device.capability();
-    let _ = writeln!(err, "device: {name} (compute capability {}.{})", capability.0, capability.1);
-    let summary = crate::train::run(device, &name, args, err)?;
+    let mut devices = Vec::with_capacity(args.devices);
+    for index in 0..args.devices {
+        devices.push(
+            crate::cuda_device::CudaDevice::open_index(index).map_err(GpuError::environment)?,
+        );
+    }
+    let name = device_names(&devices);
+    for (index, device) in devices.iter().enumerate() {
+        let capability = device.capability();
+        let _ = writeln!(
+            err,
+            "device {index}: {} (compute capability {}.{})",
+            device.name(),
+            capability.0,
+            capability.1
+        );
+    }
+    let summary = crate::train::run_on(devices, &name, args, err)?;
     let tokens_per_step = args.batch * args.seq;
     if args.json {
         emit(out, &report("train", true, summary.json(tokens_per_step)))?;
@@ -510,6 +523,24 @@ fn train_with_cuda(
             .map_err(|e| GpuError::environment(format!("cannot write the output: {e}")))?;
     }
     Ok(0)
+}
+
+/// The cards' names for the report: the name once if they are all the same card, with the
+/// number (`Tesla T4 x 2`), and the names one after the other otherwise.
+#[cfg(feature = "cuda")]
+fn device_names(devices: &[crate::cuda_device::CudaDevice]) -> String {
+    let names: Vec<&str> = devices.iter().map(|d| d.name()).collect();
+    names_text(&names)
+}
+
+/// See `device_names`.
+#[cfg(any(feature = "cuda", test))]
+fn names_text(names: &[&str]) -> String {
+    if names.len() > 1 && names.iter().all(|n| *n == names[0]) {
+        format!("{} x {}", names[0], names.len())
+    } else {
+        names.join(" + ")
+    }
 }
 
 #[cfg(not(feature = "cuda"))]
@@ -524,6 +555,15 @@ mod tests {
 
     fn args(list: &[&str]) -> Vec<String> {
         list.iter().map(|a| (*a).to_string()).collect()
+    }
+
+    #[test]
+    fn the_cards_are_named_once_with_their_number_when_they_are_the_same() {
+        assert_eq!(names_text(&["Tesla T4"]), "Tesla T4");
+        assert_eq!(names_text(&["Tesla T4", "Tesla T4"]), "Tesla T4 x 2");
+        assert_eq!(names_text(&["Tesla T4", "Tesla T4", "Tesla T4"]), "Tesla T4 x 3");
+        assert_eq!(names_text(&["Tesla T4", "Tesla P100"]), "Tesla T4 + Tesla P100");
+        assert_eq!(names_text(&["A", "B", "A"]), "A + B + A");
     }
 
     #[test]

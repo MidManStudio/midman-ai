@@ -4,7 +4,8 @@
 // ============================================================================
 //! The device that runs the training kernels on a card, built only with the `cuda` feature.
 //!
-//! It owns card 0, compiles `ops::SOURCE` once with NVRTC for the card's compute capability,
+//! It owns one card (card 0, or the one `open_index` is given, for a run over several cards),
+//! compiles `ops::SOURCE` once with NVRTC for the card's compute capability,
 //! and implements [`Device`] with one stream, so calls run in order. Like `gpu.rs` it opts out of
 //! the workspace's `unsafe_code = "deny"`: starting a kernel is `unsafe` in `cudarc`, because the
 //! driver trusts the arguments to match the kernel's signature. Every launch is checked first
@@ -50,7 +51,7 @@ impl CudaBuffer {
     }
 }
 
-/// Card 0 with every training kernel compiled for it.
+/// One card with every training kernel compiled for it.
 pub struct CudaDevice {
     stream: Arc<CudaStream>,
     /// Indexed by `Kernel as usize`.
@@ -64,15 +65,33 @@ fn driver(what: &str, e: DriverError) -> Error {
 }
 
 impl CudaDevice {
-    /// Opens card 0 and compiles the training kernels for it. A driver that is not there can
-    /// make the loading panic, which is caught and said in words.
+    /// Opens card 0 and compiles the training kernels for it (see [`CudaDevice::open_index`]).
     ///
     /// # Errors
     ///
     /// A message saying why there is no usable card, or that NVRTC refused the kernels.
     pub fn open() -> std::result::Result<CudaDevice, String> {
-        let opened = std::panic::catch_unwind(|| {
-            let ctx = CudaContext::new(0).map_err(|e| format!("no usable CUDA device: {e}"))?;
+        CudaDevice::open_index(0)
+    }
+
+    /// Opens card `index` and compiles the training kernels for it. A driver that is not there
+    /// can make the loading panic, which is caught and said in words. An index at or above the
+    /// number of cards is refused saying how many there are.
+    ///
+    /// # Errors
+    ///
+    /// A message saying why there is no usable card, or that NVRTC refused the kernels.
+    pub fn open_index(index: usize) -> std::result::Result<CudaDevice, String> {
+        let opened = std::panic::catch_unwind(move || {
+            let count =
+                CudaContext::device_count().map_err(|e| format!("no usable CUDA device: {e}"))?;
+            if index >= count.max(0) as usize {
+                return Err(format!(
+                    "no CUDA device {index}: the machine has {count} (they are numbered from 0)"
+                ));
+            }
+            let ctx = CudaContext::new(index)
+                .map_err(|e| format!("no usable CUDA device {index}: {e}"))?;
             let name = ctx.name().map_err(|e| format!("cannot read the device name: {e}"))?;
             let capability = ctx
                 .compute_capability()

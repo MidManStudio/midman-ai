@@ -629,6 +629,23 @@ impl<D: Device> Trainer<D> {
                 "the GPU step: the learning rate {lr} is not allowed"
             )));
         }
+        let loss = self.forward_backward(inputs, targets)?;
+        let grad_norm = self.clip()?;
+        self.take_step(lr, grad_norm)?;
+        Ok(Report { loss, grad_norm })
+    }
+
+    /// The first half of a step: the loss on a batch and the gradient of every parameter, left on
+    /// the device, not clipped. Nothing else changes: not a weight, not a moment, not the step
+    /// count. `step` is this, the clipping and the update; a run over several devices does this
+    /// on each, averages the gradients on the host (see `parallel.rs`) and then calls
+    /// [`Trainer::apply_gradients`] on each.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the batch has the wrong size or a token the model does not have, the
+    /// loss is not finite, or the device fails.
+    pub fn forward_backward(&mut self, inputs: &[usize], targets: &[usize]) -> Result<f32> {
         self.load_batch(inputs, targets)?;
         self.forward()?;
         let loss = self.cross_entropy()?;
@@ -639,7 +656,78 @@ impl<D: Device> Trainer<D> {
             )));
         }
         self.backward()?;
-        let grad_norm = self.clip()?;
+        Ok(loss)
+    }
+
+    /// The second half of a step with the gradients given: they replace the device's gradients,
+    /// `sumsq` (the sum of their squares, taken by the caller in `f64`) gives the norm that the
+    /// clipping reads, and AdamW updates every weight. Two trainers given the same gradients and
+    /// the same sum take the same step to the last bit, which is what keeps the copies of a model
+    /// on several devices equal. Returns the norm of the gradient before clipping. If it is not
+    /// a number nothing has been changed and an error says so.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the learning rate is not allowed, the gradients are not one array of
+    /// the right length for each parameter, `sumsq` is below 0, the norm is not finite, or the
+    /// device fails.
+    pub fn apply_gradients(&mut self, grads: &[Vec<f32>], sumsq: f64, lr: f32) -> Result<f32> {
+        if !(lr.is_finite() && lr >= 0.0) {
+            return Err(Error::invalid(format!(
+                "the GPU step: the learning rate {lr} is not allowed"
+            )));
+        }
+        if grads.len() != self.params.len() {
+            return Err(Error::invalid(format!(
+                "the GPU step: the model has {} parameters, {} gradients were given",
+                self.params.len(),
+                grads.len()
+            )));
+        }
+        for (p, g) in self.params.iter().zip(grads) {
+            if g.len() != p.len() {
+                return Err(Error::invalid(format!(
+                    "the GPU step: the gradient of {} has {} numbers, the weight {}",
+                    p.name,
+                    g.len(),
+                    p.len()
+                )));
+            }
+        }
+        if sumsq < 0.0 {
+            return Err(Error::invalid(format!(
+                "the GPU step: the sum of squares {sumsq} is below 0"
+            )));
+        }
+        let Trainer { dev, params, scratch, .. } = self;
+        for (p, g) in params.iter_mut().zip(grads) {
+            dev.upload_f32(&mut p.g, g)?;
+        }
+        dev.upload_f64(&mut scratch.acc, &[sumsq])?;
+        let grad_norm = self.clip_factor()?;
+        self.take_step(lr, grad_norm)?;
+        Ok(grad_norm)
+    }
+
+    /// Every gradient from the last backward pass, copied back to the host into `out`, one array
+    /// for each parameter in the model's order. `out` is made the right shape, and what it had
+    /// room for is kept, so a run that does this every step does not allocate every step.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the device fails.
+    pub fn download_gradients(&mut self, out: &mut Vec<Vec<f32>>) -> Result<()> {
+        out.resize_with(self.params.len(), Vec::new);
+        for (p, data) in self.params.iter().zip(out.iter_mut()) {
+            data.resize(p.len(), 0.0);
+            self.dev.download_f32(&p.g, data)?;
+        }
+        Ok(())
+    }
+
+    /// The end of a step: the norm is checked, AdamW runs on the clipped gradients and the step
+    /// is counted. Nothing is changed unless the norm is a number.
+    fn take_step(&mut self, lr: f32, grad_norm: f32) -> Result<()> {
         if !grad_norm.is_finite() {
             return Err(Error::invalid(format!(
                 "the gradient norm at step {} is {grad_norm}, not a number",
@@ -648,7 +736,7 @@ impl<D: Device> Trainer<D> {
         }
         self.update(lr)?;
         self.step += 1;
-        Ok(Report { loss, grad_norm })
+        Ok(())
     }
 
     /// Every weight, copied back to the host, in the model's order.
@@ -1100,7 +1188,7 @@ impl<D: Device> Trainer<D> {
     /// The norm of the whole gradient and the factor that clips it, on the device; the norm is
     /// copied to the host. The factor stays where AdamW reads it.
     fn clip(&mut self) -> Result<f32> {
-        let Trainer { dev, params, scratch, hyper, .. } = self;
+        let Trainer { dev, params, scratch, .. } = self;
         dev.upload_f64(&mut scratch.acc, &[0.0])?;
         for p in params.iter() {
             dev.launch(
@@ -1109,6 +1197,13 @@ impl<D: Device> Trainer<D> {
                 &[Arg::Buffer(&p.g), Arg::I64(p.len() as i64), Arg::Buffer(&scratch.acc)],
             )?;
         }
+        self.clip_factor()
+    }
+
+    /// The clipping factor from the sum of squares on the device, left where AdamW reads it; the
+    /// norm is copied to the host.
+    fn clip_factor(&mut self) -> Result<f32> {
+        let Trainer { dev, scratch, hyper, .. } = self;
         dev.launch(
             Kernel::ClipFactor,
             ops::single(),

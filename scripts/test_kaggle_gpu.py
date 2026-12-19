@@ -767,7 +767,7 @@ MADE = {
 
 
 class TrainScriptTests(unittest.TestCase):
-    def run_train(self, results=None, takes=None, made=MADE, raise_on=None, minutes=20):
+    def run_train(self, results=None, takes=None, made=MADE, raise_on=None, minutes=20, gpus=2, run=RUN):
         """Runs the training kernel's script with the commands faked: `results` maps a word of a
         command to its exit code, `takes` to the seconds it takes; `made` is what is in the
         repository afterwards. Returns (commands, status, out, work)."""
@@ -777,7 +777,7 @@ class TrainScriptTests(unittest.TestCase):
         os.makedirs(out)
         for name, text in made.items():
             put(os.path.join(work, "repo", name), text)
-        script = kaggle_gpu.train_kernel_script("https://x/r.git", "abc123", DATA, RUN, minutes)
+        script = kaggle_gpu.train_kernel_script("https://x/r.git", "abc123", DATA, run, minutes)
         now = [5000.0]
         commands = []
 
@@ -787,7 +787,7 @@ class TrainScriptTests(unittest.TestCase):
             if raise_on and raise_on in cmd:
                 raise OSError("no such thing")
             if cmd == "nvidia-smi -L":
-                return types.SimpleNamespace(returncode=0, stdout="GPU 0: Tesla T4 (UUID: a)\nGPU 1: Tesla T4 (UUID: b)\n")
+                return types.SimpleNamespace(returncode=0, stdout="".join("GPU %d: Tesla T4 (UUID: u%d)\n" % (i, i) for i in range(gpus)))
             return types.SimpleNamespace(returncode=next((c for word, c in (results or {}).items() if word in cmd), 0), stdout="")
 
         real_run, real_time = subprocess.run, time.time
@@ -850,6 +850,21 @@ class TrainScriptTests(unittest.TestCase):
         _, status, out, _ = self.run_train(results={"midman-gpu train": 1})
         self.assertEqual((status["ok"], status["data_exit"], status["train_exit"]), (False, 0, 1))
         self.assertTrue(os.path.isfile(os.path.join(out, "train-run", "run-out", "train.tsv")))
+
+    def test_a_run_for_more_cards_than_the_machine_has_stops_before_the_build(self):
+        two = RUN + " --devices 2"
+        for gpus, wanted in ((1, "the run needs 2 cards and this machine has 1"), (0, "the run needs 2 cards and this machine has 0")):
+            commands, status, out, _ = self.run_train(gpus=gpus, run=two, made={})
+            self.assertFalse(any(w in c for c in commands for w in ("sh.rustup.rs", "git clone", "cargo build", "workflow_steps.py", "midman-gpu train")), commands)
+            self.assertEqual((status["ok"], status["data_exit"], status["train_exit"]), (False, None, None))
+            self.assertEqual(status["notes"][-2:], [wanted, "stopped at gpus"])
+        # Two cards are enough for two, and one card for a run of one (stated or not); the last flag counts.
+        for gpus, run in ((2, two), (3, two), (1, RUN), (1, RUN + " --devices 1"), (0, RUN + " --devices 1"), (2, RUN + " --devices 4 --devices 2"), (0, RUN)):
+            commands, status, _, _ = self.run_train(gpus=gpus, run=run)
+            self.assertTrue(any("midman-gpu train" in c for c in commands), (gpus, run))
+            self.assertTrue(status["ok"])
+        commands, status, _, _ = self.run_train(gpus=2, run=RUN + " --devices 2 --devices 4")
+        self.assertEqual(status["notes"][-2:], ["the run needs 4 cards and this machine has 2", "stopped at gpus"])
 
     def test_data_steps_that_take_too_long_are_stopped_and_it_is_said(self):
         commands, status, _, _ = self.run_train(results={"workflow_steps.py": 124})
@@ -1003,6 +1018,30 @@ class PrepareTrainTests(unittest.TestCase):
         for number in ("1e-5", ".05", "5.", "2E+3", "0.003"):
             self.prepare("--max-lr", number)
 
+    def test_the_number_of_cards_is_a_flag_of_the_run_and_must_divide_the_batch(self):
+        _, values, _ = self.prepare("--batch", "8", "--run-more=--devices 2")
+        self.assertTrue(values["RUN_ARGS"].endswith("--save-every 500 --devices 2"), values["RUN_ARGS"])
+        for n in ("1", "2", "4", "8"):
+            self.prepare("--batch", "8", "--run-more=--devices " + n)
+        # No flag is one card: any batch will do.
+        _, values, _ = self.prepare("--batch", "7")
+        self.assertNotIn("--devices", values["RUN_ARGS"])
+        self.refused("--batch 8 does not divide among --devices 3", "--batch", "8", "--run-more=--devices 3")
+        self.refused("--batch 8 does not divide among --devices 5", "--batch", "8", "--run-more=--devices 5")
+        self.refused("--devices is 16: at most 8", "--batch", "32", "--run-more=--devices 16")
+        self.refused("--devices is 9: at most 8", "--batch", "9", "--run-more=--devices 9")
+        self.refused("--devices is `0`", "--run-more=--devices 0")
+        self.refused("--devices is `-1`", "--run-more=--devices -1")
+        # The last one counts, as the trainer's does.
+        _, values, _ = self.prepare("--batch", "8", "--run-more=--devices 3 --devices 2")
+        self.assertTrue(values["RUN_ARGS"].endswith("--devices 3 --devices 2"))
+        self.refused("--batch 8 does not divide among --devices 3", "--batch", "8", "--run-more=--devices 2 --devices 3")
+
+    def test_the_most_cards_is_what_the_trainer_allows(self):
+        with open(os.path.join(ROOT, "apps", "midman-gpu", "src", "parallel.rs")) as f:
+            found = re.search(r"pub const MAX_DEVICES: usize = ([0-9]+);", f.read())
+        self.assertEqual(int(found.group(1)), kaggle_gpu.MAX_DEVICES)
+
     def test_empty_and_odd_values_are_refused_not_crashed_on(self):
         self.refused("--steps is ``", "--steps", "")
         self.refused("--minutes is ``", "--minutes", "")
@@ -1123,6 +1162,11 @@ class TrainSummaryTests(unittest.TestCase):
                        "| all | 4.500 | 2.500 | 9000 |", "| rust-code | 4.500 | 3.500 | 9000 |",
                        "the run id `777`", "- `train-run/tokenizer.txt` (3 bytes)", "Result: **right**."):
             self.assertIn(wanted, text)
+        code, text = self.summary(status=dict(GOOD, notes=["nvrtc candidates: ['/usr/local/cuda/lib64/libnvrtc.so']", "a note", "nvrtc candidates are not a note of its own"]))
+        self.assertEqual(code, 0, text)
+        self.assertIn("- a note\n", text)
+        self.assertNotIn("nvrtc candidates:", text)
+        self.assertIn("- nvrtc candidates are not a note of its own", text)
         code, text = self.summary(result=dict(RESULT, finished=True), run_id="")
         self.assertEqual(code, 0)
         self.assertIn("The run **finished** at step 9000", text)

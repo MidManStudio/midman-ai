@@ -21,6 +21,9 @@
 //! own operations and gradients. `device` is the trait a training step runs on, with its
 //! kernel calls checked against the kernels' own declarations, and `step` is the whole step
 //! (forward pass, loss, backward pass, clipping, AdamW) written once over it.
+//!
+//! `parallel` spreads a step over several devices: each has a copy of the model and a share of
+//! every batch, and the host averages their gradients between the backward pass and AdamW.
 
 pub mod check;
 pub mod commands;
@@ -32,6 +35,7 @@ pub mod device;
 pub mod gpu;
 pub mod kernels;
 pub mod ops;
+pub mod parallel;
 pub mod probe;
 pub mod profile;
 pub mod step;

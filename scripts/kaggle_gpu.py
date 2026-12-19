@@ -90,7 +90,9 @@ DATA_MINUTES = 180
 # How often the trainer logs, evaluates and saves, unless --run-more says otherwise.
 RUN_DEFAULTS = "--log-every 100 --eval-every 500 --eval-batches 16 --save-every 500"
 # The flags of `midman-gpu train` that --run-more may give: a whole number, or any number.
-RUN_MORE_WHOLE = ("--warmup", "--save-every", "--eval-every", "--eval-batches", "--log-every")
+RUN_MORE_WHOLE = ("--warmup", "--save-every", "--eval-every", "--eval-batches", "--log-every", "--devices")
+# The most cards a run is spread over (`MAX_DEVICES` of `parallel.rs`; a test keeps the two equal).
+MAX_DEVICES = 8
 RUN_MORE_NUMBER = ("--min-lr", "--weight-decay", "--clip")
 PRESETS = ("smoke", "tiny", "mini", "small", "base", "medium", "large")
 
@@ -343,10 +345,15 @@ try:
         ("yaml", "python3 -c 'import yaml' || python3 -m pip install --quiet pyyaml"),
     ]
     failed = None
+    asked = [int(n) for n in re.findall(r"--devices ([0-9]+)", RUN_ARGS)]
+    if asked and asked[-1] > len(status["gpus"]) and asked[-1] > 1:
+        status["notes"].append("the run needs %%d cards and this machine has %%d" %% (asked[-1], len(status["gpus"])))
+        failed = "gpus"
     for stage, cmd in steps:
+        if failed is not None:
+            break
         if sh(cmd, stage) != 0:
             failed = stage
-            break
     if failed is None:
         inputs = " ".join("--input " + shlex.quote(name + "=" + value) for name, value in DATA_INPUTS)
         status["data_exit"] = sh(in_repo + "timeout %(data_minutes)dm python3 scripts/workflow_steps.py --workflow .github/workflows/train.yml --steps %(data_steps)s " + inputs + ' --step-output "toolchain.version=$(rustc --version)" --run-id kaggle --run-number 1 --workdir .', "data")
@@ -425,6 +432,11 @@ def train_run_args(preset, steps, batch, seq, seed, max_lr, more=""):
             number(flag, value)
         else:
             raise Refused("--run-more may not give `%s` (it may give %s)" % (flag, ", ".join(sorted(RUN_MORE_WHOLE + RUN_MORE_NUMBER))))
+    devices = int(dict(zip(words[::2], words[1::2])).get("--devices", "1"))
+    if devices > MAX_DEVICES:
+        raise Refused("--devices is %d: at most %d" % (devices, MAX_DEVICES))
+    if int(batch) % devices:
+        raise Refused("--batch %s does not divide among --devices %d: each card takes a whole number of sequences" % (batch, devices))
     fixed = "--preset %s --steps %s --batch %s --seq %s --seed %s --max-lr %s" % (preset, steps, batch, seq, seed, max_lr)
     return " ".join([fixed, RUN_DEFAULTS] + words)
 
@@ -526,7 +538,8 @@ def summarize_run(args):
     lines.append("Commit `%s`. Stage reached: `%s`; data steps exit code: `%s`; training exit code: `%s`." % (str(status.get("ref"))[:12], status.get("stage"), status.get("data_exit"), status.get("train_exit")))
     lines.append("- data: %s" % "; ".join("%s=%s" % tuple(p) for p in status.get("data_inputs") or []))
     lines.append("- training: `%s`, budget %s of the %s minutes asked for" % (status.get("run_args"), status.get("minutes"), status.get("minutes_asked")))
-    lines += ["- " + str(note) for note in status.get("notes", [])]
+    # The list of CUDA compiler libraries the kernel looked through is in status.json, and too long here.
+    lines += ["- " + str(note) for note in status.get("notes", []) if not str(note).startswith("nvrtc candidates:")]
     if status.get("data_exit") != 0:
         problems.append("the data steps did not finish (the kernel's log says which)")
     elif status.get("train_exit") != 0:

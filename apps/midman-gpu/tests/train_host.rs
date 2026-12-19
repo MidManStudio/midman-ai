@@ -22,7 +22,7 @@ use midman_data::{Sequences, TokenShard};
 use midman_foundation::Rng;
 use midman_gpu::device::{Arg, Device, Kernel};
 use midman_gpu::ops::Launch;
-use midman_gpu::train::{run_model, Summary, TrainArgs};
+use midman_gpu::train::{run_model, run_model_on, Summary, TrainArgs};
 use midman_model::MidManModel;
 use midman_model_config::{ModelConfig, Preset};
 use midman_training::Trainer;
@@ -105,6 +105,15 @@ fn run(device: HostDevice, a: &TrainArgs) -> Result<(Summary, String), String> {
     let out = run_model(device, "the host", a, &|_| config(), &mut log);
     let log = String::from_utf8(log).unwrap();
     out.map(|s| (s, log)).map_err(|e| e.message)
+}
+
+/// A run over `n` host devices (or `None` where there is no C++ compiler).
+fn run_over(n: usize, a: &TrainArgs) -> Option<Result<(Summary, String), String>> {
+    let devices: Option<Vec<HostDevice>> = (0..n).map(|_| HostDevice::start()).collect();
+    let mut log = Vec::new();
+    let out = run_model_on(devices?, "the hosts", a, &|_| config(), &mut log);
+    let log = String::from_utf8(log).unwrap();
+    Some(out.map(|s| (s, log)).map_err(|e| e.message))
 }
 
 /// A stop on the time budget after the first step: the budget is shorter than a step.
@@ -811,5 +820,111 @@ fn a_run_that_goes_on_into_a_second_pass_over_the_data_saves_where_it_is() {
     assert_eq!(state.metadata().get("epoch").map(String::as_str), Some("1"));
     assert_eq!(state.metadata().get("position").map(String::as_str), Some("1"));
     assert_eq!(state.metadata(), cpu.state_file().unwrap().metadata());
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// The arguments of a run of a batch of four sequences over `devices` devices.
+fn args_over(root: &Path, steps: u64, devices: usize) -> TrainArgs {
+    let mut a = args(root, steps);
+    a.batch = 4;
+    a.devices = devices;
+    a
+}
+
+#[test]
+fn a_run_over_two_devices_follows_the_cpu_trainer_as_a_run_over_one_does() {
+    let root = dir("two-follow");
+    data(&root);
+    let a = args_over(&root, 4, 2);
+    let Some(done) = run_over(2, &a) else { return };
+    let (summary, log) = done.unwrap();
+    assert!(summary.finished && summary.steps == 4 && summary.devices == 2, "{summary:?}");
+    assert_eq!(summary.tokens, 4 * (4 * SEQ) as u64);
+    assert!(log.contains("device the hosts"), "{log}");
+    let held = sequences_of(&root.join("held"));
+    let mut cpu = cpu_trainer(&a, &root);
+    for line in &train_log(&a.out) {
+        let report = cpu.step().unwrap();
+        let at = format!("step {}", report.step);
+        near(&format!("{at} loss"), line[1], f64::from(report.loss), 2e-3);
+        near(&format!("{at} gradient norm"), line[2], f64::from(report.grad_norm), 5e-3);
+        near(&format!("{at} learning rate"), line[3], f64::from(report.lr), 1e-6);
+        near(&format!("{at} tokens"), line[4], cpu.tokens_seen() as f64, 0.0);
+        if is_even(report.step) {
+            let want = cpu.evaluate(&held, 3).unwrap();
+            let row = &eval_log(&a.out, "eval.tsv")[(report.step / 2 - 1) as usize];
+            near(&format!("{at} held-out loss"), row[1], f64::from(want.loss), 2e-3);
+            near(&format!("{at} held-out tokens"), row[2], want.tokens as f64, 0.0);
+        }
+    }
+    let cpu_weights = a.out.join("cpu-weights.safetensors");
+    cpu.export_weights(&cpu_weights).unwrap();
+    same_tensors(
+        "final weights",
+        &TensorFile::load(a.out.join("weights.safetensors")).unwrap(),
+        &TensorFile::load(&cpu_weights).unwrap(),
+        5e-3,
+    );
+    let json =
+        midman_tools::json::to_json(&midman_tools::json::Value::Object(summary.json(4 * SEQ)));
+    assert!(json.contains("\"devices\":2"), "{json}");
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_run_moves_between_one_device_and_two_through_its_state_file() {
+    let root = dir("two-moves");
+    data(&root);
+    let whole_args = args_over(&root, 4, 1);
+    let mut whole = cpu_trainer(&whole_args, &root);
+    while !whole.done() {
+        whole.step().unwrap();
+    }
+    let whole_file = whole.state_file().unwrap();
+    for (from, to) in [(2usize, 1usize), (1, 2)] {
+        let out = root.join(format!("from-{from}-to-{to}"));
+        let mut first = args_over(&root, 4, from);
+        first.out = out.clone();
+        stop_after_one_step(&mut first);
+        let Some(done) = run_over(from, &first) else { return };
+        let (stopped, _) = done.unwrap();
+        assert!(!stopped.finished && stopped.steps == 1 && stopped.devices == from);
+        let mut second = args_over(&root, 4, to);
+        second.out = out.clone();
+        second.resume = true;
+        let (rest, log) = run_over(to, &second).unwrap().unwrap();
+        assert!(
+            rest.finished && rest.steps == 4 && rest.steps_taken == 3 && rest.devices == to,
+            "{rest:?}"
+        );
+        assert!(log.contains("resumed at step 1"), "{log}");
+        same_tensors(
+            &format!("{from} devices then {to}"),
+            &TensorFile::load(out.join("state.safetensors")).unwrap(),
+            &whole_file,
+            5e-3,
+        );
+    }
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_run_for_some_devices_given_another_number_is_refused_before_anything_is_written() {
+    let root = dir("two-count");
+    data(&root);
+    let a = args_over(&root, 2, 2);
+    // One device given for a run of two, and two for a run of one.
+    let Some(one) = run_over(1, &a) else { return };
+    assert_eq!(one.unwrap_err(), "the run is for 2 devices and 1 were given");
+    let b = args_over(&root, 2, 1);
+    let Some(two) = run_over(2, &b) else { return };
+    assert_eq!(two.unwrap_err(), "the run is for 1 devices and 2 were given");
+    assert!(!a.out.exists(), "a refused run wrote into its output directory");
+    // A batch that does not divide among the devices, given to the library directly.
+    let mut odd = args_over(&root, 2, 2);
+    odd.batch = 3;
+    let Some(three) = run_over(2, &odd) else { return };
+    let e = three.unwrap_err();
+    assert!(e.contains("a batch of 3 sequences does not divide among 2 devices"), "{e}");
     let _ = fs::remove_dir_all(&root);
 }

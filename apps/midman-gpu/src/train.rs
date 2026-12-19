@@ -17,7 +17,8 @@
 
 use crate::commands::GpuError;
 use crate::device::Device;
-use crate::step::{Hyper, SavedMoments, SavedRun, Trainer, Weights};
+use crate::parallel::{divides, Replicas, MAX_DEVICES};
+use crate::step::{Hyper, SavedMoments, SavedRun, Weights};
 use midman_checkpoint::{TensorFile, CHECKPOINT_VERSION, FORMAT_KEY, FORMAT_NAME, VERSION_KEY};
 use midman_data::{Batcher, Sequences, TokenShard};
 use midman_foundation::Rng;
@@ -52,7 +53,7 @@ const V_PREFIX: &str = "adamw.v/";
 const NAMES_SHOWN: usize = 5;
 
 /// The usage line of the command.
-pub const USAGE: &str = "usage: midman-gpu train --shards DIR --out DIR --preset NAME --steps N --batch N --seq N [--eval-shards DIR] [--eval-set NAME=DIR]... [--minutes M] [--resume [--anneal-steps N]] [--seed N] [--max-lr X] [--min-lr X] [--warmup N] [--weight-decay X] [--clip X] [--save-every N] [--eval-every N] [--eval-batches N] [--log-every N] [--json]";
+pub const USAGE: &str = "usage: midman-gpu train --shards DIR --out DIR --preset NAME --steps N --batch N --seq N [--eval-shards DIR] [--eval-set NAME=DIR]... [--minutes M] [--resume [--anneal-steps N]] [--devices N] [--seed N] [--max-lr X] [--min-lr X] [--warmup N] [--weight-decay X] [--clip X] [--save-every N] [--eval-every N] [--eval-batches N] [--log-every N] [--json]";
 
 /// What a training run was asked to do. The flags of the CPU trainer's `train` example, less its
 /// two CPU settings (`--threads`, `--fast-math`), plus `--json`.
@@ -78,6 +79,9 @@ pub struct TrainArgs {
     pub resume: bool,
     /// With `resume`: finish the run with a decay over this many steps.
     pub anneal_steps: Option<u64>,
+    /// The devices the run is spread over: each has a copy of the model and takes `batch /
+    /// devices` of every batch, and their gradients are averaged on the host.
+    pub devices: usize,
     /// Seed of the weights and of the order of the data.
     pub seed: u64,
     /// Learning rate at the end of warmup.
@@ -125,6 +129,7 @@ impl TrainArgs {
             minutes: None,
             resume: false,
             anneal_steps: None,
+            devices: 1,
             seed: 0,
             max_lr: None,
             min_lr: None,
@@ -214,6 +219,13 @@ pub fn parse_args(args: &[String]) -> Result<TrainArgs, GpuError> {
                 }
                 found.anneal_steps = Some(n);
             }
+            "--devices" => {
+                let n: usize = value.parse().map_err(|_| bad("a number"))?;
+                if n == 0 || n > MAX_DEVICES {
+                    return Err(usage(format!("--devices must be from 1 to {MAX_DEVICES}")));
+                }
+                found.devices = n;
+            }
             "--seed" => found.seed = value.parse().map_err(|_| bad("a number"))?,
             "--max-lr" => found.max_lr = Some(value.parse().map_err(|_| bad("a number"))?),
             "--min-lr" => found.min_lr = Some(value.parse().map_err(|_| bad("a number"))?),
@@ -256,6 +268,12 @@ pub fn parse_args(args: &[String]) -> Result<TrainArgs, GpuError> {
         return Err(usage(
             "--anneal-steps needs --resume: it finishes a run that has been started",
         ));
+    }
+    if !divides(found.batch, found.devices) {
+        return Err(usage(format!(
+            "--batch {} does not divide among --devices {}: each device takes a whole number of sequences",
+            found.batch, found.devices
+        )));
     }
     if found.save_every == 0 || found.log_every == 0 || found.eval_every == 0 {
         return Err(usage("--save-every, --eval-every and --log-every must be above zero"));
@@ -383,7 +401,7 @@ struct Outcome {
 
 /// A model on a device with the CPU run's bookkeeping around it.
 struct Run<D: Device> {
-    trainer: Trainer<D>,
+    trainer: Replicas<D>,
     schedule: WarmupCosine,
     anneal: Option<LinearAnneal>,
     batcher: Batcher,
@@ -394,10 +412,13 @@ struct Run<D: Device> {
     shapes: Vec<(String, Vec<usize>)>,
 }
 
-impl<D: Device> Run<D> {
+impl<D: Device + Send> Run<D>
+where
+    D::Buffer: Send,
+{
     /// Starts a run at step 0: the weights the seed gives, as on the CPU.
     fn new(
-        device: D,
+        devices: Vec<D>,
         model_config: &ModelConfig,
         config: TrainConfig,
         data: Sequences,
@@ -430,9 +451,15 @@ impl<D: Device> Run<D> {
             weight_decay: config.weight_decay,
             clip_norm: config.clip_norm,
         };
-        let trainer =
-            Trainer::new(device, model_config, hyper, config.batch_size, config.seq_len, &weights)
-                .map_err(failed)?;
+        let trainer = Replicas::new(
+            devices,
+            model_config,
+            hyper,
+            config.batch_size,
+            config.seq_len,
+            &weights,
+        )
+        .map_err(failed)?;
         let batcher = Batcher::new(data, config.batch_size, config.seed).map_err(failed)?;
         Ok(Run { trainer, schedule, anneal: None, batcher, config, sequences, vocab, shapes })
     }
@@ -667,6 +694,8 @@ impl<D: Device> Run<D> {
 pub struct Summary {
     /// The device's name.
     pub device: String,
+    /// The number of devices the run was spread over.
+    pub devices: usize,
     /// Numbers in the model's weights.
     pub parameters: usize,
     /// Steps taken in all, earlier runs included.
@@ -709,6 +738,7 @@ impl Summary {
             .collect();
         let mut fields = vec![
             ("device".to_string(), text(&self.device)),
+            ("devices".to_string(), Value::Int(self.devices as i64)),
             ("parameters".to_string(), Value::Int(self.parameters as i64)),
             ("steps".to_string(), Value::Int(self.steps as i64)),
             ("total_steps".to_string(), Value::Int(self.total_steps as i64)),
@@ -754,13 +784,16 @@ impl Summary {
 
 /// Evaluates every set at `step`, writes a line for each to `log` and to its file, and returns
 /// the losses.
-fn evaluate_sets<D: Device>(
+fn evaluate_sets<D: Device + Send>(
     run: &mut Run<D>,
     sets: &[EvalSet],
     batches: usize,
     last: bool,
     log: &mut dyn Write,
-) -> Result<Vec<(String, f32, u64)>, GpuError> {
+) -> Result<Vec<(String, f32, u64)>, GpuError>
+where
+    D::Buffer: Send,
+{
     let step = run.step_count();
     let mut found = Vec::new();
     for set in sets {
@@ -783,21 +816,54 @@ fn evaluate_sets<D: Device>(
 }
 
 /// Runs the command on `device` with the model `model_for` makes for the shards' vocabulary.
-///
-/// Progress goes to `log`; the files the run keeps are those of the CPU trainer (see the module
-/// documentation).
+/// This is [`run_model_on`] for a run on one device.
 ///
 /// # Errors
 ///
-/// Returns an error if the data cannot be read or does not fit the model, the saved state cannot
-/// be resumed, a step or an evaluation fails, or a file cannot be written.
-pub fn run_model<D: Device>(
+/// See [`run_model_on`].
+pub fn run_model<D: Device + Send>(
     device: D,
     device_name: &str,
     args: &TrainArgs,
     model_for: &dyn Fn(usize) -> ModelConfig,
     log: &mut dyn Write,
-) -> Result<Summary, GpuError> {
+) -> Result<Summary, GpuError>
+where
+    D::Buffer: Send,
+{
+    run_model_on(vec![device], device_name, args, model_for, log)
+}
+
+/// Runs the command on `devices` (as many as `args.devices`) with the model `model_for` makes
+/// for the shards' vocabulary. Each device has a copy of the model and takes `batch / devices`
+/// of every batch (see `parallel.rs`); `device_name` is what the report calls them.
+///
+/// Progress goes to `log`; the files the run keeps are those of the CPU trainer (see the module
+/// documentation), and the same whatever the number of devices, so a run can be continued on
+/// another number.
+///
+/// # Errors
+///
+/// Returns an error if the number of devices is not `args.devices`, the data cannot be read or
+/// does not fit the model, the saved state cannot be resumed, a step or an evaluation fails, or
+/// a file cannot be written.
+pub fn run_model_on<D: Device + Send>(
+    devices: Vec<D>,
+    device_name: &str,
+    args: &TrainArgs,
+    model_for: &dyn Fn(usize) -> ModelConfig,
+    log: &mut dyn Write,
+) -> Result<Summary, GpuError>
+where
+    D::Buffer: Send,
+{
+    if devices.len() != args.devices {
+        return Err(failed(format!(
+            "the run is for {} devices and {} were given",
+            args.devices,
+            devices.len()
+        )));
+    }
     fs::create_dir_all(&args.out).map_err(|e| failed(format!("{}: {e}", args.out.display())))?;
     let train = load_sequences(&args.shards, args.seq)?;
     let vocab =
@@ -832,7 +898,7 @@ pub fn run_model<D: Device>(
     );
 
     let model_config = model_for(vocab);
-    let mut run = Run::new(device, &model_config, args.config(), train)?;
+    let mut run = Run::new(devices, &model_config, args.config(), train)?;
     let parameters: usize = run.shapes.iter().map(|(_, s)| s.iter().product::<usize>()).sum();
     let _ = writeln!(log, "train: preset {}, {parameters} parameters", args.preset.name());
 
@@ -949,6 +1015,7 @@ pub fn run_model<D: Device>(
     .map_err(|e| failed(format!("summary.txt: {e}")))?;
     Ok(Summary {
         device: device_name.to_string(),
+        devices: args.devices,
         parameters,
         steps: run.step_count(),
         total_steps: run.end_step(),
@@ -965,14 +1032,34 @@ pub fn run_model<D: Device>(
 ///
 /// # Errors
 ///
-/// See [`run_model`].
-pub fn run<D: Device>(
+/// See [`run_model_on`].
+pub fn run<D: Device + Send>(
     device: D,
     device_name: &str,
     args: &TrainArgs,
     log: &mut dyn Write,
-) -> Result<Summary, GpuError> {
+) -> Result<Summary, GpuError>
+where
+    D::Buffer: Send,
+{
     run_model(device, device_name, args, &|vocab| args.preset.config(vocab), log)
+}
+
+/// Runs the command on `devices` with the preset of `args`.
+///
+/// # Errors
+///
+/// See [`run_model_on`].
+pub fn run_on<D: Device + Send>(
+    devices: Vec<D>,
+    device_name: &str,
+    args: &TrainArgs,
+    log: &mut dyn Write,
+) -> Result<Summary, GpuError>
+where
+    D::Buffer: Send,
+{
+    run_model_on(devices, device_name, args, &|vocab| args.preset.config(vocab), log)
 }
 
 #[cfg(test)]
@@ -989,6 +1076,21 @@ mod tests {
     ];
 
     #[test]
+    fn every_number_of_devices_up_to_the_most_is_allowed_when_the_batch_divides() {
+        for n in 1..=MAX_DEVICES {
+            let (batch, devices) = ((n * 3).to_string(), n.to_string());
+            let mut flags = words(&REQUIRED);
+            flags.extend(words(&["--batch", &batch, "--devices", &devices]));
+            let a = parse_args(&flags).unwrap();
+            assert_eq!((a.batch, a.devices), (n * 3, n));
+        }
+        // The last flag counts, here and in the check of the batch.
+        let mut flags = words(&REQUIRED);
+        flags.extend(words(&["--devices", "3", "--devices", "2"]));
+        assert_eq!(parse_args(&flags).unwrap().devices, 2);
+    }
+
+    #[test]
     fn the_required_flags_give_the_cpu_trainers_defaults() {
         let a = parse_args(&words(&REQUIRED)).unwrap();
         assert_eq!(a, TrainArgs::new("d", "o", Preset::Tiny, 9, 4, 16));
@@ -996,6 +1098,7 @@ mod tests {
             (a.seed, a.save_every, a.eval_every, a.eval_batches, a.log_every),
             (0, 500, 500, 16, 10)
         );
+        assert_eq!(a.devices, 1);
         assert!(!a.resume && !a.json && a.minutes.is_none() && a.eval_shards.is_none());
     }
 
@@ -1010,6 +1113,8 @@ mod tests {
             "--resume",
             "--anneal-steps",
             "7",
+            "--devices",
+            "2",
             "--seed",
             "3",
             "--max-lr",
@@ -1039,6 +1144,7 @@ mod tests {
         let a = parse_args(&words(&list)).unwrap();
         assert_eq!(a.eval_shards, Some(PathBuf::from("e")));
         assert_eq!((a.minutes, a.resume, a.anneal_steps, a.seed), (Some(2.5), true, Some(7), 3));
+        assert_eq!(a.devices, 2);
         assert_eq!((a.max_lr, a.min_lr, a.warmup), (Some(0.5), Some(0.25), Some(2)));
         assert_eq!((a.weight_decay, a.clip), (Some(0.125), Some(2.0)));
         assert_eq!((a.save_every, a.eval_every, a.eval_batches, a.log_every), (11, 12, 13, 14));
@@ -1083,6 +1189,10 @@ mod tests {
             (vec!["--anneal-steps", "2"], "--anneal-steps needs --resume"),
             (vec!["--resume", "--anneal-steps", "0"], "--anneal-steps must be above zero"),
             (vec!["--eval-every", "0"], "must be above zero"),
+            (vec!["--devices", "0"], "--devices must be from 1 to 8"),
+            (vec!["--devices", "9"], "--devices must be from 1 to 8"),
+            (vec!["--devices", "x"], "`x` is not a number for --devices"),
+            (vec!["--devices", "3"], "--batch 4 does not divide among --devices 3"),
             (vec!["--eval-set", "a_b=x"], "`a_b` is not a name"),
             (vec!["--eval-set", "=x"], "`` is not a name"),
             (vec!["--eval-set", "ab9-=x", "--eval-set", "ab9-=y"], "given twice"),
@@ -1102,9 +1212,15 @@ mod tests {
             assert!(e.message.contains(&format!("{missing} is required")), "{}", e.message);
         }
         // The names the usage line gives are the flags that are read.
-        for flag in
-            ["--eval-shards", "--eval-set", "--minutes", "--resume", "--anneal-steps", "--json"]
-        {
+        for flag in [
+            "--eval-shards",
+            "--eval-set",
+            "--minutes",
+            "--resume",
+            "--anneal-steps",
+            "--devices",
+            "--json",
+        ] {
             assert!(USAGE.contains(flag), "{flag}");
         }
     }
@@ -1185,6 +1301,7 @@ mod tests {
     fn summary() -> Summary {
         Summary {
             device: "Card".to_string(),
+            devices: 2,
             parameters: 1234,
             steps: 40,
             total_steps: 100,
@@ -1222,6 +1339,7 @@ mod tests {
         let get = |name: &str| fields.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone());
         assert_eq!(get("device"), Some(Value::String("Card".to_string())));
         for (name, want) in [
+            ("devices", 2),
             ("parameters", 1234),
             ("steps", 40),
             ("total_steps", 100),
