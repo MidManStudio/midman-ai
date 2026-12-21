@@ -14,7 +14,7 @@ use crate::judge::{Judge, Judgement};
 #[cfg(test)]
 use crate::scan::close_of;
 use crate::scan::Scanner;
-use crate::tasks::{Task, TASKS};
+use crate::tasks::Task;
 use midman_runtime::{Finish, LoadedModel, Request};
 use midman_tools::json::Value;
 
@@ -149,7 +149,8 @@ pub fn judge_body(
     judge.judge(&task.source(body), task.test)
 }
 
-/// Runs the whole measurement. `progress` is called with each sample as it is done.
+/// Runs the whole measurement over `tasks`. `progress` is called with each sample as it is
+/// done.
 ///
 /// # Errors
 ///
@@ -158,10 +159,11 @@ pub fn evaluate(
     model: &LoadedModel,
     judge: &Judge,
     settings: &Settings,
+    tasks: &[Task],
     progress: &mut dyn FnMut(&Sample),
 ) -> Result<Vec<Sample>, String> {
     let mut samples = Vec::new();
-    for (number, task) in TASKS.iter().enumerate() {
+    for (number, task) in tasks.iter().enumerate() {
         for index in 0..settings.samples {
             let seed = seed_of(settings.seed, number, index);
             let request = Request {
@@ -210,7 +212,7 @@ pub struct Rates {
 }
 
 impl Rates {
-    fn add(&mut self, sample: &Sample) {
+    pub(crate) fn add(&mut self, sample: &Sample) {
         self.n += 1;
         self.closed += usize::from(sample.closed);
         self.parsed += usize::from(sample.judgement.parsed);
@@ -298,7 +300,7 @@ pub fn summarize(samples: &[Sample], tests_run: bool) -> Summary {
     }
 }
 
-fn percent(part: usize, whole: usize) -> f64 {
+pub(crate) fn percent(part: usize, whole: usize) -> f64 {
     if whole == 0 {
         0.0
     } else {
@@ -456,7 +458,7 @@ fn int(n: usize) -> Value {
     Value::Int(i64::try_from(n).unwrap_or(i64::MAX))
 }
 
-fn rates_json(r: &Rates) -> Vec<(String, Value)> {
+pub(crate) fn rates_json(r: &Rates) -> Vec<(String, Value)> {
     vec![
         ("samples".to_string(), int(r.n)),
         ("closed".to_string(), int(r.closed)),

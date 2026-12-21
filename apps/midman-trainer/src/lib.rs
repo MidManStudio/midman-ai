@@ -18,6 +18,7 @@ mod error;
 pub mod eval;
 pub mod families;
 pub mod judge;
+pub mod requests;
 pub mod scan;
 pub mod synth;
 pub mod tasks;

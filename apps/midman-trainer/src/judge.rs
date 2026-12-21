@@ -14,7 +14,7 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::time::Duration;
 
-use crate::tasks::TASKS;
+use crate::tasks::{Task, TASKS};
 
 /// The longest first error kept for a report.
 const FIRST_ERROR_LIMIT: usize = 160;
@@ -292,8 +292,19 @@ pub struct Check {
 ///
 /// Returns an error if the sandbox cannot run `rustc`.
 pub fn self_check(judge: &Judge) -> Result<Vec<Check>, String> {
+    self_check_tasks(judge, &TASKS)
+}
+
+/// [`self_check`] for the tasks of another suite: the reference of every one of `tasks`, then
+/// the checks of the judge itself, which use the first task (so the first task must be a
+/// function of two parameters named `a` and `b`, like `add`).
+///
+/// # Errors
+///
+/// Returns an error if the sandbox cannot run `rustc`, or if `tasks` is empty.
+pub fn self_check_tasks(judge: &Judge, tasks: &[Task]) -> Result<Vec<Check>, String> {
     let mut checks = Vec::new();
-    for task in &TASKS {
+    for task in tasks {
         let found = judge.judge(&task.source(task.reference), task.test)?;
         let ok = found.parsed && found.compiled && found.passed.unwrap_or(true);
         checks.push(Check {
@@ -305,7 +316,7 @@ pub fn self_check(judge: &Judge) -> Result<Vec<Check>, String> {
             ),
         });
     }
-    let task = &TASKS[0];
+    let task = tasks.first().ok_or("there are no tasks to check")?;
     let syntax = judge.judge(&task.source("a + + ;\n}\n"), task.test)?;
     checks.push(Check {
         name: "a syntax error does not parse".to_string(),
@@ -513,6 +524,32 @@ mod tests {
                 assert!(check.ok, "{}: {}", check.name, check.detail);
             }
         }
+    }
+
+    #[test]
+    fn the_self_check_of_a_list_of_tasks_checks_each_of_them_and_an_empty_list_is_an_error() {
+        let Some(judge) = judge(Backend::Plain) else {
+            eprintln!("no rustc here: skipped");
+            return;
+        };
+        // `square` first: the checks of the judge use the first task, whose parameter is `x`,
+        // so the `a` of the text with a type error is not found (E0425, not E0277).
+        let two = [TASKS[3], TASKS[0]];
+        let checks = self_check_tasks(&judge, &two).unwrap();
+        let names: Vec<&str> = checks.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "reference of square",
+                "reference of add",
+                "a syntax error does not parse",
+                "a type error parses and does not compile"
+            ]
+        );
+        assert!(checks.iter().all(|c| c.ok), "{checks:?}");
+        assert!(checks[3].detail.contains("E0425"), "{:?}", checks[3]);
+        let err = self_check_tasks(&judge, &[]).unwrap_err();
+        assert!(err.contains("no tasks"), "{err}");
     }
 
     #[test]

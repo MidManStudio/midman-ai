@@ -9,7 +9,8 @@ use crate::error::TrainerError;
 use crate::eval::{
     evaluate, render_markdown, render_text, render_tsv, summarize, to_value, Sample, Settings,
 };
-use crate::judge::{self_check, Judge};
+use crate::judge::{self_check_tasks, Judge};
+use crate::requests::{by_style, render_styles_markdown, render_styles_text, styles_value, Suite};
 use crate::synth::{generate, write_docs, Config, Doc};
 use crate::verify::{select, verify};
 use midman_runtime::LoadedModel;
@@ -160,6 +161,8 @@ fn help(json: bool, out: &mut dyn Write) -> Result<(), TrainerError> {
         "  --tsv FILE            write every sample, with its body, as a tab-separated table\n",
     );
     page.push_str("  --markdown FILE       write the summary as Markdown\n");
+    page.push_str("  --suite NAME          tasks (default: 12 functions, one phrasing each) or requests (24 functions, each asked\n");
+    page.push_str("                        four ways: plain, doc, ask, example; the report adds a table for each phrasing)\n");
     page.push_str("  --no-end              never let the model end the text: it writes until the function closes or the limit,\n");
     page.push_str("                        to tell a model that cannot write a function from one that stops too early\n");
     page.push_str("  --self-check          do not use a model: check the checking (reference bodies must pass, bad ones fail)\n");
@@ -268,10 +271,11 @@ fn compile_rate(
         return Err(TrainerError::usage(format!("--timeout is {timeout}, not from 1 to 600")));
     }
     let backend = flags.backend.unwrap_or(Backend::Bubblewrap);
+    let suite = flags.suite.unwrap_or(Suite::Tasks);
     if flags.self_check {
         let judge = Judge::new(flags.rustc.as_deref(), backend, timeout)
             .map_err(TrainerError::environment)?;
-        return self_check_command(&judge, json, out);
+        return self_check_command(&judge, suite, json, out);
     }
     // The files are read before the sandbox is made, so a wrong path is reported first.
     let model = load_model(flags)?;
@@ -297,8 +301,8 @@ fn compile_rate(
             );
         }
     };
-    let samples =
-        evaluate(&model, &judge, &settings, &mut progress).map_err(TrainerError::failed)?;
+    let samples = evaluate(&model, &judge, &settings, suite.tasks(), &mut progress)
+        .map_err(TrainerError::failed)?;
     let summary = summarize(&samples, judge.runs_tests());
     if let Some(path) = &flags.tsv {
         std::fs::write(path, render_tsv(&samples)).map_err(|e| {
@@ -306,7 +310,11 @@ fn compile_rate(
         })?;
     }
     if let Some(path) = &flags.markdown {
-        std::fs::write(path, render_markdown(&summary, &settings)).map_err(|e| {
+        let mut page = render_markdown(&summary, &settings);
+        if suite == Suite::Requests {
+            page.push_str(&render_styles_markdown(&by_style(&samples)));
+        }
+        std::fs::write(path, page).map_err(|e| {
             TrainerError::environment(format!("cannot write {}: {e}", path.display()))
         })?;
     }
@@ -322,6 +330,7 @@ fn compile_rate(
                 ]),
             ),
             ("backend".to_string(), text(backend_name(judge.backend()))),
+            ("suite".to_string(), text(suite.name())),
             (
                 "settings".to_string(),
                 Value::Object(vec![
@@ -341,6 +350,9 @@ fn compile_rate(
         if let Value::Object(members) = to_value(&summary, &samples) {
             fields.extend(members);
         }
+        if suite == Suite::Requests {
+            fields.push(("styles".to_string(), styles_value(&by_style(&samples))));
+        }
         return emit(out, &report("compile-rate", true, fields)).map(|()| 0);
     }
     let header = format!(
@@ -351,12 +363,20 @@ fn compile_rate(
     );
     out.write_all(header.as_bytes()).map_err(write_error)?;
     out.write_all(render_text(&summary, &settings).as_bytes()).map_err(write_error)?;
+    if suite == Suite::Requests {
+        out.write_all(render_styles_text(&by_style(&samples)).as_bytes()).map_err(write_error)?;
+    }
     Ok(0)
 }
 
 /// Runs the self-check; the exit code is 1 if a check failed (the report is written first).
-fn self_check_command(judge: &Judge, json: bool, out: &mut dyn Write) -> Result<u8, TrainerError> {
-    let checks = self_check(judge).map_err(TrainerError::environment)?;
+fn self_check_command(
+    judge: &Judge,
+    suite: Suite,
+    json: bool,
+    out: &mut dyn Write,
+) -> Result<u8, TrainerError> {
+    let checks = self_check_tasks(judge, suite.tasks()).map_err(TrainerError::environment)?;
     let failed = checks.iter().filter(|c| !c.ok).count();
     if json {
         let list = Value::Array(
@@ -373,6 +393,7 @@ fn self_check_command(judge: &Judge, json: bool, out: &mut dyn Write) -> Result<
         );
         let fields = vec![
             ("backend".to_string(), text(backend_name(judge.backend()))),
+            ("suite".to_string(), text(suite.name())),
             ("tests_run".to_string(), Value::Bool(judge.runs_tests())),
             ("checks".to_string(), list),
             ("failed".to_string(), int(failed)),

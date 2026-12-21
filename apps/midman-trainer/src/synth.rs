@@ -14,7 +14,7 @@
 //! templates, and `verify.rs` compiles and runs it to show that it is correct.
 
 use crate::families::{Family, FAMILIES, GROUP_WEIGHTS};
-use crate::tasks::TASKS;
+use crate::requests::guarded;
 use midman_foundation::Rng;
 use std::collections::HashMap;
 use std::path::Path;
@@ -304,8 +304,7 @@ fn param_names(params: &str) -> Vec<String> {
 fn reference_forms() -> &'static Vec<String> {
     static FORMS: OnceLock<Vec<String>> = OnceLock::new();
     FORMS.get_or_init(|| {
-        TASKS
-            .iter()
+        guarded()
             .map(|task| {
                 let open = task.prompt.find('(').unwrap_or(0);
                 let close = task.prompt.find(')').unwrap_or(open);
@@ -616,6 +615,16 @@ mod tests {
         // The same names in the other order is another function.
         assert!(!is_task_copy(&func("x: u64, y: u64", "y + x")));
         assert!(!is_task_copy(&func("x: u64", "x + x")));
+    }
+
+    #[test]
+    fn the_bodies_of_the_request_suite_are_task_copies_too() {
+        // `triple` is `x * 3`, `is_positive` is `n > 0`, `repeat_text` is `text.repeat(times)`.
+        assert!(is_task_copy(&func("value: i32", "value * 3")));
+        assert!(is_task_copy(&func("m: i32", "m > 0")));
+        assert!(is_task_copy(&func("s: &str, k: usize", "s.repeat(k)")));
+        assert!(!is_task_copy(&func("value: i32", "value * 4")));
+        assert!(!is_task_copy(&func("s: &str, k: usize", "s.repeat(k + 1)")));
     }
 
     #[test]

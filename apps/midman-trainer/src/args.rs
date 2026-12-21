@@ -6,6 +6,7 @@
 //! `--name=value`. There are no positional arguments.
 
 use crate::error::TrainerError;
+use crate::requests::Suite;
 use midman_model_config::Preset;
 use midman_sandbox::Backend;
 use std::path::PathBuf;
@@ -61,6 +62,7 @@ impl Command {
                 "markdown",
                 "self-check",
                 "no-end",
+                "suite",
             ],
             Command::Synth => &[
                 "out",
@@ -95,6 +97,7 @@ pub struct Flags {
     pub markdown: Option<PathBuf>,
     pub self_check: bool,
     pub no_end: bool,
+    pub suite: Option<Suite>,
     pub out: Option<PathBuf>,
     pub mb: Option<f64>,
     pub held_mb: Option<f64>,
@@ -234,6 +237,11 @@ pub fn parse(args: &[String]) -> Result<Parsed, TrainerError> {
                     }
                 });
             }
+            "suite" => {
+                flags.suite = Some(Suite::from_name(&value).ok_or_else(|| {
+                    TrainerError::usage(format!("`{value}` is not a suite (tasks or requests)"))
+                })?);
+            }
             "rustc" => flags.rustc = Some(value),
             "tsv" => flags.tsv = Some(PathBuf::from(value)),
             "markdown" => flags.markdown = Some(PathBuf::from(value)),
@@ -347,6 +355,18 @@ mod tests {
     }
 
     #[test]
+    fn the_suite_flag_names_a_suite_and_is_none_when_not_given() {
+        assert_eq!(parse_words(&["compile-rate"]).unwrap().flags.suite, None);
+        let requests = parse_words(&["compile-rate", "--suite", "requests"]).unwrap();
+        assert_eq!(requests.flags.suite, Some(Suite::Requests));
+        let tasks = parse_words(&["compile-rate", "--suite=tasks", "--self-check"]).unwrap();
+        assert_eq!(tasks.flags.suite, Some(Suite::Tasks));
+        assert!(tasks.flags.self_check);
+        assert!(Command::CompileRate.allowed().contains(&"suite"));
+        assert!(!Command::Synth.allowed().contains(&"suite"));
+    }
+
+    #[test]
     fn help_and_version_win_over_the_command() {
         assert_eq!(parse_words(&["compile-rate", "--help"]).unwrap().command, Command::Help);
         assert_eq!(parse_words(&["-h"]).unwrap().command, Command::Help);
@@ -371,6 +391,9 @@ mod tests {
             (vec!["compile-rate", "--preset", "giant"], "not a preset"),
             (vec!["compile-rate", "--backend", "docker"], "not a backend"),
             (vec!["compile-rate", "--self-check=yes"], "takes no value"),
+            (vec!["compile-rate", "--suite", "all"], "`all` is not a suite (tasks or requests)"),
+            (vec!["compile-rate", "--suite"], "needs a value"),
+            (vec!["synth", "--suite", "tasks"], "does not take --suite"),
         ] {
             let err = parse_words(&words).unwrap_err();
             assert_eq!(err.kind, crate::error::Kind::Usage, "{words:?}");
