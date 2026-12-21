@@ -18,6 +18,10 @@
 #      one sample for each task). The checking is checked first (`--self-check`:
 #      reference bodies must pass, bad ones must fail), because a rate of zero means nothing if
 #      the judge is broken;
+#   4b. the request suite (`compile-rate --suite requests`, unless `request_samples` is 0): 24
+#      functions (the 12 above and 12 more), each asked four ways (plain, doc, ask, example),
+#      with the same checking, and the same greedy; the table of phrasings in its report says
+#      what the model does with the English;
 #   5. writes the summary (the model, the speed, the texts, the HTTP answers, the tables) and
 #      uploads the raw outputs.
 #
@@ -76,6 +80,10 @@ on:
         description: 'Bodies written for each of the 12 functions for that measurement (4 makes 48 in all; more makes the rates less noisy)'
         type: string
         default: '4'
+      request_samples:
+        description: 'Bodies written for each of the 96 prompts of the request suite (24 functions asked four ways: plain, doc, ask, example; 4 makes 384 in all; 0 leaves the suite out; needs compile_rate)'
+        type: string
+        default: '4'
 
 permissions:
   contents: read
@@ -102,6 +110,7 @@ jobs:
       EVAL_BATCHES: ${{ inputs.eval_batches }}
       COMPILE_RATE: ${{ inputs.compile_rate }}
       COMPILE_SAMPLES: ${{ inputs.compile_samples }}
+      REQUEST_SAMPLES: ${{ inputs.request_samples }}
 
     steps:
       - name: Checkout
@@ -128,6 +137,7 @@ jobs:
           whole seq "$SEQ"
           whole eval_batches "$EVAL_BATCHES"
           whole compile_samples "$COMPILE_SAMPLES"
+          whole request_samples "$REQUEST_SAMPLES"
           if [ "$SEQ" -lt 2 ] || [ "$SEQ" -gt 8192 ]; then
             echo "::error title=midman-ai CLI::seq is $SEQ, not from 2 to 8192"
             exit 1
@@ -138,6 +148,10 @@ jobs:
           fi
           if [ "$COMPILE_SAMPLES" -lt 1 ] || [ "$COMPILE_SAMPLES" -gt 999 ]; then
             echo "::error title=midman-ai CLI::compile_samples is $COMPILE_SAMPLES, not from 1 to 999"
+            exit 1
+          fi
+          if [ "$REQUEST_SAMPLES" -gt 999 ]; then
+            echo "::error title=midman-ai CLI::request_samples is $REQUEST_SAMPLES, not from 0 to 999"
             exit 1
           fi
           if [ "$MAX_NEW" -lt 1 ] || [ "$MAX_NEW" -gt 512 ]; then
@@ -398,6 +412,28 @@ jobs:
             --json > out/compile-rate-greedy-no-end.json 2> out/compile-rate-greedy-no-end.err
           tail -n 3 out/compile-rate-greedy-no-end.err
           jq -r '"greedy, no end: closed \(.closed) of \(.samples), parsed \(.parsed), compiled \(.compiled), passed \(.passed)"' out/compile-rate-greedy-no-end.json
+          # The request suite: 24 functions (the 12 above and 12 more), each asked four ways.
+          # The plain prompts of the first 12 are the prompts above, so those rows compare with
+          # the runs above; the table of phrasings is what says what the model does with the
+          # English. Its checking is checked first as well (a reference body for each of the 96
+          # prompts must pass, bad ones must fail).
+          if [ "$REQUEST_SAMPLES" -gt 0 ]; then
+            "$trainer" compile-rate --suite requests --self-check | tee out/requests-self-check.txt
+            "$trainer" compile-rate --suite requests --weights "$WEIGHTS" --tokenizer "$TOKENIZER" \
+              --samples "$REQUEST_SAMPLES" --seed "$SEED" \
+              --tsv out/requests.tsv --markdown out/requests.md \
+              --json > out/requests.json 2> out/requests.err
+            tail -n 3 out/requests.err
+            jq -r '"requests: closed \(.closed) of \(.samples), parsed \(.parsed), compiled \(.compiled), passed \(.passed)"' out/requests.json
+            jq -r '.styles[] | "  \(.style): compiled \(.compiled) of \(.samples), passed \(.passed)"' out/requests.json
+            "$trainer" compile-rate --suite requests --weights "$WEIGHTS" --tokenizer "$TOKENIZER" \
+              --samples 1 --seed "$SEED" --temperature 0 \
+              --tsv out/requests-greedy.tsv --markdown out/requests-greedy.md \
+              --json > out/requests-greedy.json 2> out/requests-greedy.err
+            tail -n 3 out/requests-greedy.err
+            jq -r '"requests, greedy: closed \(.closed) of \(.samples), parsed \(.parsed), compiled \(.compiled), passed \(.passed)"' out/requests-greedy.json
+            jq -r '.styles[] | "  \(.style): compiled \(.compiled) of \(.samples), passed \(.passed)"' out/requests-greedy.json
+          fi
 
       - name: Run the server
         if: ${{ inputs.serve }}
@@ -516,6 +552,28 @@ jobs:
               cat out/compile-rate-self-check.txt
               echo '```'
               echo
+            fi
+            if [ -f out/requests.md ]; then
+              echo "Request suite: 24 functions, each asked four ways, $REQUEST_SAMPLES times each. **plain**: \`// Returns the sum of a and b.\`; **doc**: the same words as a \`///\` doc comment; **ask**: \`// Write a function that returns the sum of a and b.\`; **example**: the comment and a line \`// For example, add(2, 3) returns 5.\`. The first 12 functions are the ones above and their plain prompts are the same, so those rows compare with the runs above. The table of phrasings is what says what the model does with the English (it is first here and again at the end of the report):"
+              echo
+              echo "Self-check: $(tail -n 1 out/requests-self-check.txt)"
+              echo
+              phrasing() {
+                echo "| phrasing | samples | compiled | passed |"
+                echo "|---|---|---|---|"
+                jq -r '.styles[] | "| \(.style) | \(.samples) | \(.compiled) (\(.compiled_rate * 1000 | round / 10)%) | \(.passed) (\(.passed_rate * 1000 | round / 10)%) |"' "$1"
+                echo
+              }
+              phrasing out/requests.json
+              cat out/requests.md
+              echo
+              if [ -f out/requests-greedy.md ]; then
+                echo "The request suite greedy (temperature 0, one sample for each prompt):"
+                echo
+                phrasing out/requests-greedy.json
+                cat out/requests-greedy.md
+                echo
+              fi
             fi
             if [ -f out/http-codes.txt ]; then
               echo "Server: health, info, page, generate, stream, bad request answered \`$(cat out/http-codes.txt)\` (want 200 200 200 200 200 400)."
