@@ -175,6 +175,8 @@ fn help(json: bool, out: &mut dyn Write) -> Result<(), TrainerError> {
     page.push_str("  --held-mb X           about this many megabytes in each of the two held-out sets (default 1)\n");
     page.push_str("  --seed N              the seed (default 1); the same seed and sizes give the same corpus\n");
     page.push_str("  --verify-percent N    compile and run this share of the files (default 5; 100 checks them all)\n");
+    page.push_str("  --request-percent N   write this share of the functions as a request (Write a function that ...) or with an example\n");
+    page.push_str("                        line (For example, add(2, 3) returns 5.), half and half (default 40; 0 is the corpus without them)\n");
     page.push_str("  --max-failure-percent X   exit 1 if more than this share of the checked files fail (default 1)\n");
     page.push_str("  --rustc FILE          the rustc to use (default: the one on the path)\n");
     page.push_str("  --timeout SECONDS     for each compile or test run (default 300)\n\n");
@@ -425,6 +427,10 @@ fn self_check_command(
 /// says otherwise.
 const SYNTH_TIMEOUT: u64 = 300;
 
+/// The share of the functions of the corpus written as a request or with an example when
+/// `--request-percent` is not given (see `synth::Config::request_percent`).
+const DEFAULT_REQUEST_PERCENT: u32 = 40;
+
 fn in_range(name: &str, value: f64, lo: f64, hi: f64) -> Result<(), TrainerError> {
     if value.is_finite() && (lo..=hi).contains(&value) {
         Ok(())
@@ -461,6 +467,12 @@ fn synth(
             "--verify-percent is {percent}, not from 0 to 100"
         )));
     }
+    let request_percent = flags.request_percent.unwrap_or(DEFAULT_REQUEST_PERCENT);
+    if request_percent > 100 {
+        return Err(TrainerError::usage(format!(
+            "--request-percent is {request_percent}, not from 0 to 100"
+        )));
+    }
     let max_failure = flags.max_failure_percent.unwrap_or(1.0);
     in_range("max-failure-percent", max_failure, 0.0, 100.0)?;
     let timeout = flags.timeout.unwrap_or(SYNTH_TIMEOUT);
@@ -476,6 +488,7 @@ fn synth(
         train_bytes: (mb * megabyte) as usize,
         held_in_bytes: (held_mb * megabyte) as usize,
         held_out_bytes: (held_mb * megabyte) as usize,
+        request_percent: request_percent as usize,
     };
     let corpus = generate(&config);
     if !json {
@@ -573,6 +586,9 @@ fn synth(
             ("functions".to_string(), int(corpus.functions)),
             ("repeated".to_string(), int(corpus.repeated)),
             ("task_copies".to_string(), int(corpus.task_copies)),
+            ("request_percent".to_string(), int(request_percent as usize)),
+            ("asked".to_string(), int(corpus.asked)),
+            ("examples".to_string(), int(corpus.examples)),
             (
                 "verified".to_string(),
                 Value::Object(vec![
@@ -600,6 +616,10 @@ fn synth(
         page.push_str(&format!(
             "functions: {} made, {} written again after the retries ran out, {} left out as copies of a compile-rate task\n",
             corpus.functions, corpus.repeated, corpus.task_copies
+        ));
+        page.push_str(&format!(
+            "phrasing: {} comments written as a request and {} with an example line (--request-percent {request_percent})\n",
+            corpus.asked, corpus.examples
         ));
         let per_set: Vec<String> =
             sets.iter().map(|s| format!("{} {}/{}", s.name, s.failed, s.checked)).collect();

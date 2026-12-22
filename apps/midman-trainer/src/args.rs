@@ -70,6 +70,7 @@ impl Command {
                 "held-mb",
                 "seed",
                 "verify-percent",
+                "request-percent",
                 "max-failure-percent",
                 "rustc",
                 "timeout",
@@ -102,6 +103,7 @@ pub struct Flags {
     pub mb: Option<f64>,
     pub held_mb: Option<f64>,
     pub verify_percent: Option<u32>,
+    pub request_percent: Option<u32>,
     pub max_failure_percent: Option<f64>,
 }
 
@@ -249,6 +251,7 @@ pub fn parse(args: &[String]) -> Result<Parsed, TrainerError> {
             "mb" => flags.mb = Some(number(name, &value)?),
             "held-mb" => flags.held_mb = Some(number(name, &value)?),
             "verify-percent" => flags.verify_percent = Some(number(name, &value)?),
+            "request-percent" => flags.request_percent = Some(number(name, &value)?),
             "max-failure-percent" => flags.max_failure_percent = Some(number(name, &value)?),
             _ => unreachable!("every allowed flag is handled"),
         }

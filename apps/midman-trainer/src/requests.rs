@@ -325,16 +325,28 @@ fn lower_first(text: &str) -> String {
     }
 }
 
+/// The comment of the `ask` phrasing: `Write a function that` and the core with its first
+/// letter in lower case. The in-house corpus (`synth.rs`) writes requests with this function, so
+/// that what the model is trained on and what it is asked are the same words.
+pub(crate) fn ask_comment(core: &str) -> String {
+    format!("Write a function that {}", lower_first(core))
+}
+
+/// The comment line of the `example` phrasing; shared with the corpus like [`ask_comment`].
+pub(crate) fn example_comment(call: &str, result: &str) -> String {
+    format!("For example, {call} returns {result}.")
+}
+
 /// What the model is given to write `function` when asked in `style`.
 fn prompt(function: &Function, style: Style) -> String {
     let (core, signature) = (function.core, function.signature);
     match style {
         Style::Plain => format!("// {core}\n{signature}"),
         Style::Doc => format!("/// {core}\n{signature}"),
-        Style::Ask => format!("// Write a function that {}\n{signature}", lower_first(core)),
+        Style::Ask => format!("// {}\n{signature}", ask_comment(core)),
         Style::Example => format!(
-            "// {core}\n// For example, {} returns {}.\n{signature}",
-            function.call, function.result
+            "// {core}\n// {}\n{signature}",
+            example_comment(function.call, function.result)
         ),
     }
 }
@@ -515,6 +527,20 @@ mod tests {
             assert_eq!(task.reference, TASKS[0].reference);
             assert_eq!(task.test, TASKS[0].test);
         }
+    }
+
+    #[test]
+    fn the_request_and_the_example_are_worded_as_the_corpus_words_them() {
+        assert_eq!(
+            ask_comment("Returns the sum of a and b."),
+            "Write a function that returns the sum of a and b."
+        );
+        assert_eq!(ask_comment("Counts None."), "Write a function that counts None.");
+        assert_eq!(example_comment("add(2, 3)", "5"), "For example, add(2, 3) returns 5.");
+        assert_eq!(
+            example_comment("f(\"a\")", "Some(1)"),
+            "For example, f(\"a\") returns Some(1)."
+        );
     }
 
     #[test]

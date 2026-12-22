@@ -61,11 +61,12 @@ fn files_of(list: &Path) -> Vec<String> {
 #[test]
 fn the_flags_are_checked_and_each_mistake_is_named() {
     let d = dir("usage");
-    let cases: [(Vec<&str>, &str); 8] = [
+    let cases: [(Vec<&str>, &str); 9] = [
         (vec!["--mb", "0"], "--mb is 0, not from 0.01 to 2000"),
         (vec!["--mb", "5000"], "--mb is 5000"),
         (vec!["--held-mb", "0"], "--held-mb is 0, not from 0.01 to 200"),
         (vec!["--verify-percent", "101"], "--verify-percent is 101, not from 0 to 100"),
+        (vec!["--request-percent", "101"], "--request-percent is 101, not from 0 to 100"),
         (vec!["--max-failure-percent", "101"], "--max-failure-percent is 101"),
         (vec!["--timeout", "0"], "--timeout is 0, not from 1 to 3600"),
         (vec!["--weights", "x"], "does not take --weights"),
@@ -88,9 +89,14 @@ fn help_lists_the_command_and_its_flags() {
     let (code, out, _) = trainer(&["help"]);
     assert_eq!(code, 0);
     assert!(out.contains("synth          make the in-house training corpus"), "{out}");
-    for flag in
-        ["--out DIR", "--mb X", "--held-mb X", "--verify-percent N", "--max-failure-percent X"]
-    {
+    for flag in [
+        "--out DIR",
+        "--mb X",
+        "--held-mb X",
+        "--verify-percent N",
+        "--request-percent N",
+        "--max-failure-percent X",
+    ] {
         assert!(out.contains(flag), "{flag}");
     }
     let (code, out, _) = trainer(&["help", "--json"]);
@@ -176,6 +182,72 @@ fn the_text_report_names_the_sets_the_checking_and_the_progress() {
     }
     assert!(err.contains("made ") && err.contains("checked "), "{err}");
     let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn the_share_of_requests_is_set_by_the_flag_and_the_reports_count_them() {
+    let (a, b, c, e) = (dir("req-default"), dir("req-zero"), dir("req-all"), dir("req-text"));
+    let base =
+        ["--mb", "0.05", "--held-mb", "0.02", "--verify-percent", "100", "--seed", "4", "--json"];
+    let run = |d: &Path, share: Option<&str>| {
+        let mut args = base.to_vec();
+        if let Some(share) = share {
+            args.extend(["--request-percent", share]);
+        }
+        let (code, out, err) = synth(d, &args);
+        assert_eq!(code, 0, "{err}");
+        json(&out)
+    };
+    // The lines of the written files that ask for a function or give an example.
+    let lines = |d: &Path, what: &str| -> usize {
+        ["train", "held-in", "held-out"]
+            .iter()
+            .flat_map(|name| files_of(&d.join(format!("{name}.txt"))))
+            .map(|text| text.lines().filter(|l| l.contains(what)).count())
+            .sum()
+    };
+    let default = run(&a, None);
+    assert_eq!(count(&default, "request_percent"), 40);
+    let (asked, examples) = (count(&default, "asked"), count(&default, "examples"));
+    assert!(asked > 0 && examples > 0, "{default:?}");
+    assert_eq!(lines(&a, "// Write a function that ") as i64, asked);
+    assert_eq!(lines(&a, "// For example, ") as i64, examples);
+
+    let zero = run(&b, Some("0"));
+    assert_eq!(count(&zero, "request_percent"), 0);
+    assert_eq!((count(&zero, "asked"), count(&zero, "examples")), (0, 0));
+    assert_eq!(lines(&b, "// Write a function that "), 0);
+    assert_eq!(lines(&b, "// For example, "), 0);
+
+    let all = run(&c, Some("100"));
+    assert_eq!(count(&all, "request_percent"), 100);
+    assert!(count(&all, "asked") > asked && count(&all, "examples") > examples);
+    // Every file was compiled and its checks run, with the phrasings in the comments.
+    for report in [&default, &zero, &all] {
+        let verified = report.get("verified").unwrap();
+        assert!(count(verified, "checked") > 0);
+        assert_eq!(count(verified, "failed"), 0, "{report:?}");
+    }
+
+    let args = ["--mb", "0.03", "--held-mb", "0.01", "--verify-percent", "0", "--seed", "4"];
+    let (code, _, err) = synth(&e, &args);
+    assert_eq!(code, 0, "{err}");
+    let (code, out, _) = synth(&dir("req-text-b"), &args);
+    assert_eq!(code, 0);
+    let mut as_json = args.to_vec();
+    as_json.push("--json");
+    let (code, out_json, err) = synth(&dir("req-text-c"), &as_json);
+    assert_eq!(code, 0, "{err}");
+    let report = json(&out_json);
+    let line = format!(
+        "phrasing: {} comments written as a request and {} with an example line (--request-percent 40)\n",
+        count(&report, "asked"),
+        count(&report, "examples")
+    );
+    assert!(out.contains(&line), "{line} not in {out}");
+    for d in [a, b, c, e] {
+        let _ = std::fs::remove_dir_all(&d);
+    }
 }
 
 #[test]
