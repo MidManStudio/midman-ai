@@ -36,10 +36,10 @@ name: midman-ai Train
 on:
   workflow_dispatch:
     inputs:
-      baseline_note:
-        description: 'Free-text label for this run, shown in the summary'
+      request_percent:
+        description: 'Percent of the in-house corpus functions written as a request or with an example line (0 to 100; 0 is the corpus without them)'
         type: string
-        default: ''
+        default: '40'
       manifest:
         description: 'Path of the source manifest in the repository'
         type: string
@@ -162,7 +162,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 360
     env:
-      BASELINE_NOTE: ${{ inputs.baseline_note }}
+      REQUEST_PERCENT: ${{ inputs.request_percent }}
       MANIFEST: ${{ inputs.manifest }}
       PRESET: ${{ inputs.preset }}
       VOCAB: ${{ inputs.vocab }}
@@ -285,7 +285,7 @@ jobs:
           if [ "$status" -ne 0 ]; then
             exit "$status"
           fi
-          note="Run ${{ github.run_id }} (number ${{ github.run_number }}), commit ${GITHUB_SHA}, ${{ steps.toolchain.outputs.version }}. Manifest ${MANIFEST}. ${BASELINE_NOTE}"
+          note="Run ${{ github.run_id }} (number ${{ github.run_number }}), commit ${GITHUB_SHA}, ${{ steps.toolchain.outputs.version }}. Manifest ${MANIFEST}. Request phrasings ${REQUEST_PERCENT}%."
           python3 scripts/ingest.py report --report policy-report.tsv \
             --markdown "$GITHUB_STEP_SUMMARY" --note "$note" 2>&1 | tee -a ingest-raw.txt
 
@@ -416,7 +416,7 @@ jobs:
           cargo build -q --release --locked -p midman-trainer
           status=0
           ./target/release/midman-trainer synth --out synth --mb "$mb" --held-mb "$held" \
-            --seed "$SEED" --verify-percent 5 2>&1 | tee synth-report.txt | tee -a ingest-raw.txt || status=$?
+            --seed "$SEED" --verify-percent 5 --request-percent "$REQUEST_PERCENT" 2>&1 | tee synth-report.txt | tee -a ingest-raw.txt || status=$?
           cat synth/train.txt >> train-files.txt
           wc -l synth/train.txt synth/held-in.txt synth/held-out.txt train-files.txt | tee -a ingest-raw.txt
           {
