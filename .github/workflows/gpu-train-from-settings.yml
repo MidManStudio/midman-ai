@@ -1,0 +1,49 @@
+name: midman-ai GPU train from settings
+
+# Starts "midman-ai GPU train" (mode start) with the values of a settings file in the
+# repository. See docs/ci-and-workflows.md, section "gpu-train-from-settings.yml".
+
+on:
+  workflow_dispatch:
+    inputs:
+      settings_file:
+        description: 'Settings file in the repository: one "name = value" per line (see configs/gpu-train-settings.txt)'
+        type: string
+        default: configs/gpu-train-settings.txt
+      check_only:
+        description: 'Check the file and show the settings without starting GPU train'
+        type: choice
+        default: 'false'
+        options:
+          - 'false'
+          - 'true'
+
+permissions:
+  contents: read
+  actions: write
+
+jobs:
+  start:
+    name: check the settings and start GPU train
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      SETTINGS_FILE: ${{ inputs.settings_file }}
+      CHECK_ONLY: ${{ inputs.check_only }}
+      GH_TOKEN: ${{ github.token }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Check the settings and start GPU train
+        run: |
+          set -eu
+          python3 -c 'import yaml' 2>/dev/null || pip install --quiet pyyaml
+          args=(--file "$SETTINGS_FILE" --markdown "$GITHUB_STEP_SUMMARY")
+          if [ "$CHECK_ONLY" != true ]; then
+            args+=(--dispatch)
+          fi
+          python3 scripts/gpu_settings.py "${args[@]}"
