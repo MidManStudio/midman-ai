@@ -34,7 +34,7 @@ NO_STEP = "steps 0\ntotal_steps 2000\ntokens 0\nfinished false\n"
 def settings(**changes):
     """The environment of a job: every input of the workflow, under its name in capitals."""
     env = {
-        "BASELINE_NOTE": "long run, 1 of 4", "MANIFEST": "data/manifest.txt", "PRESET": "tiny",
+        "REQUEST_PERCENT": "40", "MANIFEST": "data/manifest.txt", "PRESET": "tiny",
         "VOCAB": "4096", "MINUTES": "300", "STEPS": "2000", "BATCH": "8", "SEQ": "256",
         "MAX_LR": "2e-3", "SEED": "1", "CODE_MB": "200", "DOCS_MB": "30",
         "MAX_SOURCE_SHARE": "0.05", "HOLDOUT_PERCENT": "5", "EVAL_BATCHES": "64", "THREADS": "0",
@@ -132,9 +132,9 @@ class PlanTests(unittest.TestCase):
         chain.plan(settings(), read_summary("steps 1\ntotal_steps 5\ntokens 2048\nfinished false\n"), "7")
 
     def test_values_are_passed_as_they_are(self):
-        env = settings(BASELINE_NOTE="a note; with 'quotes' and \"more\" = signs\nand a line", FIM_RATE="")
+        env = settings(RESERVE="a value; with 'quotes' and \"more\" = signs\nand a line", FIM_RATE="")
         pairs = dict(options_of(chain.plan(env, read_summary(STOPPED), "7")[2]))
-        self.assertEqual(pairs["baseline_note"], env["BASELINE_NOTE"])
+        self.assertEqual(pairs["reserve"], env["RESERVE"])
         self.assertEqual(pairs["fim_rate"], "")
 
     def test_the_command_line(self):
@@ -261,11 +261,11 @@ class CommandTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             note = os.path.join(root, "summary.md")
             with mock.patch.object(chain.subprocess, "run", side_effect=AssertionError("must not run")):
-                code, out, err = self.run_main(root, STOPPED, settings(), ["--dry-run", "--markdown", note])
+                code, out, err = self.run_main(root, STOPPED, settings(RESERVE="code:shell=10 code:own=5"), ["--dry-run", "--markdown", note])
             self.assertEqual((code, err), (0, ""))
             self.assertIn("gh workflow run train.yml --repo MidManStudio/midman-ai --ref main", out)
-            # Quoted so that it can be pasted: the note has spaces and a comma.
-            self.assertIn("'baseline_note=long run, 1 of 4'", out)
+            # Quoted so that it can be pasted: the value has spaces.
+            self.assertIn("'reserve=code:shell=10 code:own=5'", out)
             self.assertFalse(os.path.exists(note))
 
     def test_failures_are_one_line_and_exit_1(self):

@@ -22,7 +22,7 @@
 # not measurements: change them here. The same Mini shape and learning rate as the run whose
 # compile rate was 0 of 48 let the two be compared.
 
-baseline_note = Mini on the in-house corpus (synth 50)
+request_percent = 40
 preset = mini
 vocab = 4096
 minutes = 300

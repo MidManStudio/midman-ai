@@ -1,0 +1,22 @@
+# Settings for the workflow "midman-ai GPU train from settings": one `name = value` per line;
+# a line that starts with # is a comment. Names: the inputs of gpu-train.yml (not mode),
+# devices, and the data inputs of train.yml (request_percent, manifest, max_source_share,
+# holdout_percent, quality_filter, near_dup, min_code_kb, fim_rate).
+#
+# This first set is the two-card speed run on the phrased corpus. The values are choices, not
+# measurements: change them here.
+
+preset = mini
+steps = 16000
+batch = 16
+seq = 256
+minutes = 30
+devices = 2
+max_lr = 2e-3
+seed = 1
+code_mb = 30
+docs_mb = 5
+vocab = 4096
+reserve = code:synth=50
+# Percent of the in-house corpus written as a request or with an example (0 = none).
+request_percent = 40

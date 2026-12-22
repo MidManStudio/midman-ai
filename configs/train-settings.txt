@@ -18,7 +18,7 @@
 #   hours, and auto_continue 2 lets it start two more by itself. The learning rate is the one
 #   of Train run 14 (Tiny); it has not been tried on Mini.
 
-baseline_note = Mini first long run, settings file
+request_percent = 40
 preset = mini
 vocab = 4096
 minutes = 300

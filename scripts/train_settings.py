@@ -38,12 +38,11 @@ WHOLE = {
     "vocab": (1, None), "minutes": (1, None), "steps": (1, None), "batch": (1, None),
     "seq": (1, None), "seed": (0, None), "code_mb": (0, None), "docs_mb": (0, None),
     "holdout_percent": (1, 50), "eval_batches": (1, None), "threads": (0, None),
-    "min_code_kb": (0, None), "auto_continue": (0, chain.MAX_CHAIN), "anneal_steps": (0, None),
+    "min_code_kb": (0, None), "auto_continue": (0, chain.MAX_CHAIN), "anneal_steps": (0, None), "request_percent": (0, 100),
 }
 
 # The longest note the summary shows without turning into a paragraph.
 MAX_SYNTH_PERCENT = 90
-NOTE_LIMIT = 200
 
 # The training step stops itself at this many minutes; the workflow warns above it.
 MINUTES_WARN = 300
@@ -59,7 +58,7 @@ class SettingsError(Exception):
         self.problems = list(problems) if problems else [message]
 
 
-def parse_file(text):
+def parse_file(text, names=INPUTS):
     """The settings of a file as `{name: value}` in file order; raises SettingsError.
 
     A value is the rest of the line after the first `=`, without the spaces around it; one pair
@@ -77,10 +76,11 @@ def parse_file(text):
             problems.append("line %d: `%s` has no `=` (write `name = value`)" % (number, line))
             continue
         name, value = (part.strip() for part in line.split("=", 1))
-        if name not in INPUTS:
-            close = difflib.get_close_matches(name.lower(), INPUTS, n=1)
+        if name not in names:
+            close = difflib.get_close_matches(name.lower(), names, n=1)
             hint = " (did you mean `%s`?)" % close[0] if close else ""
-            problems.append("line %d: `%s` is not an input of train.yml%s" % (number, name, hint))
+            kind = "an input of train.yml" if names is INPUTS else "a setting of this file"
+            problems.append("line %d: `%s` is not %s%s" % (number, name, kind, hint))
             continue
         if name in found:
             problems.append("line %d: `%s` is set twice (first on line %d)" % (number, name, where[name]))
@@ -218,8 +218,6 @@ def check(values, defaults, root=None):
         ingest.parse_reserve([word for word in words if word not in synth], groups=("own",))
     except ingest.IngestError as err:
         problems.append("reserve: " + str(err))
-    if len(values["baseline_note"]) > NOTE_LIMIT:
-        problems.append("baseline_note is %d characters long, at most %d" % (len(values["baseline_note"]), NOTE_LIMIT))
     resume = values["resume_run_id"]
     if resume and (not (resume.isascii() and resume.isdigit()) or len(resume) < 9):
         problems.append("resume_run_id is `%s`, it must be a run id (9 digits or more, the number at the end of the run's address), not a run number" % resume)

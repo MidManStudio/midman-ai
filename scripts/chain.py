@@ -28,7 +28,7 @@ import train_summary
 # The inputs of `train.yml`, in its order. A test reads the workflow and fails if this list and
 # the workflow's inputs differ, so a new input cannot be left out of the next run unnoticed.
 INPUTS = (
-    "baseline_note", "manifest", "preset", "vocab", "minutes", "steps", "batch", "seq",
+    "request_percent", "manifest", "preset", "vocab", "minutes", "steps", "batch", "seq",
     "max_lr", "seed", "code_mb", "docs_mb", "max_source_share", "holdout_percent",
     "eval_batches", "threads", "fast_math", "fim_rate", "quality_filter", "near_dup",
     "min_code_kb", "reserve", "auto_continue", "resume_run_id", "anneal_steps",

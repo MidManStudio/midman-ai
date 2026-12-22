@@ -37,7 +37,7 @@ vocab = 4096
 steps = 48000
 fast_math = true
 reserve = code:shell=10 code:own=5 docs:own=5
-baseline_note = first long run
+min_code_kb = 0
 """
 
 
@@ -96,20 +96,20 @@ class Repo(unittest.TestCase):
 class ParseTests(unittest.TestCase):
     def test_comments_blank_lines_and_spaces_are_skipped(self):
         values = ts.parse_file(GOOD)
-        self.assertEqual(list(values), ["preset", "vocab", "steps", "fast_math", "reserve", "baseline_note"])
+        self.assertEqual(list(values), ["preset", "vocab", "steps", "fast_math", "reserve", "min_code_kb"])
         self.assertEqual(values["vocab"], "4096")
 
     def test_the_value_is_everything_after_the_first_equals_sign(self):
         self.assertEqual(ts.parse_file("reserve=code:shell=10 docs:own=5")["reserve"], "code:shell=10 docs:own=5")
 
     def test_a_hash_after_a_value_is_part_of_the_value(self):
-        self.assertEqual(ts.parse_file("baseline_note = run #3")["baseline_note"], "run #3")
+        self.assertEqual(ts.parse_file("reserve = run #3")["reserve"], "run #3")
 
     def test_one_pair_of_matching_quotes_is_taken_off(self):
         self.assertEqual(ts.parse_file('preset = "mini"')["preset"], "mini")
         self.assertEqual(ts.parse_file("preset = 'mini'")["preset"], "mini")
-        self.assertEqual(ts.parse_file("baseline_note = \"a'")["baseline_note"], "\"a'")
-        self.assertEqual(ts.parse_file('baseline_note = "')["baseline_note"], '"')
+        self.assertEqual(ts.parse_file("reserve = \"a'")["reserve"], "\"a'")
+        self.assertEqual(ts.parse_file('reserve = "')["reserve"], '"')
 
     def test_an_empty_value_is_a_value(self):
         self.assertEqual(ts.parse_file("preset = mini\nreserve =")["reserve"], "")
@@ -286,9 +286,11 @@ class CheckTests(unittest.TestCase):
         # The in-house share does not count against the sample's own reserves.
         self.assertEqual(problems_of(reserve="code:synth=90 code:shell=60 code:own=40"), [])
 
-    def test_the_note_has_a_limit(self):
-        self.assertEqual(problems_of(baseline_note="x" * ts.NOTE_LIMIT), [])
-        self.assertTrue(problems_of(baseline_note="x" * (ts.NOTE_LIMIT + 1)))
+    def test_the_share_of_requests_is_from_0_to_100(self):
+        self.assertEqual(problems_of(request_percent="0"), [])
+        self.assertEqual(problems_of(request_percent="100"), [])
+        for wrong in ("101", "-1", "x", ""):
+            self.assertTrue(problems_of(request_percent=wrong), wrong)
 
     def test_the_resume_id_is_a_run_id_and_not_a_run_number(self):
         self.assertEqual(problems_of(resume_run_id=""), [])
@@ -511,7 +513,7 @@ class MainTests(Repo):
         self.assertEqual(run.call_count, 2)
 
     def test_the_summary_escapes_a_pipe_and_shows_an_empty_value(self):
-        self.write(GOOD.replace("baseline_note = first long run", "baseline_note = a | b"))
+        self.write(GOOD.replace("min_code_kb = 0", "min_code_kb = a | b"))
         self.run_main()
         text = self.summary_text()
         self.assertIn("`a \\| b`", text)
