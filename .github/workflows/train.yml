@@ -464,7 +464,7 @@ jobs:
           # Rust documentation, shell code and shell documentation separately. A kind with no
           # held-out file, or too little text for one window, is left out and logged.
           : > held-sets.txt
-          for set in rust-code rust-docs shell-code shell-docs; do
+          for set in rust-code rust-docs shell-code shell-docs english-docs; do
             category=${set%-*}
             kind=${set#*-}
             cat held-code.tsv held-docs.tsv \
