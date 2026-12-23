@@ -49,3 +49,5 @@ Sites the user named on 2026-11-07, and what was found:
 - `mid-enigine.github.io` did not load (probably mistyped). The mid-engine documents are in `Mid-D-Man/mid-engine` (`docs/`).
 
 Other permissively licensed documentation found, with the license read from the project's own statement: Go by Example (CC BY 3.0, `mmcgrana/gobyexample`), the Godot manual (CC BY 3.0 except its `classes/` folder, `godotengine/godot-docs`) and the Python documentation (PSF License 2.0, with the code examples also under 0BSD from 3.8.6). They are not added because a source has a category of `rust` or `shell` and these are neither; a category for other languages and game documentation is not built. The Bash Hackers wiki is out: its original site said GFDL 1.3 and its archive says GPL-3.0-or-later. Every permissive site found has a repository, so no crawler was needed for any of them.
+
+Sources of category `english` (`standardebooks/...`) are public-domain books, added by hand with a pinned revision. `ingest.py fetch` turns their XHTML into plain text; see `docs/ci-and-workflows.md`, `ingest.py`.

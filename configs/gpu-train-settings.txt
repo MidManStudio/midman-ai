@@ -15,8 +15,9 @@ devices = 2
 max_lr = 2e-3
 seed = 1
 code_mb = 30
-docs_mb = 5
+# 8 MB of documentation, half of it English books: about a tenth of the whole run.
+docs_mb = 8
 vocab = 4096
-reserve = code:synth=50
+reserve = code:synth=50 docs:english=50
 # Percent of the in-house corpus written as a request or with an example (0 = none).
 request_percent = 40

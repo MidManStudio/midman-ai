@@ -2674,5 +2674,120 @@ class CuratedDocsSourcesTests(unittest.TestCase):
                 self.assertTrue(ingest.is_documentation_license(source["license"]), ident)
 
 
+class ProseTests(unittest.TestCase):
+    PAGE = (
+        '<?xml version="1.0" encoding="utf-8"?><html><head><title>Not text</title></head><body>'
+        '<section><h2 epub:type="ordinal">II</h2><h3>A  title</h3>'
+        '<p>\u201cWell,\u201d she said\u2014\u2018no\u2019\u2026<a href="endnotes.xhtml#n1" epub:type="noteref">1</a></p>'
+        '<p>One<br/>two <em>three</em> <a href="x.xhtml">four</a>.</p>'
+        '<nav><p>contents</p></nav><blockquote><p>Five\u00a0six\u2060.</p></blockquote></section></body></html>'
+    )
+    WANT = '## II\n\n## A title\n\n"Well," she said - \'no\'...\n\nOne two three four.\n\nFive six.\n'
+
+    def book(self, pages):
+        root = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, root)
+        folder = os.path.join(root, "src", "epub", "text")
+        os.makedirs(folder)
+        for name, text in pages.items():
+            with open(os.path.join(folder, name), "w", encoding="utf-8") as handle:
+                handle.write(text)
+        for name in ("README.md", "LICENSE.md"):
+            with open(os.path.join(root, name), "w", encoding="utf-8") as handle:
+                handle.write("about the edition\n")
+        return root, folder
+
+    def test_the_text_of_a_page_is_its_paragraphs_in_plain_typing(self):
+        self.assertEqual(ingest.prose_text(self.PAGE), self.WANT)
+        self.assertEqual(ingest.prose_text("<html><head><title>t</title></head><body></body></html>"), "")
+
+    def test_only_the_pages_of_the_book_are_written_and_only_they_are_documentation(self):
+        page = "<body><p>Text.</p></body>"
+        skipped = {name + ".xhtml": page for name in ("titlepage", "imprint", "colophon", "uncopyright", "toc", "endnotes", "halftitlepage", "dedication")}
+        root, folder = self.book(dict(skipped, **{"chapter-1.xhtml": page, "preface.xhtml": page, "empty.xhtml": "<body></body>", "notes.css": "p {}", "notes.txt": page}))
+        self.assertEqual(ingest.convert_prose(root), 2)
+        written = sorted(name for name in os.listdir(folder) if name.endswith(ingest.PROSE_SUFFIX))
+        self.assertEqual(written, ["chapter-1.prose.md", "preface.prose.md"])
+        # Converting again reads the pages, not the text written from them.
+        self.assertEqual(ingest.convert_prose(root), 2)
+        self.assertEqual(sorted(n for n in os.listdir(folder) if n.endswith(ingest.PROSE_SUFFIX)), written)
+        docs = ingest.select_files(root, "english", 10**6, "docs")
+        self.assertEqual([os.path.basename(path) for path in docs], written)
+        self.assertEqual(ingest.select_files(root, "english", 10**6, "code"), [])
+        others = ingest.select_files(root, "rust", 10**6, "docs")
+        self.assertIn("README.md", [os.path.basename(path) for path in others])
+
+    def manifest_of(self, folder, revision):
+        path = os.path.join(folder, "manifest.txt")
+        record = {"id": "standardebooks/a_book", "url": "https://github.com/standardebooks/a_book", "revision": revision, "license": "CC0-1.0", "fetched": "2026-12-23", "category": "english"}
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write(ingest.manifest_text([record]))
+        accepted = os.path.join(folder, "accepted.txt")
+        with open(accepted, "w", encoding="utf-8") as handle:
+            handle.write(record["id"] + "\n")
+        return path, accepted
+
+    def test_fetch_makes_the_text_and_makes_it_again_for_a_source_already_there(self):
+        folder = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, folder)
+        revision = "a" * 40
+        manifest, accepted = self.manifest_of(folder, revision)
+        dest = os.path.join(folder, "fetched")
+
+        def git(args, cwd=None, timeout=900):
+            if args[0] == "checkout":
+                pages = os.path.join(cwd, "src", "epub", "text")
+                os.makedirs(pages)
+                with open(os.path.join(pages, "chapter-1.xhtml"), "w", encoding="utf-8") as handle:
+                    handle.write("<body><p>Text.</p></body>")
+                with open(os.path.join(pages, "epigraph-1.xhtml"), "w", encoding="utf-8") as handle:
+                    handle.write("<body><p>Motto.</p></body>")
+            return revision + "\n"
+
+        argv = ["fetch", "--manifest", manifest, "--accepted", accepted, "--dest", dest, "--drop-git"]
+        with mock.patch.object(ingest, "run_git", git), redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(ingest.main(argv), 0)
+        self.assertIn("text of standardebooks/a_book: 1 pages", err.getvalue())
+        pages = os.path.join(ingest.source_dir(dest, "standardebooks/a_book"), "src", "epub", "text")
+        prose = os.path.join(pages, "chapter-1" + ingest.PROSE_SUFFIX)
+        self.assertTrue(os.path.exists(prose))
+        os.remove(prose)
+        with mock.patch.object(ingest, "run_git", git), redirect_stderr(io.StringIO()):
+            self.assertEqual(ingest.main(argv), 0)
+        self.assertTrue(os.path.exists(prose))
+
+        # A book has no code, so no minimum amount of code may drop it.
+        out = os.path.join(folder, "rows.tsv")
+        argv = ["files", "--manifest", manifest, "--accepted", accepted, "--dest", dest, "--min-code-kb", "5", "--out", out]
+        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(ingest.main(argv), 0)
+        with open(out, encoding="utf-8") as handle:
+            rows = [line.split("\t")[:3] for line in handle]
+        self.assertEqual(rows, [["english", "docs", "standardebooks/a_book"]])
+
+    def test_a_book_without_text_is_an_error(self):
+        root, _ = self.book({"imprint.xhtml": "<body><p>x</p></body>"})
+        with self.assertRaises(ingest.IngestError):
+            ingest.convert_prose(root)
+        empty = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, empty)
+        with self.assertRaises(ingest.IngestError):
+            ingest.convert_prose(empty)
+
+    def test_english_has_no_code_and_can_be_reserved_in_the_documentation(self):
+        self.assertIn("english", ingest.CATEGORY_FILES)
+        self.assertEqual(ingest.parse_reserve(["docs:english=50"])["docs"], {"english": 50.0})
+
+    def test_the_books_of_the_manifest_are_cc0_and_english(self):
+        here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        with open(os.path.join(here, "data", "manifest.txt"), encoding="utf-8") as handle:
+            records = ingest.read_manifest(handle.read())
+        books = [r for r in records if r["id"].startswith("standardebooks/")]
+        self.assertEqual(len(books), 11)
+        for record in books:
+            self.assertEqual((record["license"], record["category"]), ("CC0-1.0", "english"), record["id"])
+        self.assertTrue(any(ingest.is_holdout(r["id"], 5, 1) for r in books))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -3954,3 +3954,80 @@ revision: 3725238dc1fa53003f9210e545480a49161df483
 license: MIT
 fetched: 2026-11-07
 category: rust
+
+id: standardebooks/benjamin-franklin_the-autobiography-of-benjamin-franklin
+url: https://github.com/standardebooks/benjamin-franklin_the-autobiography-of-benjamin-franklin
+revision: 3c45b63bf58a3aeba58f9ab23add1f25f96b7238
+license: CC0-1.0
+fetched: 2026-12-23
+category: english
+
+id: standardebooks/booker-t-washington_up-from-slavery
+url: https://github.com/standardebooks/booker-t-washington_up-from-slavery
+revision: 8c2a43f371e9ebff52aaed0bfc6b7fbbbb84950c
+license: CC0-1.0
+fetched: 2026-12-23
+category: english
+
+id: standardebooks/bertrand-russell_the-problems-of-philosophy
+url: https://github.com/standardebooks/bertrand-russell_the-problems-of-philosophy
+revision: bafb2cb6d356e1b4575a1d02dcc91cd717c80a1f
+license: CC0-1.0
+fetched: 2026-12-23
+category: english
+
+id: standardebooks/h-g-wells_the-time-machine
+url: https://github.com/standardebooks/h-g-wells_the-time-machine
+revision: fbd98543d4195ffdd8dbb90facb4309223bcb147
+license: CC0-1.0
+fetched: 2026-12-23
+category: english
+
+id: standardebooks/arthur-conan-doyle_the-adventures-of-sherlock-holmes
+url: https://github.com/standardebooks/arthur-conan-doyle_the-adventures-of-sherlock-holmes
+revision: c01033faf1a518ce2d24cc1bfa0f7b96c6a370a4
+license: CC0-1.0
+fetched: 2026-12-23
+category: english
+
+id: standardebooks/mark-twain_the-adventures-of-tom-sawyer
+url: https://github.com/standardebooks/mark-twain_the-adventures-of-tom-sawyer
+revision: ec755afdc6639a0141da9418a1b9574b73487752
+license: CC0-1.0
+fetched: 2026-12-23
+category: english
+
+id: standardebooks/jerome-k-jerome_three-men-in-a-boat
+url: https://github.com/standardebooks/jerome-k-jerome_three-men-in-a-boat
+revision: e43c2d7a9e47234e9ff03685a8ae79e9f05afee0
+license: CC0-1.0
+fetched: 2026-12-23
+category: english
+
+id: standardebooks/jane-austen_pride-and-prejudice
+url: https://github.com/standardebooks/jane-austen_pride-and-prejudice
+revision: 91ffbebc833e7e4d06730afbb81a6024dc92e7cc
+license: CC0-1.0
+fetched: 2026-12-23
+category: english
+
+id: standardebooks/charles-darwin_the-voyage-of-the-beagle
+url: https://github.com/standardebooks/charles-darwin_the-voyage-of-the-beagle
+revision: c475474cf0a2820b0a1de19b7256e8221b0406fe
+license: CC0-1.0
+fetched: 2026-12-23
+category: english
+
+id: standardebooks/john-stuart-mill_on-liberty
+url: https://github.com/standardebooks/john-stuart-mill_on-liberty
+revision: 5de96a518ab9addd11626818b8a05b742626582c
+license: CC0-1.0
+fetched: 2026-12-23
+category: english
+
+id: standardebooks/helen-keller_the-story-of-my-life
+url: https://github.com/standardebooks/helen-keller_the-story-of-my-life
+revision: 5447d8de80a503d7e0c5378f8690fabc547754dc
+license: CC0-1.0
+fetched: 2026-12-23
+category: english

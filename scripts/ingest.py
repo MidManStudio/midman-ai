@@ -29,6 +29,7 @@ the manifest the way training does and applies the policy; its list of accepted 
 what `fetch` takes. That keeps one copy of the policy, in `midman-data`.
 """
 import argparse
+import html.parser
 import datetime
 import hashlib
 import json
@@ -73,6 +74,8 @@ COMMIT_RE = re.compile(r"^[0-9a-f]{40}([0-9a-f]{24})?$")
 # Files taken from a fetched source, by category: plain suffixes, plus whole names.
 # This is a first cut, not a quality filter: see "Not built yet" in docs/midman-data.md.
 CATEGORY_FILES = {
+    # General English prose: no code files; its text is made from XHTML at fetch time.
+    "english": {"suffixes": (), "names": ()},
     "rust": {"suffixes": (".rs",), "names": ()},
     "shell": {
         "suffixes": (".sh", ".bash", ".zsh", ".fish", ".bats"),
@@ -88,6 +91,105 @@ SHELL_SHEBANG = re.compile(
     rb"^#!\s*(?:/usr/bin/env\s+(?:-S\s+)?|/\S*/)?(?:sh|bash|zsh|dash|ksh|fish)\b"
 )
 SKIP_DIRS = {".git", "target", "node_modules", "vendor", "third_party", "build", "dist"}
+
+
+# The text of a book, written next to its XHTML by `convert_prose`; the only documentation
+# taken from an `english` source (its README and licence are about the edition, not the text).
+PROSE_SUFFIX = ".prose.md"
+PROSE_SOURCE = os.path.join("src", "epub", "text")
+# Pages of an ebook that are not the book's text.
+PROSE_SKIP = (
+    "titlepage", "halftitlepage", "halftitle", "imprint", "colophon", "uncopyright", "toc",
+    "endnotes", "loi", "glossary", "index", "dedication", "epigraph",
+)
+# Typography a person does not type, as what they do type.
+PROSE_PLAIN = str.maketrans({
+    "\u2018": "'", "\u2019": "'", "\u201c": '"', "\u201d": '"', "\u2014": " - ", "\u2013": "-", "\u2e3a": " - ", "\u2e3b": " - ",
+    "\u2026": "...", "\u00a0": " ", "\u2009": " ", "\u200a": " ", "\u202f": " ",
+    "\u2060": "", "\ufeff": "",
+})
+
+
+class _Prose(html.parser.HTMLParser):
+    """The blocks of text of one XHTML page: headings marked with `## `, footnote numbers left out."""
+
+    BLOCKS = ("p", "li", "blockquote", "tr", "div", "section", "header", "figcaption", "br")
+    HEADINGS = ("h1", "h2", "h3", "h4", "h5", "h6")
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.blocks = []
+        self.words = []
+        self.heading = False
+        self.hidden = 0
+        self.open_links = []
+
+    def flush(self):
+        text = " ".join("".join(self.words).translate(PROSE_PLAIN).split())
+        if text:
+            self.blocks.append("## " + text if self.heading else text)
+        self.words = []
+        self.heading = False
+
+    def handle_starttag(self, tag, attrs):
+        if tag in ("head", "nav"):
+            self.hidden += 1
+        elif tag == "a":
+            note = "noteref" in (dict(attrs).get("epub:type") or "")
+            self.open_links.append(note)
+            self.hidden += note
+        elif tag in self.HEADINGS:
+            self.flush()
+            self.heading = True
+        elif tag in self.BLOCKS:
+            self.flush()
+
+    def handle_startendtag(self, tag, attrs):
+        if tag == "br":
+            self.words.append(" ")
+
+    def handle_endtag(self, tag):
+        if tag in ("head", "nav"):
+            self.hidden -= 1
+        elif tag == "a" and self.open_links:
+            self.hidden -= self.open_links.pop()
+        elif tag in self.HEADINGS or tag in self.BLOCKS:
+            self.flush()
+
+    def handle_data(self, data):
+        if not self.hidden:
+            self.words.append(data)
+
+
+def prose_text(xhtml):
+    """The text of one XHTML page as Markdown paragraphs; empty when the page has none."""
+    parser = _Prose()
+    parser.feed(xhtml)
+    parser.close()
+    parser.flush()
+    return "\n\n".join(parser.blocks) + "\n" if parser.blocks else ""
+
+
+def convert_prose(root):
+    """Writes the text of each page of the book under `root` as `<page>.prose.md`; the count."""
+    source = os.path.join(root, PROSE_SOURCE)
+    if not os.path.isdir(source):
+        raise IngestError("an english source has no " + PROSE_SOURCE + " folder: " + root)
+    written = 0
+    for name in sorted(os.listdir(source)):
+        stem, extension = os.path.splitext(name)
+        if extension != ".xhtml" or stem.split("-")[0] in PROSE_SKIP:
+            continue
+        with open(os.path.join(source, name), encoding="utf-8") as handle:
+            text = prose_text(handle.read())
+        if not text:
+            continue
+        with open(os.path.join(source, stem + PROSE_SUFFIX), "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(text)
+        written += 1
+    if not written:
+        raise IngestError("an english source gave no text: " + root)
+    return written
 
 
 class IngestError(Exception):
@@ -403,6 +505,8 @@ def select_files(dest, category, max_bytes, kind="code"):
             if kind == "code":
                 wanted = name.endswith(rule["suffixes"]) or name in rule["names"]
                 by_shebang = category == "shell" and not wanted and os.path.splitext(name)[1] == ""
+            elif category == "english":
+                wanted = name.endswith(PROSE_SUFFIX)
             else:
                 wanted = name.lower().endswith(DOC_SUFFIXES) and not name.upper().startswith(
                     DOC_SKIP_PREFIXES
@@ -1156,6 +1260,8 @@ def cmd_fetch(args):
             with open(marker, encoding="utf-8") as handle:
                 if handle.read().strip() == record["revision"]:
                     sys.stderr.write("have " + ident + "\n")
+                    if record["category"] == "english":
+                        convert_prose(target)
                     continue
         try:
             os.makedirs(target, exist_ok=True)
@@ -1165,6 +1271,8 @@ def cmd_fetch(args):
             head = run_git(["rev-parse", "HEAD"], cwd=target).strip()
             if head != record["revision"]:
                 raise IngestError("checked out " + head + ", manifest says " + record["revision"])
+            if record["category"] == "english":
+                sys.stderr.write("text of " + ident + ": " + str(convert_prose(target)) + " pages\n")
             with open(marker, "w", encoding="utf-8") as handle:
                 handle.write(record["revision"] + "\n")
             if args.drop_git:
@@ -1460,7 +1568,11 @@ def cmd_files(args):
         rows = {kind: [] for kind in kinds}
         # A source that gives documentation (listed, or under a documentation license) gives no
         # code, and is not judged by how much code it has.
-        docs_only = ident in docs_only_ids or is_documentation_license(record["license"])
+        docs_only = (
+            ident in docs_only_ids
+            or record["category"] == "english"
+            or is_documentation_license(record["license"])
+        )
         if docs_only:
             documentation.append(ident)
         for kind in kinds:

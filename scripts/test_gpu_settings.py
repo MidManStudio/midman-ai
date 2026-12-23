@@ -60,7 +60,7 @@ class DefaultFileTests(Case):
         for piece in ("-f mode=start", "-f batch=16", "-f minutes=30", "'run_more=--devices 2'", "-f data_more=request_percent=40"):
             self.assertIn(piece, out)
         self.assertIn("training: --preset mini --steps 16000 --batch 16", out)
-        self.assertIn("request_percent=40; reserve=code:synth=50", out)
+        self.assertIn("request_percent=40; reserve=code:synth=50 docs:english=50", out)
         self.assertEqual(self.started, [])
         self.assertIn("Checked only: nothing was started.", self.summary())
 
