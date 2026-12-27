@@ -1,0 +1,113 @@
+name: midman-ai TPU probe
+
+# Times the model's matrix products on a free Kaggle TPU with apps/midman-tpu. It uses the TPU
+# quota, not the GPU quota. See docs/ci-and-workflows.md, section "tpu-probe.yml".
+
+on:
+  workflow_dispatch:
+    inputs:
+      shapes:
+        description: 'Only these shapes, comma separated (small, mini-ff-up, mini-ff-down, mini-vocab, big-ff-up, big-vocab, square); empty = all'
+        type: string
+        default: ''
+      gflop:
+        description: 'About how many billion operations one timed run does'
+        type: string
+        default: '2000'
+      timeout_minutes:
+        description: 'How long to wait for the Kaggle kernel (queue, build and run) before giving up'
+        type: string
+        default: '90'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: midman-ai-tpu-probe
+  cancel-in-progress: false
+
+jobs:
+  probe:
+    name: Probe on a Kaggle TPU
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      SHAPES: ${{ inputs.shapes }}
+      GFLOP: ${{ inputs.gflop }}
+      TIMEOUT_MINUTES: ${{ inputs.timeout_minutes }}
+      SLUG: midman-tpu-probe
+    steps:
+      - uses: actions/checkout@v7
+
+      # The secrets are given to this step only, and passed on (when they are set) through the
+      # job's environment: an empty KAGGLE_KEY or KAGGLE_API_TOKEN in the environment could
+      # take the place of the one that is set.
+      - name: Check the Kaggle secrets and the inputs
+        env:
+          KAGGLE_USERNAME: ${{ secrets.KAGGLE_USERNAME }}
+          KAGGLE_KEY: ${{ secrets.KAGGLE_KEY }}
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+        run: |
+          set -eu
+          if [ -z "$KAGGLE_USERNAME" ] || { [ -z "$KAGGLE_KEY" ] && [ -z "$KAGGLE_API_TOKEN" ]; }; then
+            echo "::error title=midman-ai TPU probe::set the repository secrets KAGGLE_USERNAME and KAGGLE_KEY (or KAGGLE_API_TOKEN): Kaggle > Settings > API, then GitHub > Settings > Secrets and variables > Actions"
+            exit 1
+          fi
+          case "$TIMEOUT_MINUTES" in ''|*[!0-9]*) echo "::error title=midman-ai TPU probe::timeout_minutes is not a whole number"; exit 1 ;; esac
+          echo "KAGGLE_USERNAME=$KAGGLE_USERNAME" >> "$GITHUB_ENV"
+          if [ -n "$KAGGLE_KEY" ]; then echo "KAGGLE_KEY=$KAGGLE_KEY" >> "$GITHUB_ENV"; fi
+          if [ -n "$KAGGLE_API_TOKEN" ]; then echo "KAGGLE_API_TOKEN=$KAGGLE_API_TOKEN" >> "$GITHUB_ENV"; fi
+
+      - name: Install the Kaggle command line
+        run: |
+          set -eu
+          python3 -m pip install --quiet --user kaggle
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Prepare and start the kernel
+        id: start
+        run: |
+          set -eu
+          python3 scripts/kaggle_tpu.py prepare --dir kaggle-kernel --username "$KAGGLE_USERNAME" \
+            --slug "$SLUG" --repo "https://github.com/${GITHUB_REPOSITORY}.git" --ref "$GITHUB_SHA" \
+            --gflop "$GFLOP" --shapes="$SHAPES"
+          python3 scripts/kaggle_gpu.py push --dir kaggle-kernel
+
+      - name: Wait for the kernel
+        run: |
+          set -eu
+          python3 scripts/kaggle_gpu.py wait --kernel "$KAGGLE_USERNAME/$SLUG" \
+            --timeout-minutes "$TIMEOUT_MINUTES" --poll-seconds 30
+
+      - name: Fetch the output and write the summary
+        if: always() && steps.start.conclusion != 'skipped'
+        run: |
+          mkdir -p kaggle-out
+          kaggle kernels output "$KAGGLE_USERNAME/$SLUG" -p kaggle-out || echo "no output to fetch"
+          ls -la kaggle-out || true
+          status=0
+          python3 scripts/kaggle_tpu.py summarize --out kaggle-out > summary.md || status=$?
+          cat summary.md >> "$GITHUB_STEP_SUMMARY"
+          if [ -f "kaggle-out/$SLUG.log" ]; then
+            {
+              echo ""
+              echo "<details><summary>Kernel log (last 120 lines)</summary>"
+              echo ""
+              echo '```'
+              tail -n 120 "kaggle-out/$SLUG.log"
+              echo '```'
+              echo "</details>"
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit "$status"
+
+      - name: Upload the outputs
+        if: always() && steps.start.conclusion != 'skipped'
+        uses: actions/upload-artifact@v7
+        with:
+          name: midman-ai-tpu-probe-${{ github.run_id }}
+          path: |
+            kaggle-out/
+            kaggle-kernel/
+          retention-days: 14
+          if-no-files-found: ignore
