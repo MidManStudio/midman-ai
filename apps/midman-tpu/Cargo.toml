@@ -1,0 +1,20 @@
+[package]
+name        = "midman-tpu"
+version     = "0.0.1"
+edition     = "2021"
+description = "The TPU probe for MidMan: times the matrix products of the model on a TPU (or any PJRT device), from Rust, to learn what free TPU time is worth before a TPU backend is built."
+
+[lints]
+workspace = true
+
+[lib]
+name = "midman_tpu"
+
+[[bin]]
+name = "midman-tpu"
+path = "src/main.rs"
+
+[dependencies]
+# Only its strict JSON value and writer. The PJRT plugin is loaded at run time with dlopen, so
+# the program builds with no external crate and needs no TPU to build.
+midman-tools = { path = "../../crates/midman-tools" }

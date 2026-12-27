@@ -27,6 +27,7 @@ members = [
     "apps/midman-server",
     "apps/midman-trainer",
     "apps/midman-gpu",
+    "apps/midman-tpu",
     "benches/midman-bench",
 ]
 resolver = "2"

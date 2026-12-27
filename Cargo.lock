@@ -512,6 +512,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "midman-tpu"
+version = "0.0.1"
+dependencies = [
+ "midman-tools",
+]
+
+[[package]]
 name = "midman-trainer"
 version = "0.0.1"
 dependencies = [
