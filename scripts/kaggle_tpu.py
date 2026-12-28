@@ -23,6 +23,8 @@ ACCELERATOR = "TpuV5E8"
 T4_GFLOPS = 1617
 
 SCRIPT_HEAD = r'''import glob
+import importlib
+import importlib.metadata
 import json
 import os
 import subprocess
@@ -37,6 +39,26 @@ status = {"stage": "start", "ok": False, "ref": REF, "run": %(run)r, "plugin": "
 '''
 
 SCRIPT_BODY = r'''
+def machine_facts():
+    """What the session is: enough to tell a TPU machine from an ordinary one."""
+    facts = {"cpus": os.cpu_count()}
+    try:
+        with open("/proc/meminfo") as f:
+            facts["memory_gb"] = round(int(f.readline().split()[1]) / 1048576)
+    except (OSError, ValueError, IndexError):
+        pass
+    facts["devices"] = sorted(glob.glob("/dev/accel*") + glob.glob("/dev/vfio/[0-9]*"))
+    facts["tpu_variables"] = sorted(name for name in os.environ if "TPU" in name)
+    packages = {}
+    for name in ("jax", "jaxlib", "libtpu", "torch", "torch_xla"):
+        try:
+            packages[name] = importlib.metadata.version(name)
+        except importlib.metadata.PackageNotFoundError:
+            pass
+    facts["packages"] = packages
+    return facts
+
+
 def find_plugin():
     found = [os.environ.get("TPU_LIBRARY_PATH", "")]
     try:
@@ -51,10 +73,21 @@ def find_plugin():
 
 def main():
     os.makedirs(WORK, exist_ok=True)
+    status["machine"] = machine_facts()
     status["plugin"] = find_plugin()
     if not status["plugin"]:
+        facts = status["machine"]
+        if not (facts["devices"] or facts["tpu_variables"]):
+            status["stage"] = "no-tpu"
+            return
+        # A TPU without the library: Google publishes it as the package `libtpu`.
+        if sh("python3 -m pip install -q libtpu", "libtpu"):
+            return
+        importlib.invalidate_caches()
+        status["plugin"] = find_plugin()
+    if not status["plugin"]:
         status["stage"] = "plugin"
-        status["notes"].append("no libtpu.so on this machine: is the accelerator a TPU?")
+        status["notes"].append("no libtpu.so on this machine")
         return
     if sh("command -v cargo || (curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal)", "rustup"):
         return
@@ -103,7 +136,9 @@ def kernel_metadata(username, slug):
     """The GPU kernel's metadata, asking for the TPU instead."""
     metadata = kaggle_gpu.kernel_metadata(username, slug, slug.replace("-", " "))
     del metadata["accelerator"]
-    metadata.update({"enable_gpu": "false", "enable_tpu": "true", "machine_shape": ACCELERATOR})
+    # The pinning type keeps a CPU or GPU image from being used for the TPU machine
+    # (Kaggle/kaggle-cli issue 1197).
+    metadata.update({"enable_gpu": "false", "enable_tpu": "true", "machine_shape": ACCELERATOR, "docker_image_pinning_type": "latest"})
     return metadata
 
 
@@ -136,6 +171,15 @@ def summarize_report(out_dir, run):
         return "\n".join(lines + ["These files are from another run of the kernel (the new one did not start).", ""]), False
     lines += ["Commit %s. Stage reached: %s; probe exit code: %s." % (str(status.get("ref"))[:12], status.get("stage"), status.get("probe_exit")), ""]
     lines += ["- " + str(note) for note in status.get("notes", [])]
+    machine = status.get("machine")
+    if isinstance(machine, dict):
+        lines.append("Machine: %s CPUs, %s GB of memory, devices %s, TPU variables %s, packages %s." % (
+            machine.get("cpus"), machine.get("memory_gb"), machine.get("devices") or "none",
+            machine.get("tpu_variables") or "none", machine.get("packages") or "none"))
+    if status.get("stage") == "no-tpu":
+        lines += ["", "**Kaggle started the kernel without a TPU.** This happens: run the workflow again later. "
+                  "If it keeps happening, open the kernel on Kaggle, pick the TPU under Settings, Accelerator, and check "
+                  "that your account may use it."]
     report = load(out_dir, "probe.json")
     ok = False
     if isinstance(report, dict) and report.get("results"):

@@ -8,6 +8,8 @@ import io
 import json
 import os
 import shutil
+import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -49,6 +51,7 @@ class PrepareTests(Case):
         metadata = json.loads(self.read("kernel-metadata.json"))
         self.assertEqual((metadata["enable_tpu"], metadata["enable_gpu"], metadata["machine_shape"]), ("true", "false", "TpuV5E8"))
         self.assertNotIn("accelerator", metadata)
+        self.assertEqual(metadata["docker_image_pinning_type"], "latest")
         self.assertEqual(metadata["id"], "u/midman-tpu-probe")
         script = self.read("script.py")
         compile(script, "script.py", "exec")
@@ -67,6 +70,54 @@ class PrepareTests(Case):
             self.assertEqual(code, 2, extra)
             self.assertIn("kaggle_tpu:", err)
             self.assertFalse(os.path.exists(os.path.join(self.dir, "k")), extra)
+
+
+class KernelRunTests(Case):
+    """The written kernel script run here, where there is no TPU."""
+
+    def kernel(self, **env):
+        script = os.path.join(self.dir, "script.py")
+        with open(script, "w") as f:
+            f.write(kt.kernel_script(os.path.join(self.dir, "no-repo"), "a" * 40, "--gflop 1", "1.1"))
+        clean = {k: v for k, v in os.environ.items() if "TPU" not in k}
+        clean.update({"MIDMAN_OUT": self.dir, "MIDMAN_WORK": os.path.join(self.dir, "work")}, **env)
+        subprocess.run([sys.executable, script], env=clean, capture_output=True, timeout=120, check=True)
+        with open(os.path.join(self.dir, "status.json")) as f:
+            return json.load(f)
+
+    def test_without_a_tpu_it_stops_at_once_and_says_what_the_machine_is(self):
+        status = self.kernel()
+        if status["machine"]["devices"] or status["plugin"]:
+            self.skipTest("this machine has an accelerator")
+        self.assertEqual((status["stage"], status["ok"]), ("no-tpu", False))
+        self.assertGreater(status["machine"]["cpus"], 0)
+        self.assertEqual(status["machine"]["tpu_variables"], [])
+        text, ok = kt.summarize_report(self.dir, "1.1")
+        self.assertFalse(ok)
+        self.assertIn("without a TPU", text)
+        self.assertIn("Machine: ", text)
+
+    def test_a_tpu_without_the_library_gets_it_installed(self):
+        # A stand-in pip that writes a `libtpu` package, so nothing is downloaded.
+        fake = os.path.join(self.dir, "fake")
+        os.makedirs(os.path.join(fake, "pip"))
+        with open(os.path.join(fake, "pip", "__init__.py"), "w") as f:
+            f.write("")
+        with open(os.path.join(fake, "pip", "__main__.py"), "w") as f:
+            f.write("import os, sys\n"
+                    "assert sys.argv[1:] == ['install', '-q', 'libtpu'], sys.argv\n"
+                    "folder = os.path.join(%r, 'libtpu')\n"
+                    "os.makedirs(folder, exist_ok=True)\n"
+                    "so = os.path.join(folder, 'libtpu.so')\n"
+                    "open(so, 'w').close()\n"
+                    "open(os.path.join(folder, '__init__.py'), 'w').write('def get_library_path():\\n    return %%r\\n' %% so)\n" % fake)
+        status = self.kernel(TPU_NAME="stand-in", PYTHONPATH=fake)
+        if "import libtpu" not in " ".join(status["notes"]):
+            self.skipTest("this machine has libtpu already")
+        self.assertEqual(status["machine"]["tpu_variables"], ["TPU_NAME"])
+        self.assertEqual(status["plugin"], os.path.join(fake, "libtpu", "libtpu.so"))
+        # It goes on to the build stages; the repository here does not exist.
+        self.assertIn(status["stage"], ("rustup", "clone"))
 
 
 class SummarizeTests(Case):
@@ -116,7 +167,7 @@ class WorkflowTests(unittest.TestCase):
     def test_the_workflow_uses_the_two_scripts(self):
         with open(os.path.join(ROOT, ".github", "workflows", "tpu-probe.yml")) as f:
             text = f.read()
-        for piece in ("kaggle_tpu.py prepare", "kaggle_gpu.py push", "kaggle_gpu.py wait", "kaggle_tpu.py summarize", "SLUG: midman-tpu-probe", '--shapes="$SHAPES"'):
+        for piece in ("kaggle_tpu.py prepare", "kaggle_gpu.py push", "kaggle_gpu.py wait", "kaggle_tpu.py summarize", "SLUG: midman-tpu-probe", '--shapes="$SHAPES"', "kaggle quota", "kaggle kernels pull"):
             self.assertIn(piece, text)
 
 
