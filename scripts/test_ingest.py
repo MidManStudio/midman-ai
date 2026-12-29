@@ -2783,7 +2783,8 @@ class ProseTests(unittest.TestCase):
         with open(os.path.join(here, "data", "manifest.txt"), encoding="utf-8") as handle:
             records = ingest.read_manifest(handle.read())
         books = [r for r in records if r["id"].startswith("standardebooks/")]
-        self.assertEqual(len(books), 11)
+        self.assertEqual(len(books), 31)
+        self.assertEqual(len({r["id"] for r in books}), 31)
         for record in books:
             self.assertEqual((record["license"], record["category"]), ("CC0-1.0", "english"), record["id"])
         self.assertTrue(any(ingest.is_holdout(r["id"], 5, 1) for r in books))

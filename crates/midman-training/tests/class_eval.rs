@@ -55,7 +55,10 @@ impl Fixture {
         // a few sequences, in two files of one set and one of another.
         let eos = tokenizer.special_id("<|endoftext|>").unwrap();
         let vocab = u32::try_from(tokenizer.vocab_size()).unwrap();
-        let ids: Vec<u32> = CODE.repeat(12).bytes().map(u32::from).chain([eos]).collect();
+        // The code twelve times, each followed by the highest byte and ended by the end-of-text
+        // token: the last byte token and the first special one are next to each other.
+        let ids: Vec<u32> =
+            (0..12).flat_map(|_| CODE.bytes().map(u32::from).chain([255, eos])).collect();
         for (set, parts) in [("held-rust-code", 2), ("held-shell-code", 1)] {
             let set_dir = dir.join("shards").join(set);
             std::fs::create_dir_all(&set_dir).unwrap();
@@ -106,15 +109,17 @@ fn run(f: &Fixture, extra: &[&str]) -> Output {
         .unwrap()
 }
 
-/// `kind -> (tokens, loss, top1)` of one set in a TSV.
-fn rows(tsv: &str, set: &str) -> BTreeMap<String, (u64, f32, f32)> {
+/// `kind -> (tokens, loss, top1, bytes)` of one set in a TSV.
+fn rows(tsv: &str, set: &str) -> BTreeMap<String, (u64, f32, f32, u64)> {
     tsv.lines()
         .skip(1)
         .filter_map(|line| {
             let cols: Vec<&str> = line.split('\t').collect();
             (cols[0] == set).then(|| {
                 let num = |s: &str| if s == "-" { f32::NAN } else { s.parse().unwrap() };
-                (cols[1].to_string(), (cols[2].parse().unwrap(), num(cols[3]), num(cols[4])))
+                let count = |s: &str| s.parse().unwrap();
+                let row = (count(cols[2]), num(cols[3]), num(cols[4]), count(cols[5]));
+                (cols[1].to_string(), row)
             })
         })
         .collect()
@@ -150,7 +155,13 @@ fn the_program_writes_a_table_for_each_set_and_its_all_row_is_the_trainers_loss(
     for (set, dir) in [("rust-code", "held-rust-code"), ("shell-code", "held-shell-code")] {
         let want = evaluate_model(&model, &sequences(&f.set(dir), 16), 4, 3).unwrap();
         let table = rows(&tsv, set);
-        let (tokens, loss, _) = table["all"];
+        let (tokens, loss, _, bytes) = table["all"];
+        // Every token here is one byte or the end of a text, which is none.
+        assert!(bytes > 0 && bytes < tokens, "{set}: {bytes} bytes, {tokens} tokens");
+        assert_eq!(table.iter().filter(|(k, _)| *k != "all").map(|(_, v)| v.3).sum::<u64>(), bytes);
+        let bits = f64::from(loss) * tokens as f64 / std::f64::consts::LN_2 / bytes as f64;
+        let line = format!("Bits per byte (all): **{bits:.3}**, over {bytes} bytes of text");
+        assert!(stdout.contains(&line), "{line}: {stdout}");
         assert_eq!(tokens, want.tokens, "{set}");
         assert!((loss - want.loss).abs() < 1e-4, "{set}: {loss} vs {}", want.loss);
         // The code has braces, parentheses and words: those kinds are present; the kinds add up.
@@ -189,12 +200,17 @@ fn a_bytes_only_vocabulary_puts_each_byte_in_the_kind_of_its_character() {
     let data = sequences(&f.set("held-shell-code"), 16);
     // With a batch of one and more batches than windows, every window is read: the targets are
     // every token but the first of each.
-    let mut closers = 0u64;
+    let (mut closers, mut text, mut ends) = (0u64, 0u64, 0u64);
     for i in 0..data.len() {
         let window = data.window(i).unwrap();
         closers += window[1..].iter().filter(|&&t| t == u32::from(b'}')).count() as u64;
+        text += window[1..].iter().filter(|&&t| t < 256).count() as u64;
+        ends += window[1..].iter().filter(|&&t| t >= 256).count() as u64;
     }
     assert_eq!(table["close brace"].0, closers, "every `}}` target, and no other token");
+    // The end-of-text tokens are predicted and counted, and their names are not bytes of text.
+    assert!(ends > 0);
+    assert_eq!((table["all"].0, table["all"].3), (text + ends, text));
 }
 
 #[test]

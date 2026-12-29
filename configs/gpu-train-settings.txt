@@ -3,8 +3,9 @@
 # devices, and the data inputs of train.yml (request_percent, manifest, max_source_share,
 # holdout_percent, quality_filter, near_dup, min_code_kb, fim_rate).
 #
-# This first set is the two-card speed run on the phrased corpus. The values are choices, not
-# measurements: change them here.
+# This set is the run on more data: four times the code of the runs before it (the held-out
+# loss of Rust code stopped falling at about step 11,500 of 16,000 on 30 MB). The values are
+# choices, not measurements: change them here.
 
 preset = mini
 steps = 16000
@@ -14,10 +15,10 @@ minutes = 30
 devices = 2
 max_lr = 2e-3
 seed = 1
-code_mb = 30
-# 8 MB of documentation, half of it English books: about a tenth of the whole run.
-docs_mb = 8
+code_mb = 120
+# 21 MB of documentation, 16 of it English books: about an eighth of the whole run.
+docs_mb = 21
 vocab = 4096
-reserve = code:synth=50 docs:english=50
+reserve = code:synth=15 code:shell=10 docs:english=80
 # Percent of the in-house corpus written as a request or with an example (0 = none).
 request_percent = 40

@@ -10,6 +10,11 @@
 //! anything else) and reports, for each kind, the loss in nats and how often the model's first
 //! choice was the right token (top-1 accuracy).
 //!
+//! A loss for each token depends on the vocabulary: a token of a larger one stands for more
+//! text and is harder to predict. The report therefore also counts the bytes of text the
+//! targets stand for, so the loss can be read in bits per byte
+//! ([`ClassLoss::bits_per_byte`]), which two vocabularies can be compared by.
+//!
 //! A kind is a property of the *target* token's bytes, so a table is made from the bytes of
 //! each token of the vocabulary ([`ClassTable::standard`]). The kinds do not overlap, so their
 //! tokens add up to all of them and their losses (weighted by tokens) to the loss of all.
@@ -66,15 +71,19 @@ pub fn classify(bytes: &[u8]) -> usize {
 pub struct ClassTable {
     names: Vec<String>,
     of: Vec<usize>,
+    /// The bytes of text each token stands for: zeros in a table of kinds of your own.
+    lengths: Vec<usize>,
 }
 
 impl ClassTable {
     /// The standard kinds ([`STANDARD_CLASSES`]) of the tokens whose bytes are given, one entry
-    /// for each id in order.
+    /// for each id in order. The number of bytes of an entry is what the token counts for in
+    /// bits per byte, so give no bytes for a token that is not text, such as a special one.
     pub fn standard(token_bytes: &[Vec<u8>]) -> ClassTable {
         ClassTable {
             names: STANDARD_CLASSES.iter().map(|n| (*n).to_string()).collect(),
             of: token_bytes.iter().map(|b| classify(b)).collect(),
+            lengths: token_bytes.iter().map(Vec::len).collect(),
         }
     }
 
@@ -93,7 +102,8 @@ impl ClassTable {
                 names.len()
             )));
         }
-        Ok(ClassTable { names, of })
+        let lengths = vec![0; of.len()];
+        Ok(ClassTable { names, of, lengths })
     }
 
     /// The names of the kinds.
@@ -119,11 +129,24 @@ pub struct ClassLoss {
     pub name: String,
     /// How many tokens of this kind were predicted.
     pub tokens: u64,
+    /// How many bytes of text those tokens stand for (0 if the table does not say).
+    pub bytes: u64,
     /// The mean loss on them, in nats. NaN if there were none.
     pub loss: f32,
     /// The share of them that the model's first choice got right, from 0 to 1. NaN if there
     /// were none.
     pub top1: f32,
+}
+
+impl ClassLoss {
+    /// The loss as bits for each byte of text the tokens stand for: the same unit whatever the
+    /// vocabulary. NaN if they stand for no text.
+    pub fn bits_per_byte(&self) -> f64 {
+        if self.bytes == 0 {
+            return f64::NAN;
+        }
+        f64::from(self.loss) * self.tokens as f64 / std::f64::consts::LN_2 / self.bytes as f64
+    }
 }
 
 /// The loss of a model by kind of token on one set of data.
@@ -140,6 +163,7 @@ struct Acc {
     tokens: u64,
     nll: f64,
     hits: u64,
+    bytes: u64,
 }
 
 impl Acc {
@@ -150,7 +174,7 @@ impl Acc {
         } else {
             ((self.nll / n) as f32, (self.hits as f64 / n) as f32)
         };
-        ClassLoss { name: name.to_string(), tokens: self.tokens, loss, top1 }
+        ClassLoss { name: name.to_string(), tokens: self.tokens, bytes: self.bytes, loss, top1 }
     }
 }
 
@@ -195,6 +219,8 @@ fn accumulate(
         slot.tokens += 1;
         slot.nll += nll;
         slot.hits += u64::from(best == target);
+        // As long as `of`, which had the target.
+        slot.bytes += table.lengths[target] as u64;
     }
     Ok(())
 }
@@ -205,6 +231,7 @@ fn report_of(table: &ClassTable, acc: &[Acc]) -> ClassReport {
         all.tokens += a.tokens;
         all.nll += a.nll;
         all.hits += a.hits;
+        all.bytes += a.bytes;
     }
     ClassReport {
         all: all.into_loss("all"),
@@ -261,7 +288,7 @@ fn number(value: f32, digits: usize, scale: f32) -> String {
 }
 
 /// A Markdown table of a report for the held-out set `set`: each kind with its share of the
-/// tokens, its loss and its top-1 accuracy.
+/// tokens, its loss and its top-1 accuracy, and under it the loss of all in bits per byte.
 pub fn render_markdown(set: &str, report: &ClassReport) -> String {
     let mut out = format!(
         "### Loss by kind of token, {set}\n\n| kind | tokens | share | loss | top-1 |\n|---|---|---|---|---|\n"
@@ -279,22 +306,32 @@ pub fn render_markdown(set: &str, report: &ClassReport) -> String {
             percent(row.top1)
         );
     }
+    if report.all.bytes > 0 {
+        let _ = writeln!(
+            out,
+            "\nBits per byte (all): **{:.3}**, over {} bytes of text, {:.2} bytes a token.",
+            report.all.bits_per_byte(),
+            report.all.bytes,
+            report.all.bytes as f64 / report.all.tokens as f64
+        );
+    }
     out
 }
 
-/// Tab-separated lines of reports: a header, then for each set and kind its tokens, loss and
-/// top-1 accuracy (`-` where there were no tokens of the kind).
+/// Tab-separated lines of reports: a header, then for each set and kind its tokens, loss,
+/// top-1 accuracy (`-` where there were no tokens of the kind) and bytes of text.
 pub fn render_tsv(sets: &[(String, ClassReport)]) -> String {
-    let mut out = String::from("set\tkind\ttokens\tloss\ttop1\n");
+    let mut out = String::from("set\tkind\ttokens\tloss\ttop1\tbytes\n");
     for (set, report) in sets {
         for row in std::iter::once(&report.all).chain(&report.classes) {
             let _ = writeln!(
                 out,
-                "{set}\t{}\t{}\t{}\t{}",
+                "{set}\t{}\t{}\t{}\t{}\t{}",
                 row.name,
                 row.tokens,
                 number(row.loss, 6, 1.0),
-                number(row.top1, 6, 1.0)
+                number(row.top1, 6, 1.0),
+                row.bytes
             );
         }
     }
@@ -438,10 +475,37 @@ mod tests {
         assert!(md.contains("| all | 1 | 100.0% | 1.099 | 100.0% |"), "{md}");
         assert!(md.contains("| a | 1 | 100.0% | 1.099 | 100.0% |"), "{md}");
         assert!(md.contains("| b | 0 | 0.0% | - | - |"), "{md}");
+        // A table of your own says nothing about bytes, so there is no line for them.
+        assert!(!md.contains("Bits per byte"), "{md}");
         let tsv = render_tsv(&[("rust-code".to_string(), report)]);
         let lines: Vec<&str> = tsv.lines().collect();
-        assert_eq!(lines[0], "set\tkind\ttokens\tloss\ttop1");
-        assert_eq!(lines[1], "rust-code\tall\t1\t1.098612\t1.000000");
-        assert_eq!(lines[3], "rust-code\tb\t0\t-\t-");
+        assert_eq!(lines[0], "set\tkind\ttokens\tloss\ttop1\tbytes");
+        assert_eq!(lines[1], "rust-code\tall\t1\t1.098612\t1.000000\t0");
+        assert_eq!(lines[3], "rust-code\tb\t0\t-\t-\t0");
+    }
+
+    #[test]
+    fn bits_per_byte_count_the_bytes_of_the_targets() {
+        // Token 0 is two bytes, token 1 is three, token 2 stands for no text.
+        let table = ClassTable::standard(&[b"}}".to_vec(), b"abc".to_vec(), Vec::new()]);
+        let mut acc = vec![Acc::default(); table.names().len()];
+        // Two batches, so the bytes add up over them.
+        accumulate(&[0.0; 6], 3, &[0, 1], &table, &mut acc).unwrap();
+        accumulate(&[0.0; 3], 3, &[2], &table, &mut acc).unwrap();
+        let report = report_of(&table, &acc);
+        assert_eq!((report.all.tokens, report.all.bytes), (3, 5));
+        // Each position costs log2 3 bits; the token with no text costs them and adds no byte.
+        let want = 3.0 * 3.0f64.log2() / 5.0;
+        assert!((report.all.bits_per_byte() - want).abs() < 1e-6);
+        assert_eq!(report.classes[0].bytes, 2);
+        assert_eq!(report.classes[4].bytes, 3);
+        assert_eq!((report.classes[5].tokens, report.classes[5].bytes), (1, 0));
+        assert!(report.classes[5].bits_per_byte().is_nan());
+        let md = render_markdown("x", &report);
+        let line =
+            "|\n\nBits per byte (all): **0.951**, over 5 bytes of text, 1.67 bytes a token.\n";
+        assert!(md.ends_with(line), "{md}");
+        let tsv = render_tsv(&[("x".to_string(), report)]);
+        assert_eq!(tsv.lines().nth(1), Some("x\tall\t3\t1.098612\t0.333333\t5"));
     }
 }

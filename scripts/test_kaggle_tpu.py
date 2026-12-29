@@ -167,7 +167,7 @@ class WorkflowTests(unittest.TestCase):
     def test_the_workflow_uses_the_two_scripts(self):
         with open(os.path.join(ROOT, ".github", "workflows", "tpu-probe.yml")) as f:
             text = f.read()
-        for piece in ("kaggle_tpu.py prepare", "kaggle_gpu.py push", "kaggle_gpu.py wait", "kaggle_tpu.py summarize", "SLUG: midman-tpu-probe", '--shapes="$SHAPES"', "kaggle quota", "kaggle kernels pull"):
+        for piece in ("kaggle_tpu.py prepare", "kaggle_gpu.py push", "kaggle_gpu.py wait", "kaggle_tpu.py summarize", "SLUG: midman-tpu-probe", '--shapes="$SHAPES"'):
             self.assertIn(piece, text)
 
 

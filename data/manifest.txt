@@ -4031,3 +4031,143 @@ revision: 5447d8de80a503d7e0c5378f8690fabc547754dc
 license: CC0-1.0
 fetched: 2026-12-23
 category: english
+
+id: standardebooks/adam-smith_the-wealth-of-nations
+url: https://github.com/standardebooks/adam-smith_the-wealth-of-nations
+revision: 11f215305837f285cb18b7f3bd475b7a4b448652
+license: CC0-1.0
+fetched: 2026-12-29
+category: english
+
+id: standardebooks/anthony-trollope_barchester-towers
+url: https://github.com/standardebooks/anthony-trollope_barchester-towers
+revision: f1fae00bebaf6cb7bb7ec3fd2b95c0409a8f1216
+license: CC0-1.0
+fetched: 2026-12-29
+category: english
+
+id: standardebooks/charles-dickens_great-expectations
+url: https://github.com/standardebooks/charles-dickens_great-expectations
+revision: deff5fe62fd63779be728da541874268a0ba6458
+license: CC0-1.0
+fetched: 2026-12-29
+category: english
+
+id: standardebooks/david-hume_an-enquiry-concerning-human-understanding
+url: https://github.com/standardebooks/david-hume_an-enquiry-concerning-human-understanding
+revision: 13d5bae33919925dbbafbb81debc18bcaf6dbb49
+license: CC0-1.0
+fetched: 2026-12-29
+category: english
+
+id: standardebooks/frederick-douglass_narrative-of-the-life-of-frederick-douglass
+url: https://github.com/standardebooks/frederick-douglass_narrative-of-the-life-of-frederick-douglass
+revision: c6d67391bc74e7d685d346da5289221f22dc1da2
+license: CC0-1.0
+fetched: 2026-12-29
+category: english
+
+id: standardebooks/g-k-chesterton_orthodoxy
+url: https://github.com/standardebooks/g-k-chesterton_orthodoxy
+revision: 6d8cb0743a56b39e1143a64b9282ad9fd4066188
+license: CC0-1.0
+fetched: 2026-12-29
+category: english
+
+id: standardebooks/henry-david-thoreau_walden
+url: https://github.com/standardebooks/henry-david-thoreau_walden
+revision: 73623f64b08fbb42c5c5fee2a057f3e5e8b69dfa
+license: CC0-1.0
+fetched: 2026-12-29
+category: english
+
+id: standardebooks/jane-austen_emma
+url: https://github.com/standardebooks/jane-austen_emma
+revision: 68be953da29805a3f0474027f65727c917064c03
+license: CC0-1.0
+fetched: 2026-12-29
+category: english
+
+id: standardebooks/john-dewey_democracy-and-education
+url: https://github.com/standardebooks/john-dewey_democracy-and-education
+revision: 6eb22c94584b4c8bc1f3cf4c9e5ae4dc8a16460b
+license: CC0-1.0
+fetched: 2026-12-29
+category: english
+
+id: standardebooks/louisa-may-alcott_little-women
+url: https://github.com/standardebooks/louisa-may-alcott_little-women
+revision: 279cdbb9a6885afd1b1321d8c1b687d6448199cf
+license: CC0-1.0
+fetched: 2026-12-29
+category: english
+
+id: standardebooks/marcus-aurelius_meditations_george-long
+url: https://github.com/standardebooks/marcus-aurelius_meditations_george-long
+revision: a8e3ffe8052874d427f01713512837829495b5f4
+license: CC0-1.0
+fetched: 2026-12-29
+category: english
+
+id: standardebooks/niccolo-machiavelli_the-prince_w-k-marriott
+url: https://github.com/standardebooks/niccolo-machiavelli_the-prince_w-k-marriott
+revision: 1a008dafc26c8b03897c6dcc96faf383c81acc96
+license: CC0-1.0
+fetched: 2026-12-29
+category: english
+
+id: standardebooks/plato_dialogues_benjamin-jowett
+url: https://github.com/standardebooks/plato_dialogues_benjamin-jowett
+revision: 571dd78b4d860bc460b648c4f1b16c2423b6ed96
+license: CC0-1.0
+fetched: 2026-12-29
+category: english
+
+id: standardebooks/ralph-waldo-emerson_essays
+url: https://github.com/standardebooks/ralph-waldo-emerson_essays
+revision: f548b7063f2efaabd86b9f809d22f893e561aa10
+license: CC0-1.0
+fetched: 2026-12-29
+category: english
+
+id: standardebooks/sun-tzu_the-art-of-war_lionel-giles
+url: https://github.com/standardebooks/sun-tzu_the-art-of-war_lionel-giles
+revision: f763308d74dd6a53d36044aa734f07f18a9dc9f6
+license: CC0-1.0
+fetched: 2026-12-29
+category: english
+
+id: standardebooks/thorstein-veblen_the-theory-of-the-leisure-class
+url: https://github.com/standardebooks/thorstein-veblen_the-theory-of-the-leisure-class
+revision: 25fd56bd154d8b71da68b52d647c19bdcb475e40
+license: CC0-1.0
+fetched: 2026-12-29
+category: english
+
+id: standardebooks/w-e-b-du-bois_the-souls-of-black-folk
+url: https://github.com/standardebooks/w-e-b-du-bois_the-souls-of-black-folk
+revision: 8d08a952173c081c5c73486f679e479701109992
+license: CC0-1.0
+fetched: 2026-12-29
+category: english
+
+id: standardebooks/wilkie-collins_the-moonstone
+url: https://github.com/standardebooks/wilkie-collins_the-moonstone
+revision: f5d95ead09e1be3bbfdbd1de783dc5058846732a
+license: CC0-1.0
+fetched: 2026-12-29
+category: english
+
+id: standardebooks/wilkie-collins_the-woman-in-white
+url: https://github.com/standardebooks/wilkie-collins_the-woman-in-white
+revision: c310078fda7656e47f7e97e46836f43ba6552e9b
+license: CC0-1.0
+fetched: 2026-12-29
+category: english
+
+id: standardebooks/william-james_pragmatism
+url: https://github.com/standardebooks/william-james_pragmatism
+revision: 0a04c1d82b0d4c736f341f4e4d5ba417b82028a8
+license: CC0-1.0
+fetched: 2026-12-29
+category: english

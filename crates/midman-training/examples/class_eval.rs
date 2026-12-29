@@ -4,7 +4,7 @@
 // ============================================================================
 //! How well a trained model predicts each kind of token: the held-out loss and the top-1
 //! accuracy for closing braces, closing parentheses, opening braces, whitespace, words and the
-//! rest.
+//! rest, and for each set the loss in bits per byte of text.
 //!
 //! ```text
 //! cargo run --release -p midman-training --example class_eval -- \
@@ -147,8 +147,14 @@ fn run() -> Result<(), String> {
             tokenizer.vocab_size()
         ));
     }
+    // The special tokens are the last ids. They are not text of a file, so they are given no
+    // bytes: their loss counts in bits per byte and their names do not.
+    let first_special = vocab - tokenizer.special_tokens().len();
     let token_bytes: Vec<Vec<u8>> = (0..vocab)
-        .map(|id| tokenizer.token_bytes(id as u32).map(<[u8]>::to_vec).unwrap_or_default())
+        .map(|id| match tokenizer.token_bytes(id as u32) {
+            Some(bytes) if id < first_special => bytes.to_vec(),
+            _ => Vec::new(),
+        })
         .collect();
     let table = ClassTable::standard(&token_bytes);
     let config = preset.config(vocab);
