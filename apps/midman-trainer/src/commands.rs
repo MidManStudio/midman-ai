@@ -162,7 +162,10 @@ fn help(json: bool, out: &mut dyn Write) -> Result<(), TrainerError> {
     );
     page.push_str("  --markdown FILE       write the summary as Markdown\n");
     page.push_str("  --suite NAME          tasks (default: 12 functions, one phrasing each) or requests (24 functions, each asked\n");
-    page.push_str("                        four ways: plain, doc, ask, example; the report adds a table for each phrasing)\n");
+    page.push_str("                        seven ways: plain, doc, ask, example, and with the function called solve: neutral,\n");
+    page.push_str(
+        "                        neutral-ask, blind; the report adds a table for each phrasing)\n",
+    );
     page.push_str("  --no-end              never let the model end the text: it writes until the function closes or the limit,\n");
     page.push_str("                        to tell a model that cannot write a function from one that stops too early\n");
     page.push_str("  --self-check          do not use a model: check the checking (reference bodies must pass, bad ones fail)\n");

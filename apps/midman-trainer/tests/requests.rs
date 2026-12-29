@@ -104,6 +104,19 @@ fn every_example_is_true_of_the_reference_body_of_its_function() {
 }
 
 #[test]
+fn the_renamed_tests_still_tell_a_right_body_from_a_wrong_one() {
+    let judge = Judge::new(None, Backend::Bubblewrap, 60).expect("rustc, gcc and bubblewrap");
+    for style in ["neutral", "neutral-ask", "blind"] {
+        let name = format!("add/{style}");
+        let task = requests().iter().find(|t| t.name == name).unwrap();
+        let right = judge.judge(&task.source(task.reference), task.test).unwrap();
+        assert_eq!((right.compiled, right.passed), (true, Some(true)), "{name}: {right:?}");
+        let wrong = judge.judge(&task.source("a - b\n}\n"), task.test).unwrap();
+        assert_eq!((wrong.compiled, wrong.passed), (true, Some(false)), "{name}: {wrong:?}");
+    }
+}
+
+#[test]
 fn a_wrong_example_would_be_found_by_the_same_check() {
     let judge = Judge::new(None, Backend::Bubblewrap, 60).expect("rustc, gcc and bubblewrap");
     let task = requests().iter().find(|t| t.name == "add/example").unwrap();
@@ -131,9 +144,9 @@ fn the_request_suite_is_run_and_reported_for_each_phrasing() {
     assert_eq!((code, err.as_str()), (0, ""), "{out}");
     let report = json(&out);
     assert_eq!(report.get("suite").and_then(Value::as_str), Some("requests"));
-    assert_eq!(count(&report, "samples"), 96);
+    assert_eq!(count(&report, "samples"), 168);
     let tasks = report.get("tasks").and_then(Value::as_array).unwrap();
-    assert_eq!(tasks.len(), 96);
+    assert_eq!(tasks.len(), 168);
     for (task, expected) in tasks.iter().zip(requests()) {
         assert_eq!(task.get("task").and_then(Value::as_str), Some(expected.name));
     }
@@ -145,11 +158,16 @@ fn the_request_suite_is_run_and_reported_for_each_phrasing() {
         assert_eq!(styles.iter().map(|s| count(s, key)).sum::<i64>(), count(&report, key), "{key}");
     }
     assert!(styles.iter().all(|s| count(s, "samples") == 24));
+    assert_eq!(styles.len(), 7);
     // The first task is the first of the suite: seed + 1000 * task + sample is the same rule.
     let results = report.get("results").and_then(Value::as_array).unwrap();
-    assert_eq!(results.len(), 96);
+    assert_eq!(results.len(), 168);
     assert_eq!(results[0].get("task").and_then(Value::as_str), Some("add/plain"));
     assert_eq!(results[95].get("task").and_then(Value::as_str), Some("repeat_text/example"));
+    assert_eq!(results[96].get("task").and_then(Value::as_str), Some("add/neutral"));
+    assert_eq!(results[167].get("task").and_then(Value::as_str), Some("repeat_text/blind"));
+    // Sample 0 of task t has the seed 1 + 1000 t, so the old tasks have their old seeds.
+    assert_eq!(count(&results[95], "seed"), 95_001);
 }
 
 #[test]
@@ -169,12 +187,12 @@ fn the_text_and_the_markdown_have_the_table_of_phrasings_and_the_json_of_the_def
         "--markdown",
         &markdown_arg,
     ]);
-    // In text mode the progress goes to standard error: one line for each of the 96 samples.
+    // In text mode the progress goes to standard error: one line for each of the 168 samples.
     assert_eq!(code, 0, "{err}");
-    assert_eq!(err.lines().count(), 96, "{err}");
-    assert!(out.contains("samples 96 (96 tasks x 1)"), "{out}");
+    assert_eq!(err.lines().count(), 168, "{err}");
+    assert!(out.contains("samples 168 (168 tasks x 1)"), "{out}");
     assert!(out.contains("\nphrasing        n  closed  parsed  compiled  passed\n"), "{out}");
-    for style in ["plain ", "doc ", "ask ", "example "] {
+    for style in ["plain ", "doc ", "ask ", "example ", "neutral ", "neutral-ask ", "blind "] {
         assert!(out.lines().any(|l| l.starts_with(style)), "{style}: {out}");
     }
     let page = std::fs::read_to_string(&markdown).unwrap();
@@ -199,13 +217,15 @@ fn the_self_check_covers_every_prompt_of_the_suite() {
     let report = json(&out);
     assert_eq!(report.get("suite").and_then(Value::as_str), Some("requests"));
     let checks = report.get("checks").and_then(Value::as_array).unwrap();
-    // A reference for each of the 96 prompts, a syntax error and a type error.
-    assert_eq!(checks.len(), 96 + 2);
+    // A reference for each of the 168 prompts, a syntax error and a type error.
+    assert_eq!(checks.len(), 168 + 2);
     assert_eq!(count(&report, "failed"), 0);
     let first = checks[0].get("name").and_then(Value::as_str).unwrap();
     assert_eq!(first, "reference of add/plain");
     let last_reference = checks[95].get("name").and_then(Value::as_str).unwrap();
     assert_eq!(last_reference, "reference of repeat_text/example");
+    let renamed = checks[167].get("name").and_then(Value::as_str).unwrap();
+    assert_eq!(renamed, "reference of repeat_text/blind");
 }
 
 #[test]
@@ -215,6 +235,8 @@ fn the_help_page_lists_the_suite_flag_with_its_two_suites() {
     let line = out.lines().find(|l| l.contains("--suite NAME")).expect("the flag is listed");
     assert!(line.contains("tasks") && line.contains("requests"), "{line}");
     assert!(out.contains("plain, doc, ask, example"), "{out}");
+    assert!(out.contains("called solve: neutral,"), "{out}");
+    assert!(out.contains("neutral-ask, blind;"), "{out}");
 }
 
 #[test]

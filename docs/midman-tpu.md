@@ -56,7 +56,8 @@ Commands: `probe --plugin PATH [--gflop N] [--repeat N] [--only NAMES] [--json]`
 The ordinary `ci.yml` builds and tests the crate (the plugin test skips itself). `tpu-probe.yml` runs the probe on a Kaggle TPU; see `docs/ci-and-workflows.md`.
 
 ## What is not verified
-- **Never run on a TPU.** Run so far only on the CPU plugin, and the Kaggle job rehearsed with it. The first Kaggle run got a machine with no TPU (see `kaggle_tpu.py` in `docs/ci-and-workflows.md`), so whether `libtpu.so` accepts these compile options is still open.
+- **Never run on a TPU.** Run so far only on the CPU plugin, and the Kaggle job rehearsed with it. Both Kaggle runs got an ordinary CPU machine (see `tpu-probe.yml` in `docs/ci-and-workflows.md`), so whether `libtpu.so` accepts these compile options is still open. Kaggle's web editor is reported to give a real TPU (kaggle-cli issue 1197, September 2026): open the pushed kernel, pick the TPU under Settings, Accelerator, and use Save and Run All. Not tried with this account.
+- **A TPU backend is parked** until a push through the API gets a TPU: without that every training run would have to be started by hand.
 - The speeds are one chip's; the eight chips of a v5e-8 would need the work split between them, which is not built.
 - The timed run is one program that multiplies many times, so it leaves out the cost of starting programs, which a training step pays once.
 

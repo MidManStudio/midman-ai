@@ -7,15 +7,22 @@
 //!
 //! The basic tasks (`tasks.rs`) ask for twelve functions in one phrasing, so a run says little
 //! about English. This suite has twenty-four functions (the twelve of the basic tasks and
-//! twelve more) and asks for each one four ways:
+//! twelve more) and asks for each one seven ways. Four keep the function's name:
 //!
 //! - `plain`: the comment line of the basic tasks, `// Returns the sum of a and b.`;
 //! - `doc`: the same words as a doc comment, `/// Returns the sum of a and b.`;
 //! - `ask`: a request, `// Write a function that returns the sum of a and b.`;
 //! - `example`: the comment and an example, `// For example, add(2, 3) returns 5.`.
 //!
-//! The function, its signature, its reference body and its test are the same in all four, so
-//! a difference between the phrasings is a difference in what the model does with the English.
+//! The function, its signature, its reference body and its test are the same in these four.
+//! The name and the typed signature often say what to write, so three more call every function
+//! `solve` (in the signature and in the test), and only the comment can say what to do:
+//!
+//! - `neutral`: the `plain` comment;
+//! - `neutral-ask`: the `ask` comment;
+//! - `blind`: a comment that says nothing, `// Returns the result.`. It is the control: what a
+//!   model passes here, it guessed from the signature.
+//!
 //! The `plain` prompts of the twelve basic functions are the basic prompts, byte for byte, so
 //! the results of the two suites can be compared on them.
 //!
@@ -38,10 +45,34 @@ pub enum Style {
     Ask,
     /// The comment, then `// For example, add(2, 3) returns 5.`
     Example,
+    /// The comment of `plain`, and the function is called `solve`.
+    Neutral,
+    /// The comment of `ask`, and the function is called `solve`.
+    NeutralAsk,
+    /// A comment that says nothing, and the function is called `solve`.
+    Blind,
 }
 
-/// The phrasings, in the order they are run.
-pub const STYLES: [Style; 4] = [Style::Plain, Style::Doc, Style::Ask, Style::Example];
+/// The phrasings, in the order of the reports: first the four that keep the function's name.
+pub const STYLES: [Style; 7] = [
+    Style::Plain,
+    Style::Doc,
+    Style::Ask,
+    Style::Example,
+    Style::Neutral,
+    Style::NeutralAsk,
+    Style::Blind,
+];
+
+/// How many of [`STYLES`] keep the function's name. Their tasks come before all the others, so
+/// that a task of these has the number, and so the seeds, it had when they were the only ones.
+const NAMED: usize = 4;
+
+/// The name of every function in the phrasings that do not keep its own.
+const NEUTRAL_NAME: &str = "solve";
+
+/// The comment of the `blind` phrasing.
+const BLIND_COMMENT: &str = "Returns the result.";
 
 impl Style {
     /// The name in the reports and after the slash in a task name (`add/doc`).
@@ -51,7 +82,15 @@ impl Style {
             Style::Doc => "doc",
             Style::Ask => "ask",
             Style::Example => "example",
+            Style::Neutral => "neutral",
+            Style::NeutralAsk => "neutral-ask",
+            Style::Blind => "blind",
         }
+    }
+
+    /// Whether the function is called `solve` in this phrasing.
+    fn renames(self) -> bool {
+        matches!(self, Style::Neutral | Style::NeutralAsk | Style::Blind)
     }
 }
 
@@ -60,7 +99,7 @@ impl Style {
 pub enum Suite {
     /// The twelve basic tasks, one phrasing each.
     Tasks,
-    /// The request suite: twenty-four functions in four phrasings each.
+    /// The request suite: twenty-four functions in seven phrasings each.
     Requests,
 }
 
@@ -337,17 +376,43 @@ pub(crate) fn example_comment(call: &str, result: &str) -> String {
     format!("For example, {call} returns {result}.")
 }
 
+/// `text` with every call of the function `from` made a call of `to`. A method or a path of the
+/// same name (`.sum(`, `Vec::new(`) and a longer name that ends in it (`checksum(`) stay.
+fn rename_calls(text: &str, from: &str, to: &str) -> String {
+    let call = format!("{from}(");
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find(&call) {
+        out.push_str(&rest[..at]);
+        let joined = out
+            .chars()
+            .next_back()
+            .is_some_and(|c| c.is_alphanumeric() || matches!(c, '_' | '.' | ':'));
+        out.push_str(if joined { from } else { to });
+        out.push('(');
+        rest = &rest[at + call.len()..];
+    }
+    out.push_str(rest);
+    out
+}
+
 /// What the model is given to write `function` when asked in `style`.
 fn prompt(function: &Function, style: Style) -> String {
-    let (core, signature) = (function.core, function.signature);
+    let core = function.core;
+    let signature = if style.renames() {
+        rename_calls(function.signature, function.name, NEUTRAL_NAME)
+    } else {
+        function.signature.to_string()
+    };
     match style {
-        Style::Plain => format!("// {core}\n{signature}"),
+        Style::Plain | Style::Neutral => format!("// {core}\n{signature}"),
         Style::Doc => format!("/// {core}\n{signature}"),
-        Style::Ask => format!("// {}\n{signature}", ask_comment(core)),
+        Style::Ask | Style::NeutralAsk => format!("// {}\n{signature}", ask_comment(core)),
         Style::Example => format!(
             "// {core}\n// {}\n{signature}",
             example_comment(function.call, function.result)
         ),
+        Style::Blind => format!("// {BLIND_COMMENT}\n{signature}"),
     }
 }
 
@@ -356,20 +421,29 @@ fn leak(text: String) -> &'static str {
     Box::leak(text.into_boxed_str())
 }
 
-/// The tasks of the request suite: each function in every style, the styles of one function
-/// together, named `function/style`.
+/// The tasks of the request suite, named `function/style`: each function in the styles that
+/// keep its name, then each function in the styles that call it `solve`. The styles of one
+/// function are together in each of the two parts.
 pub fn requests() -> &'static [Task] {
     static ALL: OnceLock<Vec<Task>> = OnceLock::new();
     ALL.get_or_init(|| {
+        let functions = functions();
         let mut tasks = Vec::new();
-        for function in functions() {
-            for style in STYLES {
-                tasks.push(Task {
-                    name: leak(format!("{}/{}", function.name, style.name())),
-                    prompt: leak(prompt(&function, style)),
-                    reference: function.reference,
-                    test: function.test,
-                });
+        for styles in [&STYLES[..NAMED], &STYLES[NAMED..]] {
+            for function in &functions {
+                for &style in styles {
+                    let test = if style.renames() {
+                        leak(rename_calls(function.test, function.name, NEUTRAL_NAME))
+                    } else {
+                        function.test
+                    };
+                    tasks.push(Task {
+                        name: leak(format!("{}/{}", function.name, style.name())),
+                        prompt: leak(prompt(function, style)),
+                        reference: function.reference,
+                        test,
+                    });
+                }
             }
         }
         tasks
@@ -384,7 +458,7 @@ pub fn style_of(task: &str) -> Option<&str> {
 
 /// The tasks whose reference bodies the training corpus must not contain: the basic tasks and
 /// the plain prompt of each function that is not one of them. (The other phrasings have the
-/// same bodies, and their prompts begin with a longer comment, which the guard does not read.)
+/// same bodies; the guard reads neither the comment nor the name.)
 pub fn guarded() -> impl Iterator<Item = &'static Task> {
     TASKS.iter().chain(requests().iter().filter(|task| {
         style_of(task.name) == Some(Style::Plain.name())
@@ -434,6 +508,11 @@ pub fn render_styles_markdown(rows: &[(String, Rates)]) -> String {
             cell(r.passed, r.n)
         ));
     }
+    out.push_str(
+        "\n`neutral`, `neutral-ask` and `blind` call the function `solve`, so only the comment says \
+         what to do. `blind` has a comment that says nothing: what passes there was guessed from \
+         the signature.\n",
+    );
     out
 }
 
@@ -483,12 +562,17 @@ mod tests {
     #[test]
     fn every_function_is_asked_in_every_style_and_the_names_are_unique() {
         let all = requests();
-        assert_eq!(all.len(), 24 * 4);
+        assert_eq!(all.len(), 24 * 7);
         let mut names: Vec<&str> = all.iter().map(|t| t.name).collect();
         for (i, task) in all.iter().enumerate() {
-            assert!(task.name.ends_with(STYLES[i % 4].name()), "{}", task.name);
+            let style = if i < 24 * 4 { STYLES[i % 4] } else { STYLES[4 + (i - 24 * 4) % 3] };
+            assert_eq!(style_of(task.name), Some(style.name()), "{}", task.name);
             assert_eq!(task.name.matches('/').count(), 1, "{}", task.name);
         }
+        // The old tasks keep their numbers, and with them their seeds.
+        assert_eq!(all[95].name, "repeat_text/example");
+        assert_eq!(all[96].name, "add/neutral");
+        assert_eq!(all[167].name, "repeat_text/blind");
         names.sort_unstable();
         names.dedup();
         assert_eq!(names.len(), all.len());
@@ -530,6 +614,68 @@ mod tests {
     }
 
     #[test]
+    fn the_three_phrasings_without_the_name_of_a_function_are_exactly_these() {
+        let add = &requests()[96..99];
+        let signature = "pub fn solve(a: i32, b: i32) -> i32 {\n    ";
+        assert_eq!(add[0].prompt, format!("// Returns the sum of a and b.\n{signature}"));
+        assert_eq!(
+            add[1].prompt,
+            format!("// Write a function that returns the sum of a and b.\n{signature}")
+        );
+        assert_eq!(add[2].prompt, format!("// Returns the result.\n{signature}"));
+        for task in add {
+            assert_eq!(task.reference, TASKS[0].reference);
+            assert_eq!(task.test, TASKS[0].test.replace("add(", "solve("));
+        }
+    }
+
+    #[test]
+    fn a_renamed_function_leaves_its_name_only_in_a_comment_that_describes_it() {
+        let functions = functions();
+        for (i, task) in requests().iter().enumerate().skip(96) {
+            let function = &functions[(i - 96) / 3];
+            let words = |text: &str| {
+                text.split(|c: char| !(c.is_alphanumeric() || c == '_'))
+                    .filter(|word| *word == function.name)
+                    .count()
+            };
+            let signature = task.prompt.lines().nth(1).unwrap();
+            assert_eq!(words(signature), 0, "{}", task.name);
+            if task.name.ends_with("/blind") {
+                assert_eq!(words(task.prompt), 0, "{}", task.name);
+            }
+            // The test makes the calls it made before, under the new name.
+            let call = format!("{}(", function.name);
+            assert!(function.test.contains(&call), "{}", task.name);
+            assert_eq!(
+                task.test.matches("solve(").count(),
+                function.test.matches(&call).count(),
+                "{}",
+                task.name
+            );
+            assert_eq!(
+                task.test.matches("assert").count(),
+                function.test.matches("assert").count()
+            );
+        }
+    }
+
+    #[test]
+    fn renaming_changes_calls_of_the_function_and_nothing_else() {
+        assert_eq!(
+            rename_calls("sum(a) + sum(sum(b))", "sum", "solve"),
+            "solve(a) + solve(solve(b))"
+        );
+        assert_eq!(rename_calls("pub fn sum(v)", "sum", "solve"), "pub fn solve(v)");
+        for kept in
+            ["v.sum()", "i32::sum(v)", "checksum(v)", "check_sum(v)", "sum2(v)", "let sum = 1;"]
+        {
+            assert_eq!(rename_calls(kept, "sum", "solve"), kept);
+        }
+        assert_eq!(rename_calls("!sum(x)", "sum", "solve"), "!solve(x)");
+    }
+
+    #[test]
     fn the_request_and_the_example_are_worded_as_the_corpus_words_them() {
         assert_eq!(
             ask_comment("Returns the sum of a and b."),
@@ -552,8 +698,8 @@ mod tests {
 
     #[test]
     fn every_prompt_is_a_comment_and_a_signature_that_opens_the_function() {
-        for task in requests() {
-            let name = task.name.split('/').next().unwrap();
+        for (i, task) in requests().iter().enumerate() {
+            let name = if i < 96 { task.name.split('/').next().unwrap() } else { "solve" };
             assert!(task.prompt.ends_with("{\n    "), "{}", task.name);
             assert!(
                 task.prompt.starts_with("// ") || task.prompt.starts_with("/// "),
@@ -611,7 +757,7 @@ mod tests {
     #[test]
     fn the_names_of_the_styles_and_suites_round_trip() {
         let names: Vec<&str> = STYLES.iter().map(|s| s.name()).collect();
-        assert_eq!(names, ["plain", "doc", "ask", "example"]);
+        assert_eq!(names, ["plain", "doc", "ask", "example", "neutral", "neutral-ask", "blind"]);
         assert_eq!(Suite::from_name("tasks"), Some(Suite::Tasks));
         assert_eq!(Suite::from_name("requests"), Some(Suite::Requests));
         assert_eq!(Suite::from_name("Tasks"), None);
@@ -619,7 +765,7 @@ mod tests {
         assert_eq!(Suite::Tasks.name(), "tasks");
         assert_eq!(Suite::Requests.name(), "requests");
         assert_eq!(Suite::Tasks.tasks().len(), 12);
-        assert_eq!(Suite::Requests.tasks().len(), 96);
+        assert_eq!(Suite::Requests.tasks().len(), 168);
     }
 
     #[test]
@@ -646,15 +792,28 @@ mod tests {
             sample("no-style", true, true, true, true),
             sample("sum/doc", false, false, false, false),
             sample("add/example", true, true, true, true),
+            sample("add/neutral-ask", true, true, true, true),
+            sample("add/blind", true, true, true, false),
         ];
         let rows = by_style(&samples);
         let names: Vec<&str> = rows.iter().map(|(n, _)| n.as_str()).collect();
-        assert_eq!(names, ["plain", "doc", "ask", "example"]);
+        assert_eq!(names, ["plain", "doc", "ask", "example", "neutral", "neutral-ask", "blind"]);
         let counts: Vec<[usize; 5]> =
             rows.iter().map(|(_, r)| [r.n, r.closed, r.parsed, r.compiled, r.passed]).collect();
-        assert_eq!(counts, [[2, 2, 2, 1, 0], [1, 0, 0, 0, 0], [1, 1, 0, 0, 0], [2, 2, 2, 2, 2]]);
+        assert_eq!(
+            counts,
+            [
+                [2, 2, 2, 1, 0],
+                [1, 0, 0, 0, 0],
+                [1, 1, 0, 0, 0],
+                [2, 2, 2, 2, 2],
+                [0, 0, 0, 0, 0],
+                [1, 1, 1, 1, 1],
+                [1, 1, 1, 1, 0]
+            ]
+        );
         let empty = by_style(&[]);
-        assert_eq!(empty.len(), 4);
+        assert_eq!(empty.len(), 7);
         assert!(empty.iter().all(|(_, r)| r.n == 0));
     }
 
@@ -672,7 +831,10 @@ mod tests {
              plain            2       2       2         2       1\n\
              doc              2       1       0         0       0\n\
              ask              0       0       0         0       0\n\
-             example          0       0       0         0       0\n"
+             example          0       0       0         0       0\n\
+             neutral          0       0       0         0       0\n\
+             neutral-ask      0       0       0         0       0\n\
+             blind            0       0       0         0       0\n"
         );
         assert_eq!(
             render_styles_markdown(&rows),
@@ -680,10 +842,16 @@ mod tests {
              | plain | 2 | 2 (100.0%) | 2 (100.0%) | 2 (100.0%) | 1 (50.0%) |\n\
              | doc | 2 | 1 (50.0%) | 0 (0.0%) | 0 (0.0%) | 0 (0.0%) |\n\
              | ask | 0 | 0 (0.0%) | 0 (0.0%) | 0 (0.0%) | 0 (0.0%) |\n\
-             | example | 0 | 0 (0.0%) | 0 (0.0%) | 0 (0.0%) | 0 (0.0%) |\n"
+             | example | 0 | 0 (0.0%) | 0 (0.0%) | 0 (0.0%) | 0 (0.0%) |\n\
+             | neutral | 0 | 0 (0.0%) | 0 (0.0%) | 0 (0.0%) | 0 (0.0%) |\n\
+             | neutral-ask | 0 | 0 (0.0%) | 0 (0.0%) | 0 (0.0%) | 0 (0.0%) |\n\
+             | blind | 0 | 0 (0.0%) | 0 (0.0%) | 0 (0.0%) | 0 (0.0%) |\n\
+             \n`neutral`, `neutral-ask` and `blind` call the function `solve`, so only the comment \
+             says what to do. `blind` has a comment that says nothing: what passes there was \
+             guessed from the signature.\n"
         );
         let Value::Array(items) = styles_value(&rows) else { panic!("an array") };
-        assert_eq!(items.len(), 4);
+        assert_eq!(items.len(), 7);
         assert_eq!(items[0].get("style").and_then(Value::as_str), Some("plain"));
         assert_eq!(items[0].get("samples").and_then(Value::as_i64), Some(2));
         assert_eq!(items[0].get("passed").and_then(Value::as_i64), Some(1));
