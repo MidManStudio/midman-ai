@@ -41,5 +41,7 @@ midman-optim        = { path = "../../crates/midman-optim" }
 midman-data         = { path = "../../crates/midman-data" }
 midman-checkpoint   = { path = "../../crates/midman-checkpoint" }
 midman-training     = { path = "../../crates/midman-training" }
-# Bindings to the CUDA driver and NVRTC (MIT or Apache-2.0). The kernels are ours; no framework.
-cudarc = { version = "0.19", optional = true, default-features = false, features = ["std", "driver", "nvrtc", "dynamic-loading", "cuda-12020"] }
+# Bindings to the CUDA driver, NVRTC and cuBLAS (MIT or Apache-2.0). The kernels are ours; no
+# framework. cuBLAS is NVIDIA's own product, loaded if the machine has it, only for the probe to
+# measure ours against.
+cudarc = { version = "0.19", optional = true, default-features = false, features = ["std", "driver", "nvrtc", "cublas", "dynamic-loading", "cuda-12020"] }

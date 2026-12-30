@@ -26,18 +26,29 @@ What would count (a judgement, not a measurement): about 1,000 GFLOP/s or more o
 **What it does:** Collects the arguments, calls `midman_gpu::run` and exits with its code.
 
 ### `kernels.rs`
-**What it does:** The three CUDA kernels as source strings, and how each is launched. `naive`: one output for each thread, every operand read from global memory. `tiled`: the same through 32 x 32 tiles in shared memory (1024 threads in a block). `regtile`: 64 x 64 tiles of the output for each block of 16 x 16 threads, 4 x 4 outputs for each thread, `BK` = 16, the tile of `a` stored transposed in shared memory; every value read from shared memory is used four times. All are `f32`, row-major, `a` is `m x k`, `b` is `k x n`. `Kernel::grid(m, n)` gives the blocks in x (columns) and y (rows), rounded up.
+**What it does:** The matrix-product kernels the probe times, how each is launched, the strides of each way of storing an operand (`strides`), and the arguments that make `cuBLAS`, which reads matrices by columns, do the same row-major product (`by_columns`). Every kernel takes `(a, b, c, m, k, n, a_rs, a_cs, b_rs, b_cs, beta)`, the signature of the training step's `matmul`.
 
-**Decisions:**
-- **Source strings compiled by NVRTC when the program runs,** not PTX or a cubin committed to the repository: no `nvcc` is needed to build, nothing generated is stored, and the source is readable in the same file as the Rust that launches it.
-- **Plain CUDA C that is also C++.** Only `__global__`, `__shared__`, `threadIdx`, `blockIdx`, `blockDim` and `__syncthreads` are CUDA's, so `tests/kernels_host.rs` can run the kernels on the CPU with macros. That is how they were checked before any GPU was available.
-- **Three kernels, not one,** so the result says how much of the card's speed is in the kernel and how much in the hardware: if `naive` and `regtile` are close, the card is not the limit.
-- **`f32` only.** Training stays `f32` (D2). Tensor cores and half precision are a later question.
-- **Not tuned.** `regtile` is the textbook register tile; no vectorised loads, no double buffering, no autotuning. A number below the card's peak says what hand-written kernels reach without tuning, which is what the decision needs.
+| name | outputs of a thread | a block | cut along `k` |
+|---|---|---|---|
+| `train` (`matmul` of `ops.rs`) | 4 x 4 | 64 x 64 | no |
+| `pipe44-whole` | 4 x 4 | 64 x 64 | no |
+| `pipe44` | 4 x 4 | 64 x 64 | yes |
+| `pipe84` | 8 x 4 | 128 x 64 | yes |
+| `pipe88` | 8 x 8 | 128 x 128 | yes |
 
-**Tests:** 2 unit tests: the grid covers the output rounded up with columns first (including `2048 x 192` for the 64 x 64 tile: 3 across, 32 down); each kernel has its own entry point, a block of at most 1024 threads, tiles that fit the block, and shared memory under 48 KiB.
+**Decisions (drop 64):**
+- **Our own kernels, measured against NVIDIA's.** `cuBLAS` is closed; it is loaded at run time only to be timed. NVIDIA's CUTLASS library is public under BSD-3-Clause, and its loop for this generation of cards (`include/cutlass/gemm/threadblock/mma_pipelined.h`) does two things ours did not: two buffers in shared memory, so that the next tile is fetched while the current one is multiplied, and wide loads. No code of it is copied.
+- **16-byte loads** where the four numbers are side by side and aligned, one at a time otherwise (the edges). One of each operand's two strides is always 1, so there is always a side along which they are.
+- **The cut along `k`.** A step's 24 attention weight gradients are `192 x 2048` by `2048 x 192`: nine 64 x 64 blocks, on a card with 40 multiprocessors. A kernel that may be cut gets layers of blocks, each taking a part of `k` (at least 256 of it, whole steps of 16) until there are about 80 blocks. Each adds into `c` with `atomicAdd`, so `c` is first cleared (that clear is inside the time), and the last bits of a cut product can differ from run to run, as the embedding gradient's already do. A product that is not cut writes `c` and honours `beta` itself.
+- **Three thread tiles**, because what is best depends on the registers, the padding at the edges and the number of blocks, and only the card can say.
+- **The training step is unchanged.** Which kernel replaces `matmul`, if any, is decided from the probe's numbers.
+- **Plain CUDA C that is also C++**, so `tests/kernels_host.rs` runs it on the CPU.
+- **`f32` only.** Half precision on the tensor cores is a later question.
+- **The three kernels of the first probe** (`naive`, `tiled`, `regtile` with no strides) are gone: they answered whether a GPU is worth a backend, and it is one.
 
-**Tests (mutation):** 6 changes, one at a time: the grid's two axes swapped, the grid rounding down, and four changes inside the kernel source (the naive kernel with the wrong stride, the register-tiled kernel loading `a` wrongly and subtracting, the tiled kernel reading `b` transposed). All were caught: the first two by the unit test, the other four by `tests/kernels_host.rs`.
+**Checked offline (not on a card):** NVRTC 12 and `ptxas` for `compute_75` (`scripts/kernel_check.py --source`): `pipe44` 64 registers and 16 KiB of shared memory, `pipe84` 120 and 24 KiB, `pipe88` 117 and 32 KiB, nothing spilled; the PTX has `ld.global.v4.f32`.
+
+**Tests:** 4 unit tests of the grid (with and without the cut), the strides, the sources' entry points and shared memory, and `by_columns` against a column-reading product written out in the test.
 
 ### `ops.rs`
 **What it does:** The CUDA kernels of a MidMan training step as one source string (`SOURCE`), and how each is launched (`Launch`, `linear`, `matmul`, `sum_of_squares`, `attention`, `single`). Arrays are row-major `f32`; activations are `[rows, width]` with `rows = batch x time` and the heads of a row side by side. The 23 kernels: `matmul` (the register-tiled product with strides for each matrix, so one kernel gives `a x b`, `a x b^T` and `a^T x b`, and with `beta` either writes the product or adds it to what is there); `embed_fwd` and `embed_bwd`; `rmsnorm_fwd`, `rmsnorm_bwd_dx` and `rmsnorm_bwd_dw`; `rope_fwd` and `rope_bwd` (the rotation of the two halves of a head, and the turn the other way for the gradient); `attn_fwd` (causal attention, one thread for each query, an online softmax so the table of weights is never kept, grouped key/value heads; tiled in shared memory for heads of 16, 32 and 64, since drop 50), `attn_bwd_prep`, `attn_bwd_dq` and `attn_bwd_dkv`; `swiglu_fwd` and `swiglu_bwd`; `add`, `add_inplace`, `copy_f` and `zero_f`; `ce_fwd_bwd` (the loss of each row and its gradient) and `mean_f`; `sumsq` and `clip_factor` (the global norm and the clipping factor, on the card); and `adamw`. `adamw_scalars` and `decay_factor` work out on the host the numbers the optimiser kernel is given, as `midman-optim` does, and `nvrtc_arch` says which NVRTC target a card of a compute capability gets (a card older than 6.0 is refused: the kernels add doubles atomically).
@@ -170,27 +181,24 @@ What would count (a judgement, not a measurement): about 1,000 GFLOP/s or more o
 **Tests (mutation):** see the end of this file.
 
 ### `probe.rs`
-**What it does:** What to measure and how. `SHAPES` are the products of the models: `mini_attn` (2048 x 192 x 192), `mini_up` (2048 x 192 x 512), `mini_head` (2048 x 192 x 4096), `small_up` (4096 x 384 x 1024), and three squares (1024, 2048, 4096) that show what the card does when the matrices are large. `measure` times a batch of products, doubling it from one until it takes at least `--min-ms` milliseconds (default 300), and returns the seconds for one. `Findings` holds the card, every row and the CPU numbers; it says which row is the best correct one for a shape, the speedup over the CPU, and writes the table and the JSON.
+**What it does:** The shapes (drop 64: the twelve distinct matrix products of one training step of Mini on one card, with how each operand is stored and how often the step runs it, and three squares), the timing (`measure`), the findings as text or JSON, and `step_ms`: the time the step's products would take with one kernel, the sum over the twelve of the time of one times how often.
 
 **Decisions:**
-- **A row is right if its error is at most 1e-3** (relative, see `cpu.rs`); a fast kernel that is wrong measures nothing, so the best row of a shape is the fastest *correct* one, and the exit code is 1 if any kernel was wrong.
-- **The CPU is not timed above 20 billion operations** (the 4096 square, 137 billion, would take minutes on one thread for a number that is already clear).
-- **One product is run before timing starts,** so loading and caches are not in the number.
-- **The shapes are the models' own,** with the rows of a training batch (2048 for Mini, 4096 for a Small block at 16 sequences), because a GPU that is fast on big squares and slow on these is no use here.
+- **The step's own products, not stand-ins.** Forward 14.09 billion operations on each card (`q`, `k`, `v`, `o` and the output matter most), and the same again for the gradients of the inputs and of the weights: 42.28 in all. A test derives every shape and count from the Mini configuration.
+- **A total only when every one of the twelve has a right answer** for that kernel, so a subset (`--shapes`) gives none.
+- **A wrong answer is never the best,** and is marked `WRONG`.
 
-**Tests:** 9 unit tests: the operations are two for each term and the shapes are distinct and positive; the shapes are the models' matrices; a row is right up to the tolerance, inclusive; `measure` doubles the batch until the window is filled and reports one product (sizes 1, 1, 2, 4, 8 with 5 ms products); `measure` stops at the first error, whenever it comes; the CPU is timed only on shapes it can do in seconds; the best row is the fastest correct one and the speedup uses it; the text has a line for each row and marks the best and the wrong; the JSON has the device, every row and the best of each shape.
-
-**Tests (mutation):** 7 changes: the operations without the factor 2, the batch growing by one instead of doubling, the tolerance made exclusive, the best row allowed to be a wrong one, the best row the slowest, the speedup multiplied instead of divided, the CPU limit inverted. All were caught.
+**Tests:** the unit tests of the module, among them the shapes and counts against the model's configuration and the per-step total by hand.
 
 ### `gpu.rs`
-**What it does:** The CUDA side, built only with the `cuda` feature. `open` takes card 0, compiles every kernel with NVRTC and loads it; `run_shape` copies the matrices to the card, times each kernel with `measure`, copies the answer back and checks the sampled rows. The one `unsafe` call in the crate is starting a kernel (`cudarc` makes it `unsafe` because the driver trusts the arguments), with a `SAFETY` comment, and this file alone opts out of the workspace's `unsafe_code = "deny"`.
+**What it does:** The CUDA side of the probe (`cuda` feature): compiles every kernel (`train` as the whole of `ops.rs`'s source, as training compiles it), opens `cuBLAS` if it can be loaded, and for a shape uploads the operands as the shape stores them, clears `c`, times each and compares four rows of the result with the CPU's `f64` answer.
 
 **Decisions:**
-- **`cudarc` with `dynamic-loading`:** the driver and NVRTC are found when the program runs, so it builds on a machine with no CUDA. Its `cuda-12020` bindings are the oldest that fit; a newer driver offers every function of an older version.
-- **A missing driver can panic in the loader,** so `open` catches that and gives an error with the same exit code as a missing card.
-- **Optional (`cuda`, off by default):** the workspace builds, lints and tests with no external crate; only the Kaggle build asks for `cudarc` (MIT or Apache-2.0) and its one dependency `libloading`.
+- **A missing `cuBLAS` is a note, not an error.** The loader panics when the library is not there, which is caught like the driver's.
+- **`c` is cleared before each kernel,** so no kernel is checked against the answer the one before left.
+- **`unsafe` is confined here:** the launch arguments are in the order the kernels declare, and sizes and strides are checked to fit 32-bit ints.
 
-**Tests:** none that run: this file is checked by the compiler and by `tests/cli.rs` (a machine with no card gives exit 3). **Nothing here has run on a GPU** (see "What is not verified").
+**Tests:** none without a card. The strides and the `cuBLAS` arguments it uses are pure functions of `kernels.rs` and are tested; the launches themselves are not (see "What is not verified").
 
 ### `commands.rs`
 **What it does:** `probe`, `step`, `train`, `help`, `version`, parsed by hand (`train`'s flags are parsed by `train.rs`: `run` hands it everything after the word; `step` takes `--profile-steps N`), with `--json` giving one document on one line (`schema`, `command`, `ok`, and an `error` with `kind` and `message` when it failed) and the exit codes of `docs/mid-cli.md`: 0 done, 1 a kernel was wrong, 2 usage, 3 environment. `probe` takes `--shapes A,B` (labels, each once), `--min-ms N` (1 to 60000, default 300), `--skip-cpu` and `--json`. `step` runs the check of `check.rs` on the card: `--preset smoke|tiny|mini|small` (default mini; larger presets are refused because the check builds the model on the CPU too), `--vocab`, `--batch` (8), `--seq` (256), `--steps` (timed steps after the compared one, 20), `--lr` (0.003), `--seed` (1) and `--json`; exit 0 if the card trains the model right, 1 if it does not or the step fails, 3 without CUDA or a card. A number that is not a number, a preset that is not one, and every number `Spec::validate` refuses are usage errors; the flags of `probe` are refused by `step` and the reverse. Usage mistakes are found before the CUDA check, so they are the same on every build.
@@ -202,9 +210,9 @@ What would count (a judgement, not a measurement): about 1,000 GFLOP/s or more o
 **Tests (mutation):** 4 changes: the top of `--min-ms` made exclusive, the shapes not deduplicated, `version` accepting `--skip-cpu`, the environment error given exit code 1. All were caught; the first would have survived, and the test of the limits (`tests/cli.rs`) was written when it was listed, before the run.
 
 ### `tests/kernels_host.rs`
-**What it does:** Runs every CUDA kernel on the CPU before a GPU is spent on it. A C++ compiler builds the kernel source with `__global__` as nothing, `__shared__` as `static`, `threadIdx` and `blockIdx` as per-thread variables and `__syncthreads()` as a `pthread` barrier; the harness starts a real thread for every CUDA thread of a block, block after block, and compares the product with a reference in `double` on seven sizes (1 x 1 x 1, 5 x 7 x 3, 37 x 53 x 29, 64 x 64 x 64, 100 x 17 x 130, 33 x 70 x 65, 2 x 200 x 3): some divide the tiles, most do not. All three kernels are within 1e-4 on all of them. It skips, saying so, where there is no `c++` or `g++`.
+**What it does:** Compiles the probe's own kernels as C++ and runs every thread of every block (`train` is run by `ops_host.rs`): sizes that do and do not divide the tiles, each operand by rows and by columns, `beta` 0 and 0.5, the grid the kernel chooses and grids cut by hand with more layers than there are steps of `k`. The operands and `c` end at a page that may not be touched, so a read or write past a matrix stops the test. Two broken kernels (the last partial step of `k` dropped, the barrier between the two buffers removed) must fail.
 
-**Tests:** 3: every kernel is right; the harness sees a tiled kernel that drops the last partial tile (worst error above 0.01); the harness sees a register-tiled kernel that loses its closing barrier (caught within six runs: a barrier that is missing makes a thread overwrite a tile another is still reading).
+**Tests (mutation, drop 64):** 10 changes in the kernel source and 23 in the launcher's arithmetic, the probe's report and its summary, one at a time: all caught but one that changes nothing (a stride known to be 1 written as itself). `gpu.rs` is not covered.
 
 ### `tests/ops_host.rs`
 **What it does:** Runs every kernel of `ops.rs` on the CPU and compares it with the CPU model. The kernel source is built as C++ with the macros of `kernels_host.rs` (a real thread for every CUDA thread of a block; `atomicAdd` under a lock), together with a small driver. A test makes its inputs in Rust, writes them to a file, runs the driver, which launches the kernels with the geometry `ops.rs` gives, and reads the buffers back. What each kernel should write is worked out with the CPU model's own operations and their gradients from the autograd: `rms_norm`, `RotaryTables`, `causal_attention` (with the grouped heads permuted as the model does), `silu`, `cross_entropy`, `clip_global_norm`, `global_norm`, `AdamW` over three steps and `Tensor::embedding`; the product is checked against an `f64` sum. Every buffer is given one more number than it has, a guard, and a kernel that writes past the end of any array fails the test and the array is named.
@@ -302,6 +310,7 @@ What would count (a judgement, not a measurement): about 1,000 GFLOP/s or more o
 `gpu-probe.yml` builds and runs the program on a Kaggle GPU (see `docs/ci-and-workflows.md`). `gpu-train.yml` (drop 54) starts a real training run there, with the corpus made by the Train workflow's own data steps, and brings the model back in the layout of a Train artifact (`start`, `status` and `collect`). The other workflows build and test the crate without the `cuda` feature; the tests that need a C++ compiler skip where there is none.
 
 ## What is not verified
+- **The kernels of drop 64 have not run on a card,** nor has the `cuBLAS` call: correctness is shown on the CPU and by the compilers only. The probe checks each answer on the card. Whether `libcublas.so` is found on Kaggle's image is not known.
 - **The profile has never run on a card** (its table is what the first run will show), and `Device::finish` of the CUDA device is the one line of it that cannot be tested here.
 - **`train` has never run on a card.** It is tested on the host device against the CPU trainer, which says that the bookkeeping, the files and the resume are right and that the step on the device matches the CPU's; whether NVRTC accepts the kernels, how fast a whole step is and whether a long run holds is for the first card run (`midman-gpu step` in the Kaggle kernel, then `train`). The Kaggle workflow that runs `train` does not exist yet (stage 5).
 - **Neither the training kernels nor the step have run on a GPU.** Only the matrix product has (the probe, 2026-12-05, a T4). The kernels and the step are checked on the CPU, thread by thread, and the kernels compile as C++; whether NVRTC accepts them, what a step costs and whether the one-thread-for-each-row shape is fast enough are not known. `gpu.rs` and the `cudarc` calls are checked by the compiler and, for the product, by the probe, and the `Device` for a card (`cuda_device.rs`) has never run on one.
@@ -344,6 +353,9 @@ What would count (a judgement, not a measurement): about 1,000 GFLOP/s or more o
 - **`Device` could not simply be made `Send`.** The profile's wrapper (`Profiled`) shares its records through an `Rc`, so the bound is on the replica code (`D: Device + Send`, `D::Buffer: Send`) and the functions that run it, which every real device meets.
 - **A function that only the `cuda` feature calls needed a test of its own.** The naming of the cards (`names_text`) is used by `train` only with the feature, so a test build without it saw dead code; it is compiled for tests too, and a unit test checks it.
 - **Not run on a card.** See "What is not verified".
+
+### `tests/parallel_host.rs` (drop 64)
+- **A test that failed now and then.** `forward_backward_leaves_the_gradients_and_changes_nothing_else` compared two gradients bit for bit, and the embedding gradient is summed with atomics, so its last bits depend on the order the threads arrive: it passed alone 15 times of 15 and failed in one of two runs of the whole file. It now compares within 1e-5.
 
 ### `kernels.rs`, `tests/kernels_host.rs`
 - **A broken kernel that was not broken.** The first test of the harness removed a bounds check on the load of `b`, and the harness passed: an out-of-range load is multiplied by a zero from the other operand and lands in an output that is never written, so the change cannot be seen. The test now uses a kernel that really is wrong (the last partial tile is dropped), and a second one that loses a barrier.

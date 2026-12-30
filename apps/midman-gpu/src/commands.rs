@@ -237,7 +237,7 @@ fn help(json: bool, out: &mut dyn Write) -> Result<(), GpuError> {
     if json {
         let commands = Value::Array(
             [
-                ("probe", "time hand-written CUDA matrix-product kernels against the CPU kernel"),
+                ("probe", "time our CUDA matrix-product kernels against NVIDIA's and the CPU's"),
                 (
                     "step",
                     "check a whole training step on the GPU against the CPU model, and time it",
@@ -258,8 +258,8 @@ fn help(json: bool, out: &mut dyn Write) -> Result<(), GpuError> {
         return emit(out, &report("help", true, vec![("commands".to_string(), commands)]));
     }
     let mut page = String::from("midman-gpu: what is a free GPU worth to MidMan?\n\nUsage: midman-gpu <command> [flags]\n\nCommands:\n");
-    page.push_str("  probe    time hand-written CUDA matrix-product kernels on the matrices of MidMan's models\n");
-    page.push_str("           and compare them with the CPU kernel (needs a build with --features cuda and an NVIDIA GPU)\n");
+    page.push_str("  probe    time hand-written CUDA matrix-product kernels on the products of a Mini training step,\n");
+    page.push_str("           beside NVIDIA's cuBLAS and the CPU kernel (needs a build with --features cuda and an NVIDIA GPU)\n");
     page.push_str("  step     run MidMan's whole training step on the GPU: compare the loss, the gradient norm and the\n");
     page.push_str("           gradient of every parameter with the CPU model's, then time steps (needs --features cuda)\n");
     page.push_str("  train    train a model on the GPU over token shards: the CPU trainer's data, schedule, state file\n");
@@ -354,7 +354,8 @@ fn probe_with_cuda(
             KERNELS.len()
         );
     }
-    let mut findings = Findings { device, capability, rows: Vec::new(), cpu: Vec::new() };
+    let notes = gpu.without_cublas().map(str::to_string).into_iter().collect();
+    let mut findings = Findings { device, capability, rows: Vec::new(), cpu: Vec::new(), notes };
     for shape in shapes {
         let rows = crate::gpu::run_shape(&gpu, shape, min_ms).map_err(GpuError::failed)?;
         findings.rows.extend(rows);
@@ -735,6 +736,6 @@ mod tests {
 
     #[test]
     fn the_kernel_count_is_what_the_help_and_probe_talk_about() {
-        assert_eq!(KERNELS.len(), 3);
+        assert_eq!(KERNELS.len(), 5);
     }
 }

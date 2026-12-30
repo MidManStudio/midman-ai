@@ -4,11 +4,11 @@
 // ============================================================================
 //! The probe: what to measure, how to time it, and how to report it.
 //!
-//! The shapes are the matrix products of MidMan's own models (a Mini block's attention and
-//! feed-forward matrices and its output head, a Small block's, for the rows of a training
-//! batch) and two squares that show what the card does when the matrices are large. Each
-//! kernel is timed on each shape, and its answer is checked against a reference worked out on
-//! the CPU in `f64`: a fast kernel that is wrong measures nothing.
+//! The shapes are the matrix products of one training step of the Mini model, with each operand
+//! stored the way the step stores it and how often the step runs it, and three squares that show
+//! what the card does when the matrices are large. Each kernel is timed on each shape, NVIDIA's
+//! `cuBLAS` beside ours when the card's machine has it, and every answer is checked against a
+//! reference worked out on the CPU in `f64`: a fast kernel that is wrong measures nothing.
 
 use crate::cpu;
 use midman_tools::json::Value;
@@ -25,6 +25,12 @@ pub struct Shape {
     pub k: usize,
     /// Columns of the right matrix and of the result.
     pub n: usize,
+    /// Whether the left matrix is stored `k x m`, so that its transpose is what is multiplied.
+    pub a_t: bool,
+    /// Whether the right matrix is stored `n x k`.
+    pub b_t: bool,
+    /// How often one training step of the Mini model runs this product (0: it does not).
+    pub per_step: u32,
 }
 
 impl Shape {
@@ -34,16 +40,34 @@ impl Shape {
     }
 }
 
-/// The shapes, in the order they are reported. Rows are the tokens of a training batch: 2048
-/// for Mini (8 x 256), 4096 for a Small block at 16 sequences.
-pub const SHAPES: [Shape; 7] = [
-    Shape { label: "mini_attn", m: 2048, k: 192, n: 192 },
-    Shape { label: "mini_up", m: 2048, k: 192, n: 512 },
-    Shape { label: "mini_head", m: 2048, k: 192, n: 4096 },
-    Shape { label: "small_up", m: 4096, k: 384, n: 1024 },
-    Shape { label: "square_1024", m: 1024, k: 1024, n: 1024 },
-    Shape { label: "square_2048", m: 2048, k: 2048, n: 2048 },
-    Shape { label: "square_4096", m: 4096, k: 4096, n: 4096 },
+const fn shape(
+    label: &'static str,
+    (m, k, n): (usize, usize, usize),
+    (a_t, b_t): (bool, bool),
+    per_step: u32,
+) -> Shape {
+    Shape { label, m, k, n, a_t, b_t, per_step }
+}
+
+/// The shapes, in the order they are reported: the forward pass of a Mini step (width 192,
+/// feed-forward 512, vocabulary 4096, six layers, 8 x 256 = 2048 rows for each card), the
+/// gradients of the layers' inputs, the gradients of the weights, and the squares.
+pub const SHAPES: [Shape; 15] = [
+    shape("mini_attn", (2048, 192, 192), (false, false), 24),
+    shape("mini_up", (2048, 192, 512), (false, false), 12),
+    shape("mini_down", (2048, 512, 192), (false, false), 6),
+    shape("mini_head", (2048, 192, 4096), (false, true), 1),
+    shape("attn_dx", (2048, 192, 192), (false, true), 24),
+    shape("down_dx", (2048, 192, 512), (false, true), 6),
+    shape("up_dx", (2048, 512, 192), (false, true), 12),
+    shape("head_dx", (2048, 4096, 192), (false, false), 1),
+    shape("attn_dw", (192, 2048, 192), (true, false), 24),
+    shape("up_dw", (192, 2048, 512), (true, false), 12),
+    shape("down_dw", (512, 2048, 192), (true, false), 6),
+    shape("head_dw", (4096, 2048, 192), (true, false), 1),
+    shape("square_1024", (1024, 1024, 1024), (false, false), 0),
+    shape("square_2048", (2048, 2048, 2048), (false, false), 0),
+    shape("square_4096", (4096, 4096, 4096), (false, false), 0),
 ];
 
 /// The largest product, in billions of operations, the CPU is timed on: above it the CPU would
@@ -132,6 +156,8 @@ pub struct Findings {
     pub rows: Vec<Row>,
     /// The CPU's billions of operations a second for each shape, where timed.
     pub cpu: Vec<(&'static str, Option<f64>)>,
+    /// What could not be measured, and why.
+    pub notes: Vec<String>,
 }
 
 impl Findings {
@@ -159,6 +185,30 @@ impl Findings {
         Some(best.gflops / self.cpu_for(shape)?)
     }
 
+    /// The kernels that were timed, in the order of their first row.
+    pub fn kernels(&self) -> Vec<&'static str> {
+        let mut names = Vec::new();
+        for row in &self.rows {
+            if !names.contains(&row.kernel) {
+                names.push(row.kernel);
+            }
+        }
+        names
+    }
+
+    /// The milliseconds `kernel` would take for the matrix products of one training step, or
+    /// `None` if it has no right answer for one of them.
+    pub fn step_ms(&self, kernel: &str) -> Option<f64> {
+        SHAPES
+            .iter()
+            .filter(|s| s.per_step > 0)
+            .map(|s| {
+                let row = self.rows.iter().find(|r| r.shape == s.label && r.kernel == kernel)?;
+                row.correct().then_some(row.ms * f64::from(s.per_step))
+            })
+            .sum()
+    }
+
     /// A table for a person.
     pub fn text(&self) -> String {
         let mut page = format!(
@@ -166,7 +216,7 @@ impl Findings {
             self.device, self.capability.0, self.capability.1
         );
         page.push_str(
-            "shape          kernel   ms/product   GFLOP/s   error     CPU GFLOP/s   x CPU\n",
+            "shape          kernel       ms/product   GFLOP/s   error     CPU GFLOP/s   x CPU\n",
         );
         for shape in SHAPES {
             for row in self.rows.iter().filter(|r| r.shape == shape.label) {
@@ -177,7 +227,7 @@ impl Findings {
                     String::new()
                 };
                 page.push_str(&format!(
-                    "{:<14} {:<8} {:>10.3} {:>9.0}   {:<8}  {:>11}   {}{}\n",
+                    "{:<14} {:<12} {:>10.3} {:>9.0}   {:<8}  {:>11}   {}{}\n",
                     shape.label,
                     row.kernel,
                     row.ms,
@@ -188,6 +238,17 @@ impl Findings {
                     if row.correct() { "" } else { "  WRONG" }
                 ));
             }
+        }
+        let steps: Vec<(&str, f64)> =
+            self.kernels().into_iter().filter_map(|k| Some((k, self.step_ms(k)?))).collect();
+        if !steps.is_empty() {
+            page.push_str("the matrix products of one Mini training step on one card:\n");
+            for (kernel, ms) in steps {
+                page.push_str(&format!("  {kernel:<12} {ms:>8.1} ms\n"));
+            }
+        }
+        for note in &self.notes {
+            page.push_str(&format!("note: {note}\n"));
         }
         page
     }
@@ -236,6 +297,24 @@ impl Findings {
             ),
             ("rows".to_string(), Value::Array(rows)),
             ("best".to_string(), Value::Array(best)),
+            (
+                "step".to_string(),
+                Value::Array(
+                    self.kernels()
+                        .into_iter()
+                        .filter_map(|k| {
+                            Some(Value::Object(vec![
+                                ("kernel".to_string(), Value::String(k.to_string())),
+                                ("ms".to_string(), num(self.step_ms(k)?)),
+                            ]))
+                        })
+                        .collect(),
+                ),
+            ),
+            (
+                "notes".to_string(),
+                Value::Array(self.notes.iter().map(|n| Value::String(n.clone())).collect()),
+            ),
         ])
     }
 }
@@ -260,13 +339,14 @@ mod tests {
                 row("square_1024", "regtile", 5000.0, 0.5),
             ],
             cpu: vec![("mini_up", Some(20.0)), ("square_1024", None)],
+            notes: Vec::new(),
         }
     }
 
     #[test]
     fn flops_are_two_for_each_term_of_the_product() {
-        assert_eq!(Shape { label: "x", m: 2, k: 3, n: 4 }.flops(), 48.0);
-        assert_eq!(SHAPES[4].flops(), 2.0 * 1024.0 * 1024.0 * 1024.0);
+        assert_eq!(shape("x", (2, 3, 4), (false, false), 0).flops(), 48.0);
+        assert_eq!(SHAPES[12].flops(), 2.0 * 1024.0 * 1024.0 * 1024.0);
         assert_eq!(gflops(2e9, 0.5), 4.0);
         assert!(SHAPES.iter().all(|s| s.m > 0 && s.k > 0 && s.n > 0));
         let mut labels: Vec<&str> = SHAPES.iter().map(|s| s.label).collect();
@@ -276,14 +356,35 @@ mod tests {
     }
 
     #[test]
-    fn the_shapes_are_the_models_own_matrices() {
+    fn the_shapes_of_a_step_are_those_of_the_mini_model() {
+        let config = midman_model_config::Preset::Mini.config(4096);
+        let (d, f, v, layers) =
+            (config.d_model, config.d_ff, config.vocab_size, config.n_layers as u32);
+        assert_eq!(config.n_kv_heads, config.n_heads, "the keys are as wide as the queries");
         let get = |label: &str| *SHAPES.iter().find(|s| s.label == label).unwrap();
-        // Mini: width 192, feed-forward 512, vocabulary 4096, 8 x 256 tokens.
-        assert_eq!((get("mini_attn").m, get("mini_attn").k, get("mini_attn").n), (2048, 192, 192));
-        assert_eq!((get("mini_up").k, get("mini_up").n), (192, 512));
-        assert_eq!((get("mini_head").k, get("mini_head").n), (192, 4096));
-        // Small: width 384, feed-forward 1024.
-        assert_eq!((get("small_up").k, get("small_up").n), (384, 1024));
+        let sizes = |label: &str| {
+            let s = get(label);
+            ((s.m, s.k, s.n), (s.a_t, s.b_t), s.per_step)
+        };
+        let rows = 2048;
+        // Forward: q, k, v and o; gate and up; down; the output, against the tied embedding.
+        assert_eq!(sizes("mini_attn"), ((rows, d, d), (false, false), 4 * layers));
+        assert_eq!(sizes("mini_up"), ((rows, d, f), (false, false), 2 * layers));
+        assert_eq!(sizes("mini_down"), ((rows, f, d), (false, false), layers));
+        assert_eq!(sizes("mini_head"), ((rows, d, v), (false, true), 1));
+        // Backward, to the inputs: by the transpose of each weight.
+        assert_eq!(sizes("attn_dx"), ((rows, d, d), (false, true), 4 * layers));
+        assert_eq!(sizes("down_dx"), ((rows, d, f), (false, true), layers));
+        assert_eq!(sizes("up_dx"), ((rows, f, d), (false, true), 2 * layers));
+        assert_eq!(sizes("head_dx"), ((rows, v, d), (false, false), 1));
+        // Backward, to the weights: the transpose of the input by the gradient.
+        assert_eq!(sizes("attn_dw"), ((d, rows, d), (true, false), 4 * layers));
+        assert_eq!(sizes("up_dw"), ((d, rows, f), (true, false), 2 * layers));
+        assert_eq!(sizes("down_dw"), ((f, rows, d), (true, false), layers));
+        assert_eq!(sizes("head_dw"), ((v, rows, d), (true, false), 1));
+        // The two gradients of a layer cost what its forward products do.
+        let total: f64 = SHAPES.iter().map(|s| s.flops() * f64::from(s.per_step)).sum();
+        assert_eq!(total, 3.0 * 14_092_861_440.0);
     }
 
     #[test]
@@ -326,13 +427,13 @@ mod tests {
 
     #[test]
     fn the_cpu_is_timed_only_on_shapes_it_can_do_in_seconds() {
-        let small = Shape { label: "s", m: 32, k: 16, n: 8 };
+        let small = shape("s", (32, 16, 8), (false, false), 0);
         assert!(cpu_gflops(&small).unwrap().unwrap() > 0.0);
-        let big = SHAPES[6];
+        let big = SHAPES[14];
         assert!(big.flops() / 1e9 > CPU_MAX_GFLOP);
         assert_eq!(cpu_gflops(&big).unwrap(), None);
         // The 2048 square is 17 billion operations, under the limit; 2 x 4096 x 4096 x 1024 is above.
-        assert!(SHAPES[5].flops() / 1e9 < CPU_MAX_GFLOP);
+        assert!(SHAPES[13].flops() / 1e9 < CPU_MAX_GFLOP);
     }
 
     #[test]
@@ -348,6 +449,47 @@ mod tests {
         let mut ok = f.clone();
         ok.rows.pop();
         assert!(ok.all_correct());
+    }
+
+    #[test]
+    fn a_steps_time_is_every_product_as_often_as_the_step_runs_it() {
+        let mut f = findings();
+        // Not every shape of a step is there, so there is no total.
+        assert_eq!(f.step_ms("regtile"), None);
+        f.rows = SHAPES.iter().map(|s| row(s.label, "one", 1.0, 0.0)).collect();
+        f.rows.extend(SHAPES.iter().map(|s| Row { ms: 0.5, ..row(s.label, "two", 2.0, 0.0) }));
+        // 24 + 12 + 6 + 1 + 24 + 6 + 12 + 1 + 24 + 12 + 6 + 1 products, the squares in none.
+        assert_eq!(f.step_ms("one"), Some(129.0));
+        assert_eq!(f.step_ms("two"), Some(64.5));
+        assert_eq!(f.kernels(), ["one", "two"]);
+        let text = f.text();
+        assert!(
+            text.contains("one Mini training step on one card:\n  one             129.0 ms\n  two              64.5 ms\n"),
+            "{text}"
+        );
+        let json = midman_tools::json::parse(&midman_tools::json::to_json(&f.json())).unwrap();
+        let steps = json.get("step").and_then(Value::as_array).unwrap();
+        assert_eq!(steps.len(), 2);
+        assert_eq!(steps[1].get("kernel").and_then(Value::as_str), Some("two"));
+        assert_eq!(steps[1].get("ms").and_then(Value::as_f64), Some(64.5));
+        // One wrong answer in a step's shape takes that kernel's total away, and only its.
+        f.rows[0].error = 1.0;
+        assert_eq!(f.step_ms("one"), None);
+        assert_eq!(f.step_ms("two"), Some(64.5));
+        // A wrong square changes nothing: no step runs it.
+        f.rows[0].error = 0.0;
+        f.rows[12].error = 1.0;
+        assert_eq!(f.step_ms("one"), Some(129.0));
+    }
+
+    #[test]
+    fn a_note_is_in_the_text_and_the_json() {
+        let mut f = findings();
+        f.notes.push("cuBLAS was not there".to_string());
+        assert!(f.text().ends_with("note: cuBLAS was not there\n"), "{}", f.text());
+        let json = midman_tools::json::parse(&midman_tools::json::to_json(&f.json())).unwrap();
+        let notes = json.get("notes").and_then(Value::as_array).unwrap();
+        assert_eq!(notes[0].as_str(), Some("cuBLAS was not there"));
     }
 
     #[test]

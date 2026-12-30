@@ -14,7 +14,7 @@
 //! The kernels (`kernels`) are CUDA C source held as strings, compiled when the program runs;
 //! the host side (`gpu`, behind the `cuda` feature) loads the driver and NVRTC at run time with
 //! the `cudarc` crate; the CPU side (`cpu`) is a reference and a timing of `midman-tensor`;
-//! `probe` times and checks every kernel on every shape. Commands: `probe`, `help`, `version`.
+//! `probe` times and checks every kernel, and NVIDIA's `cuBLAS`, on every shape. Commands: `probe`, `help`, `version`.
 //!
 //! `ops` is the next step: the CUDA kernels of a whole training step (forward, backward and
 //! the optimiser) with the launch geometry for each, tested on the CPU against the CPU model's

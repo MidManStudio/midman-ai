@@ -475,6 +475,22 @@ class SummaryTests(unittest.TestCase):
         self.assertIn("| mini_up | regtile | 1500 | 20.0 | 75x |", text)
         self.assertIn("| mini_up | naive | 0.500 | 400 | 1.0e-06 |", text)
 
+    def test_the_time_of_a_steps_products_is_shown_against_the_steps_own_kernel(self):
+        probe = dict(self.PROBE, step=[{"kernel": "train", "ms": 27.0}, {"kernel": "pipe44", "ms": 18.0}, {"kernel": "cublas", "ms": 9.0}], notes=["a note of the probe"])
+        code, text = self.summary({"stage": "done", "ok": True, "probe_exit": 0, "notes": []}, probe)
+        self.assertEqual(code, 0)
+        self.assertIn("| train | 27.0 | 1.00x |", text)
+        self.assertIn("| pipe44 | 18.0 | 1.50x |", text)
+        self.assertIn("| cublas | 9.0 | 3.00x |", text)
+        self.assertIn("- a note of the probe", text)
+        self.assertLess(text.index("| train | 27.0"), text.index("| shape | best kernel"))
+
+    def test_without_the_steps_own_kernel_there_is_no_ratio_and_without_times_no_table(self):
+        _, text = self.summary({"stage": "done", "ok": True, "probe_exit": 0, "notes": []}, dict(self.PROBE, step=[{"kernel": "cublas", "ms": 9.0}]))
+        self.assertIn("| cublas | 9.0 | - |", text)
+        _, text = self.summary({"stage": "done", "ok": True, "probe_exit": 0, "notes": []}, self.PROBE)
+        self.assertNotIn("The matrix products of one Mini training step", text)
+
     TRAIN_A = {"schema": 1, "command": "train", "ok": True, "device": "Tesla T4", "parameters": 3443136, "steps": 240, "total_steps": 2000,
                "tokens": 491520, "finished": False, "steps_taken": 240, "seconds": 15.2, "tokens_per_second": 32000.0, "last_loss": 4.5,
                "held_out": [{"name": "all", "loss": 5.1, "tokens": 16384}]}

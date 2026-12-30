@@ -127,8 +127,14 @@ fn forward_backward_leaves_the_gradients_and_changes_nothing_else() {
     assert_eq!(loss, b.loss(&inputs, &targets).unwrap());
     let report = b.step(&inputs, &targets, 0.01).unwrap();
     assert_eq!(loss, report.loss);
-    assert_eq!(a.gradients().unwrap(), b.gradients().unwrap());
-    assert!(a.gradients().unwrap().iter().any(|(_, _, g)| g.iter().any(|x| *x != 0.0)));
+    // Not bit for bit: the embedding gradient is summed with atomics, in the order the threads
+    // arrive.
+    let (ga, gb) = (a.gradients().unwrap(), b.gradients().unwrap());
+    assert_eq!(ga.len(), gb.len());
+    for ((name, _, x), (_, _, y)) in ga.iter().zip(&gb) {
+        close(name, x, y, 1e-5);
+    }
+    assert!(ga.iter().any(|(_, _, g)| g.iter().any(|x| *x != 0.0)));
 }
 
 #[test]

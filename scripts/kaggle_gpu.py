@@ -753,6 +753,19 @@ def profile_lines(profile, timing):
     return lines
 
 
+def step_mix_lines(step):
+    """The table of what the matrix products of one training step take with each kernel, and how
+    that compares with the training step's own (`train`)."""
+    if not step:
+        return []
+    own = next((s["ms"] for s in step if s.get("kernel") == "train"), None)
+    lines = ["", "The matrix products of one Mini training step on one card, by kernel (less is better):", "", "| kernel | ms | speed against `train` |", "|---|---|---|"]
+    for s in step:
+        times = "%.2fx" % (own / s["ms"]) if own and s["ms"] else "-"
+        lines.append("| %s | %.1f | %s |" % (s["kernel"], s["ms"], times))
+    return lines
+
+
 def summarize(args):
     """A Markdown report of the downloaded output; the exit code says whether the probe is good."""
     lines = ["## midman-ai GPU probe", ""]
@@ -784,6 +797,8 @@ def summarize(args):
         return 1
     device = probe.get("device", {})
     lines.append("Device: **%s** (compute capability %s.%s)" % (device.get("name"), device.get("capability_major"), device.get("capability_minor")))
+    lines += ["- " + str(note) for note in probe.get("notes", [])]
+    lines += step_mix_lines(probe.get("step") or [])
     lines += ["", "| shape | best kernel | GFLOP/s | CPU GFLOP/s | x CPU |", "|---|---|---|---|---|"]
     for best in probe.get("best", []):
         cpu = best.get("cpu_gflops")

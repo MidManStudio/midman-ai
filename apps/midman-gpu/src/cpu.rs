@@ -31,6 +31,11 @@ pub fn rows_ref(a: &[f32], b: &[f32], k: usize, n: usize, rows: &[usize]) -> Vec
     out
 }
 
+/// The columns of a `rows x cols` matrix stored by rows, one after another: its transpose.
+pub fn transpose(x: &[f32], rows: usize, cols: usize) -> Vec<f32> {
+    (0..cols).flat_map(|c| (0..rows).map(move |r| x[r * cols + c])).collect()
+}
+
 /// The whole product, worked out in `f64`.
 pub fn matmul_ref(a: &[f32], b: &[f32], m: usize, k: usize, n: usize) -> Vec<f32> {
     let rows: Vec<usize> = (0..m).collect();
@@ -87,6 +92,14 @@ mod tests {
         assert_eq!(matmul_ref(&a, &b, 2, 3, 2), [58.0, 64.0, 139.0, 154.0]);
         assert_eq!(rows_ref(&a, &b, 3, 2, &[1]), [139.0, 154.0]);
         assert_eq!(rows_ref(&a, &b, 3, 2, &[1, 0]), [139.0, 154.0, 58.0, 64.0]);
+    }
+
+    #[test]
+    fn the_transpose_reads_a_matrix_by_columns() {
+        assert_eq!(
+            transpose(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0], 2, 3),
+            [1.0, 4.0, 2.0, 5.0, 3.0, 6.0]
+        );
     }
 
     #[test]
