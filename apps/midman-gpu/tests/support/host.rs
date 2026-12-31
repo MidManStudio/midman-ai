@@ -26,6 +26,7 @@ const SERVER: &str = r#"
 #include <functional>
 
 struct dim3 { unsigned x, y, z; };
+struct alignas(16) float4 { float x, y, z, w; };
 static __thread dim3 threadIdx;
 static __thread dim3 blockIdx;
 static dim3 blockDim;
@@ -34,6 +35,7 @@ static pthread_barrier_t barrier_;
 static pthread_mutex_t atomic_lock = PTHREAD_MUTEX_INITIALIZER;
 #define __global__
 #define __device__
+#define __forceinline__ inline
 #define __shared__ static
 #define __syncthreads() pthread_barrier_wait(&barrier_)
 static float atomicAdd(float* p, float v) {
@@ -45,28 +47,29 @@ static double atomicAdd(double* p, double v) {
 
 KERNEL_SOURCE
 
-struct Job { unsigned tx, ty, bx, by; std::function<void()>* body; };
+struct Job { unsigned tx, ty, bx, by, bz; std::function<void()>* body; };
 static void* thread_main(void* p) {
     Job* job = (Job*)p;
     threadIdx.x = job->tx; threadIdx.y = job->ty; threadIdx.z = 0;
-    blockIdx.x = job->bx; blockIdx.y = job->by; blockIdx.z = 0;
+    blockIdx.x = job->bx; blockIdx.y = job->by; blockIdx.z = job->bz;
     (*job->body)();
     return nullptr;
 }
-static void launch(unsigned gx, unsigned gy, unsigned bx, unsigned by, std::function<void()> body) {
+static void launch(unsigned gx, unsigned gy, unsigned gz, unsigned bx, unsigned by, std::function<void()> body) {
     blockDim.x = bx; blockDim.y = by; blockDim.z = 1;
-    gridDim.x = gx; gridDim.y = gy; gridDim.z = 1;
+    gridDim.x = gx; gridDim.y = gy; gridDim.z = gz;
     unsigned threads = bx * by;
     pthread_attr_t attr;
     pthread_attr_init(&attr);
     pthread_attr_setstacksize(&attr, 512 * 1024);
-    for (unsigned y = 0; y < gy; y++) {
+    for (unsigned at = 0; at < gy * gz; at++) {
+        unsigned y = at % gy, z = at / gy;
         for (unsigned x = 0; x < gx; x++) {
             pthread_barrier_init(&barrier_, nullptr, threads);
             std::vector<pthread_t> ids(threads);
             std::vector<Job> jobs(threads);
             for (unsigned t = 0; t < threads; t++) {
-                jobs[t] = Job{t % bx, t / bx, x, y, &body};
+                jobs[t] = Job{t % bx, t / bx, x, y, z, &body};
                 if (pthread_create(&ids[t], &attr, thread_main, &jobs[t]) != 0) { fprintf(stderr, "cannot start a thread\n"); exit(2); }
             }
             for (unsigned t = 0; t < threads; t++) pthread_join(ids[t], nullptr);
@@ -79,7 +82,7 @@ static float f32_of(unsigned long long s) { unsigned u = (unsigned)s; float f; m
 
 static std::vector<std::vector<unsigned char>> mems;
 
-static void dispatch(unsigned k, unsigned gx, unsigned gy, unsigned bx, unsigned by, const unsigned long long* S) {
+static void dispatch(unsigned k, unsigned gx, unsigned gy, unsigned gz, unsigned bx, unsigned by, const unsigned long long* S) {
     switch (k) {
 DISPATCH
     default: fprintf(stderr, "no kernel %u\n", k); exit(2);
@@ -124,7 +127,7 @@ int main() {
             unsigned char z = (unsigned char)ok; fwrite(&z, 1, 1, stdout); fflush(stdout);
         } else if (c == 'L') {
             unsigned k = u32();
-            unsigned gx = u32(), gy = u32(), bx = u32(), by = u32();
+            unsigned gx = u32(), gy = u32(), gz = u32(), bx = u32(), by = u32();
             unsigned count = u32();
             std::vector<unsigned long long> S(count);
             for (unsigned i = 0; i < count; i++) {
@@ -132,7 +135,7 @@ int main() {
                 unsigned long long v = u64();
                 S[i] = tag == 0 ? (unsigned long long)mems.at((size_t)v).data() : v;
             }
-            dispatch(k, gx, gy, bx, by, S.data());
+            dispatch(k, gx, gy, gz, bx, by, S.data());
             ack();
         } else {
             fprintf(stderr, "bad command %d\n", c); return 2;
@@ -155,7 +158,7 @@ fn dispatch_case(kernel: Kernel) -> String {
         })
         .collect();
     format!(
-        "    case {}: launch(gx, gy, bx, by, [&]() {{ {}({}); }}); break;\n",
+        "    case {}: launch(gx, gy, gz, bx, by, [&]() {{ {}({}); }}); break;\n",
         kernel as usize,
         kernel.name(),
         args.join(", ")
@@ -366,6 +369,7 @@ impl Device for HostDevice {
             kernel as u32,
             launch.grid.0,
             launch.grid.1,
+            launch.grid.2,
             launch.block.0,
             launch.block.1,
             args.len() as u32,

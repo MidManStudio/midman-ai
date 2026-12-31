@@ -37,6 +37,7 @@ const DRIVER: &str = r#"
 #include <functional>
 
 struct dim3 { unsigned x, y, z; };
+struct alignas(16) float4 { float x, y, z, w; };
 static __thread dim3 threadIdx;
 static __thread dim3 blockIdx;
 static dim3 blockDim;
@@ -45,6 +46,7 @@ static pthread_barrier_t barrier_;
 static pthread_mutex_t atomic_lock = PTHREAD_MUTEX_INITIALIZER;
 #define __global__
 #define __device__
+#define __forceinline__ inline
 #define __shared__ static
 #define __syncthreads() pthread_barrier_wait(&barrier_)
 static float atomicAdd(float* p, float v) {
@@ -56,28 +58,29 @@ static double atomicAdd(double* p, double v) {
 
 KERNEL_SOURCE
 
-struct Job { unsigned tx, ty, bx, by; std::function<void()>* body; };
+struct Job { unsigned tx, ty, bx, by, bz; std::function<void()>* body; };
 static void* thread_main(void* p) {
     Job* job = (Job*)p;
     threadIdx.x = job->tx; threadIdx.y = job->ty; threadIdx.z = 0;
-    blockIdx.x = job->bx; blockIdx.y = job->by; blockIdx.z = 0;
+    blockIdx.x = job->bx; blockIdx.y = job->by; blockIdx.z = job->bz;
     (*job->body)();
     return nullptr;
 }
-static void launch(unsigned gx, unsigned gy, unsigned bx, unsigned by, std::function<void()> body) {
+static void launch(unsigned gx, unsigned gy, unsigned gz, unsigned bx, unsigned by, std::function<void()> body) {
     blockDim.x = bx; blockDim.y = by; blockDim.z = 1;
-    gridDim.x = gx; gridDim.y = gy; gridDim.z = 1;
+    gridDim.x = gx; gridDim.y = gy; gridDim.z = gz;
     unsigned threads = bx * by;
     pthread_attr_t attr;
     pthread_attr_init(&attr);
     pthread_attr_setstacksize(&attr, 512 * 1024);
-    for (unsigned y = 0; y < gy; y++) {
+    for (unsigned at = 0; at < gy * gz; at++) {
+        unsigned y = at % gy, z = at / gy;
         for (unsigned x = 0; x < gx; x++) {
             pthread_barrier_init(&barrier_, nullptr, threads);
             std::vector<pthread_t> ids(threads);
             std::vector<Job> jobs(threads);
             for (unsigned t = 0; t < threads; t++) {
-                jobs[t] = Job{t % bx, t / bx, x, y, &body};
+                jobs[t] = Job{t % bx, t / bx, x, y, z, &body};
                 if (pthread_create(&ids[t], &attr, thread_main, &jobs[t]) != 0) { printf("cannot start a thread\n"); exit(2); }
             }
             for (unsigned t = 0; t < threads; t++) pthread_join(ids[t], nullptr);
@@ -94,7 +97,7 @@ static double* D(const std::string& n) { return (double*)bufs.at(n).raw.data(); 
 // Launches with the geometry (gx, gy, gz, bx, by, bz) the test put in the buffer `g`.
 static void run(const std::string& g, std::function<void()> body) {
     int* a = I(g);
-    launch(a[0], a[1], a[3], a[4], body);
+    launch(a[0], a[1], a[2], a[3], a[4], body);
 }
 
 int main(int argc, char** argv) {
@@ -392,16 +395,30 @@ fn the_matrix_product_is_right_for_every_layout_every_edge_and_with_or_without_a
     if driver().is_none() {
         return;
     }
-    let sizes = [(1, 1, 1), (5, 7, 3), (37, 53, 29), (64, 64, 64), (100, 17, 130), (33, 70, 65)];
+    // The last two have a k long enough for the launch to cut it into layers.
+    let sizes = [
+        (1, 1, 1),
+        (5, 7, 3),
+        (37, 53, 29),
+        (64, 64, 64),
+        (100, 17, 130),
+        (33, 70, 65),
+        (37, 512, 29),
+        (68, 600, 72),
+    ];
+    assert_eq!(ops::matmul(68, 600, 72, 1.0).0.grid.2, 2);
     for (case, &(m, k, n)) in sizes.iter().enumerate() {
         for (trans_a, trans_b) in [(false, false), (false, true), (true, false), (true, true)] {
-            for beta in [0.0f32, 0.5] {
+            for beta in [0.0f32, 0.5, 1.0] {
                 let seed = (case * 10) as u64 + 1;
                 let a = random(m * k, seed);
                 let b = random(k * n, seed + 1);
                 // c starts as nonsense that must not be read when beta is 0.
+                let (launch, zero_first) = ops::matmul(m, k, n, beta);
                 let c0: Vec<f32> =
                     if beta == 0.0 { vec![f32::NAN; m * n] } else { random(m * n, seed + 2) };
+                // What the step does before a cut product with a beta of 0.
+                let given = if zero_first { vec![0.0; m * n] } else { c0.clone() };
                 // a' is m x k and b' is k x n; `a` and `b` hold them stored as they are or transposed.
                 let a_at = |r: usize, i: usize| if trans_a { a[i * m + r] } else { a[r * k + i] };
                 let b_at = |i: usize, j: usize| if trans_b { b[j * k + i] } else { b[i * n + j] };
@@ -425,7 +442,7 @@ fn the_matrix_product_is_right_for_every_layout_every_edge_and_with_or_without_a
                     vec![
                         floats("a", &a),
                         floats("b", &b),
-                        floats("c", &c0),
+                        floats("c", &given),
                         floats("beta", &[beta]),
                         ints(
                             "p",
@@ -439,7 +456,7 @@ fn the_matrix_product_is_right_for_every_layout_every_edge_and_with_or_without_a
                                 b_cs as i32,
                             ],
                         ),
-                        geometry("g0", ops::matmul(m, n)),
+                        geometry("g0", launch),
                     ],
                 )
                 .unwrap();

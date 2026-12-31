@@ -2,7 +2,7 @@
 // NOTICE: Full documentation, design decisions, and fix history for this file
 // live in docs/midman-gpu.md, section "tests/kernels_host.rs"
 // ============================================================================
-//! Runs the probe's CUDA kernels on the CPU before a GPU is spent on them.
+//! Runs every variant of the matrix product on the CPU before a GPU is spent on it.
 //!
 //! The kernels are plain CUDA C, so with a few macros a C++ compiler builds them: `__global__`
 //! is nothing, `__shared__` is `static`, `float4` is a struct of four floats, `atomicAdd` takes a
@@ -12,11 +12,12 @@
 //! the product with a reference worked out in `double`: on sizes that do and do not divide the
 //! tiles, with each operand stored by rows and by columns, and with and without `beta`.
 //!
-//! The kernel the training step runs (`train`) is not here: `tests/ops_host.rs` runs it.
+//! `train` is the training step's own kernel; `tests/ops_host.rs` runs it too, among the others
+//! of the step.
 //!
 //! The test needs a C++ compiler (`c++` or `g++`) and skips, saying so, where there is none.
 
-use midman_gpu::kernels::{strides, Kernel, KERNELS};
+use midman_gpu::kernels::{strides, Kernel, BLOCK, KERNELS};
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -152,7 +153,7 @@ KERNEL_RUNS
 "#;
 
 /// `(m, k, n, a_t, b_t, beta, layers)`; `layers` 0 takes the grid the kernel gives, any other
-/// number cuts `k` into that many, for kernels that may be cut.
+/// number cuts `k` into that many.
 type Case = (usize, usize, usize, bool, bool, f32, u32);
 
 const CASES: &[Case] = &[
@@ -178,14 +179,11 @@ const CASES: &[Case] = &[
     (20, 33, 70, false, true, 0.0, 7),
 ];
 
-/// The grid for a case, or `None` where the case cuts `k` and the kernel may not.
-fn grid(kernel: &Kernel, case: &Case) -> Option<(u32, u32, u32)> {
+/// The grid for a case.
+fn grid(kernel: &Kernel, case: &Case) -> (u32, u32, u32) {
     let (m, k, n, .., layers) = *case;
     let (x, y, z) = kernel.grid(m, k, n);
-    match layers {
-        0 => Some((x, y, z)),
-        _ => kernel.split.then_some((x, y, layers)),
-    }
+    (x, y, if layers == 0 { z } else { layers })
 }
 
 fn compiler() -> Option<&'static str> {
@@ -199,41 +197,37 @@ fn workdir(name: &str) -> PathBuf {
     dir
 }
 
-/// The harness with these kernels in it, each run on `cases`.
-fn harness(kernels: &[Kernel], cases: &[Case]) -> String {
-    // Two entries of the table may share a source, which may be in the file only once.
-    let mut sources: Vec<&str> = Vec::new();
-    for k in kernels {
-        if !sources.contains(&k.source) {
-            sources.push(k.source);
-        }
-    }
+/// The harness with these kernels in it, given by name and source, each run on `cases`.
+fn harness(kernels: &[(Kernel, String)], cases: &[Case]) -> String {
+    let mut sources = String::new();
     let mut runs = String::new();
-    for k in kernels {
+    for (i, (k, source)) in kernels.iter().enumerate() {
+        // Each variant calls itself `matmul`, so in one file each gets a name of its own.
+        let entry = format!("matmul_{i}");
+        sources.push_str(&source.replace("void matmul(", &format!("void {entry}(")));
         let list: Vec<String> = cases
             .iter()
-            .filter_map(|case| {
-                let (x, y, z) = grid(k, case)?;
+            .map(|case| {
+                let (x, y, z) = grid(k, case);
                 let &(m, kk, n, a_t, b_t, beta, _) = case;
                 let (at, bt) = (u8::from(a_t), u8::from(b_t));
                 let [a_rs, a_cs, b_rs, b_cs] = strides(m, kk, n, a_t, b_t);
-                Some(format!(
+                format!(
                     "{{{m}, {kk}, {n}, {at}, {bt}, {a_rs}, {a_cs}, {b_rs}, {b_cs}, {beta:?}f, {x}, {y}, {z}}}"
-                ))
+                )
             })
             .collect();
         runs.push_str(&format!(
             "    {{\n        static const Case cases[] = {{ {} }};\n        double worst = 0;\n        \
-             for (const Case& t : cases) {{ double e = run({}, {}, {}, t); if (e > worst) worst = e; }}\n        \
+             for (const Case& t : cases) {{ double e = run({entry}, {}, {}, t); if (e > worst) worst = e; }}\n        \
              printf(\"{} worst %.3e\\n\", worst);\n        if (worst > 1e-4) failures++;\n    }}\n",
             list.join(", "),
-            k.entry,
-            k.block.0,
-            k.block.1,
+            BLOCK.0,
+            BLOCK.1,
             k.name,
         ));
     }
-    HARNESS.replace("KERNEL_SOURCES", &sources.join("\n")).replace("KERNEL_RUNS", &runs)
+    HARNESS.replace("KERNEL_SOURCES", &sources).replace("KERNEL_RUNS", &runs)
 }
 
 fn run_harness(name: &str, source: &str) -> Option<(bool, String)> {
@@ -262,29 +256,22 @@ fn run_harness(name: &str, source: &str) -> Option<(bool, String)> {
     Some((ran.status.success(), text))
 }
 
-/// The kernels of the probe that are not the training step's own.
-fn pipelined() -> Vec<Kernel> {
-    KERNELS.iter().copied().filter(|k| k.name != "train").collect()
-}
-
 #[test]
-fn every_kernel_computes_the_product_however_the_operands_are_stored_and_cut() {
-    let kernels = pipelined();
-    assert_eq!(kernels.len(), 4);
+fn every_variant_computes_the_product_however_the_operands_are_stored_and_cut() {
+    let kernels: Vec<(Kernel, String)> = KERNELS.iter().map(|&k| (k, k.source())).collect();
     let Some((ok, text)) = run_harness("all", &harness(&kernels, CASES)) else { return };
-    for k in kernels {
+    for k in KERNELS {
         assert!(text.contains(&format!("{} worst", k.name)), "{} did not run:\n{text}", k.name);
     }
     assert!(ok, "a kernel is wrong:\n{text}");
 }
 
-/// `pipe44` with one piece of its source changed, run on `cases`: whether it passed.
+/// The training kernel with one piece of its source changed, run on `cases`: whether it passed.
 fn broken(name: &str, from: &str, to: &str, cases: &[Case]) -> Option<(bool, String)> {
-    let kernel = *KERNELS.iter().find(|k| k.name == "pipe44").unwrap();
-    let source = kernel.source.replacen(from, to, 1);
-    assert_ne!(source, kernel.source, "`{from}` is not in the kernel");
-    let kernel = Kernel { source: Box::leak(source.into_boxed_str()), ..kernel };
-    run_harness(name, &harness(&[kernel], cases))
+    let kernel = KERNELS[0];
+    let source = kernel.source().replacen(from, to, 1);
+    assert_ne!(source, kernel.source(), "`{from}` is not in the kernel");
+    run_harness(name, &harness(&[(kernel, source)], cases))
 }
 
 #[test]

@@ -17,7 +17,7 @@ use midman_foundation::{Error, Rng};
 use midman_gpu::device::{Arg, Device, Kernel};
 use midman_gpu::ops::Launch;
 use midman_gpu::parallel::{Replicas, MAX_DEVICES};
-use midman_gpu::step::{Hyper, SavedMoments, SavedRun, Trainer, Weights};
+use midman_gpu::step::{Hyper, Report, SavedMoments, SavedRun, Trainer, Weights};
 use midman_model::MidManModel;
 use midman_model_config::ModelConfig;
 use midman_nn::Module;
@@ -341,6 +341,35 @@ fn the_copies_of_the_model_stay_equal_to_the_last_bit() {
     }
 }
 
+// Two runs of the same steps, made separately, agree to a few units in the last place and not bit
+// for bit: the embedding gradient is summed with atomics, in the order the threads arrive.
+
+fn same_report(a: Report, b: Report) {
+    close("the loss", &[a.loss], &[b.loss], 1e-5);
+    close("the gradient norm", &[a.grad_norm], &[b.grad_norm], 1e-5);
+}
+
+type Named = Vec<(String, Vec<usize>, Vec<f32>)>;
+
+fn same_parameters(a: &Named, b: &Named) {
+    assert_eq!(a.len(), b.len());
+    for ((name, shape, x), (other, their_shape, y)) in a.iter().zip(b) {
+        assert_eq!((name, shape), (other, their_shape));
+        close(name, x, y, 1e-5);
+    }
+}
+
+type Moments = Vec<(String, Vec<f32>, Vec<f32>)>;
+
+fn same_moments(a: &Moments, b: &Moments) {
+    assert_eq!(a.len(), b.len());
+    for ((name, m, v), (other, their_m, their_v)) in a.iter().zip(b) {
+        assert_eq!(name, other);
+        close(name, m, their_m, 1e-5);
+        close(name, v, their_v, 1e-5);
+    }
+}
+
 #[test]
 fn one_device_takes_exactly_the_step_of_a_trainer() {
     let model = model(&config(), 5);
@@ -349,14 +378,20 @@ fn one_device_takes_exactly_the_step_of_a_trainer() {
     };
     for k in 0..2u64 {
         let (inputs, targets) = tokens(&config(), 2, SEQ, 40 + k);
-        assert_eq!(
+        same_report(
             t.step(&inputs, &targets, 0.01).unwrap(),
-            r.step(&inputs, &targets, 0.01).unwrap()
+            r.step(&inputs, &targets, 0.01).unwrap(),
         );
-        assert_eq!(t.loss(&inputs, &targets).unwrap(), r.loss(&inputs, &targets).unwrap());
+        let loss = |l: midman_foundation::Result<f32>| [l.unwrap()];
+        close(
+            "the loss after it",
+            &loss(t.loss(&inputs, &targets)),
+            &loss(r.loss(&inputs, &targets)),
+            1e-5,
+        );
     }
-    assert_eq!(t.parameters().unwrap(), r.parameters().unwrap());
-    assert_eq!(t.moments().unwrap(), r.moments().unwrap());
+    same_parameters(&t.parameters().unwrap(), &r.parameters().unwrap());
+    same_moments(&t.moments().unwrap(), &r.moments().unwrap());
 }
 
 #[test]
@@ -407,8 +442,8 @@ fn a_saved_run_is_put_on_every_device_and_the_next_step_is_the_same_as_without_t
         first.step(&inputs, &targets, 0.01).unwrap(),
         second.step(&inputs, &targets, 0.01).unwrap(),
     );
-    assert_eq!(a, b);
-    assert_eq!(first.parameters().unwrap(), second.parameters().unwrap());
+    same_report(a, b);
+    same_parameters(&first.parameters().unwrap(), &second.parameters().unwrap());
     // A saved run that is refused is refused before any device is changed.
     let bad = SavedRun { step: 1, weights: &w, moments: &[] };
     let before = second.replica(1).parameters().unwrap();

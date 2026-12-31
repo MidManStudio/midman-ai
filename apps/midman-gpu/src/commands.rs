@@ -736,6 +736,6 @@ mod tests {
 
     #[test]
     fn the_kernel_count_is_what_the_help_and_probe_talk_about() {
-        assert_eq!(KERNELS.len(), 5);
+        assert_eq!(KERNELS.len(), 3);
     }
 }

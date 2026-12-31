@@ -286,9 +286,13 @@ impl<D: Device> Gpu<'_, D> {
     ) -> Result<()> {
         let (a_rs, a_cs) = if a_t { (1, m) } else { (k, 1) };
         let (b_rs, b_cs) = if b_t { (1, k) } else { (n, 1) };
+        let (launch, zero_first) = ops::matmul(m, k, n, beta);
+        if zero_first {
+            self.zero(c, m * n)?;
+        }
         self.dev.launch(
             Kernel::Matmul,
-            ops::matmul(m, n),
+            launch,
             &[
                 Arg::Buffer(a),
                 Arg::Buffer(b),
@@ -1067,7 +1071,9 @@ impl<D: Device> Trainer<D> {
         let s = *s;
         let mut g = Gpu { dev };
         let (w, dw) = (|i: usize| &params[i].w, |i: usize| &params[i].g);
-        // Every gradient starts at zero: the norms' and the embedding's are added to.
+        // Every gradient starts at zero: the norms', the embedding's and the layers' weights' are
+        // added to. (A weight gradient is a product the card cuts along the rows, and adding
+        // saves zeroing it again.)
         for p in params.iter() {
             g.zero(&p.g, p.len())?;
         }
@@ -1089,7 +1095,7 @@ impl<D: Device> Trainer<D> {
         for (l, layer) in layers.iter().enumerate().rev() {
             let (x_in, a) = (&streams[l], &acts[l]);
             // The MLP: out = h + down(silu(gate(n2)) * up(n2)).
-            g.gemm(&a.act, &sc.dx, dw(layer.down), (s.f, s.n, s.d), true, false, 0.0)?;
+            g.gemm(&a.act, &sc.dx, dw(layer.down), (s.f, s.n, s.d), true, false, 1.0)?;
             g.gemm(&sc.dx, w(layer.down), &sc.dact, (s.n, s.d, s.f), false, true, 0.0)?;
             g.dev.launch(
                 Kernel::SwigluBwd,
@@ -1103,14 +1109,14 @@ impl<D: Device> Trainer<D> {
                     Arg::I64((s.n * s.f) as i64),
                 ],
             )?;
-            g.gemm(&a.n2, &sc.dgate, dw(layer.gate), (s.d, s.n, s.f), true, false, 0.0)?;
-            g.gemm(&a.n2, &sc.dup, dw(layer.up), (s.d, s.n, s.f), true, false, 0.0)?;
+            g.gemm(&a.n2, &sc.dgate, dw(layer.gate), (s.d, s.n, s.f), true, false, 1.0)?;
+            g.gemm(&a.n2, &sc.dup, dw(layer.up), (s.d, s.n, s.f), true, false, 1.0)?;
             g.gemm(&sc.dgate, w(layer.gate), &sc.dn, (s.n, s.f, s.d), false, true, 0.0)?;
             g.gemm(&sc.dup, w(layer.up), &sc.dn, (s.n, s.f, s.d), false, true, 1.0)?;
             g.copy(&sc.dx, &sc.dh, s.n * s.d)?;
             g.norm_bwd(&a.h, w(layer.mlp_norm), &sc.dn, &a.inv2, &sc.dh, dw(layer.mlp_norm), &s)?;
             // Attention: h = x + o(attention(rope(q(n1)), rope(k(n1)), v(n1))).
-            g.gemm(&a.attn, &sc.dh, dw(layer.o), (s.d, s.n, s.d), true, false, 0.0)?;
+            g.gemm(&a.attn, &sc.dh, dw(layer.o), (s.d, s.n, s.d), true, false, 1.0)?;
             g.gemm(&sc.dh, w(layer.o), &sc.dattn, (s.n, s.d, s.d), false, true, 0.0)?;
             g.dev.launch(
                 Kernel::AttnBwdPrep,
@@ -1162,9 +1168,9 @@ impl<D: Device> Trainer<D> {
             )?;
             g.rope(true, &sc.dq, (&*cos, &*sin), s.heads, &s)?;
             g.rope(true, &sc.dk, (&*cos, &*sin), s.kv_heads, &s)?;
-            g.gemm(&a.n1, &sc.dq, dw(layer.q), (s.d, s.n, s.d), true, false, 0.0)?;
-            g.gemm(&a.n1, &sc.dk, dw(layer.k), (s.d, s.n, s.kv), true, false, 0.0)?;
-            g.gemm(&a.n1, &sc.dv, dw(layer.v), (s.d, s.n, s.kv), true, false, 0.0)?;
+            g.gemm(&a.n1, &sc.dq, dw(layer.q), (s.d, s.n, s.d), true, false, 1.0)?;
+            g.gemm(&a.n1, &sc.dk, dw(layer.k), (s.d, s.n, s.kv), true, false, 1.0)?;
+            g.gemm(&a.n1, &sc.dv, dw(layer.v), (s.d, s.n, s.kv), true, false, 1.0)?;
             g.gemm(&sc.dq, w(layer.q), &sc.dn, (s.n, s.d, s.d), false, true, 0.0)?;
             g.gemm(&sc.dk, w(layer.k), &sc.dn, (s.n, s.kv, s.d), false, true, 1.0)?;
             g.gemm(&sc.dv, w(layer.v), &sc.dn, (s.n, s.kv, s.d), false, true, 1.0)?;

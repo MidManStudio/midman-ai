@@ -37,8 +37,31 @@ pub fn linear(n: usize) -> Launch {
 }
 
 /// The matrix product of an `m x n` output: 64 x 64 tiles, a block of 16 x 16 threads for each.
-pub fn matmul(m: usize, n: usize) -> Launch {
-    Launch { grid: (blocks(n, 64), blocks(m, 64), 1), block: (16, 16, 1) }
+pub fn matmul(m: usize, k: usize, n: usize, beta: f32) -> (Launch, bool) {
+    let (x, y, mut z) = product_grid(m, k, n, 64, 64);
+    // Layers only add into c: right for a c that is zeroed first and for a beta of 1.
+    if beta != 0.0 && beta != 1.0 {
+        z = 1;
+    }
+    (Launch { grid: (x, y, z), block: (16, 16, 1) }, z > 1 && beta == 0.0)
+}
+
+/// About how many blocks a matrix product should have before it is left uncut: two for each of
+/// the 40 multiprocessors of a T4.
+pub const SPLIT_BLOCKS: u32 = 80;
+
+/// The least of `k` a layer of a cut product is given: below this the start and the end of a
+/// block are not worth it.
+pub const MIN_SPLIT_K: usize = 256;
+
+/// The blocks in x (columns), y (rows) and z of an `m x k` by `k x n` product whose blocks
+/// compute `tile_m x tile_n` outputs: z is above 1, cutting `k`, when the output alone would not
+/// fill the card.
+pub fn product_grid(m: usize, k: usize, n: usize, tile_m: u32, tile_n: u32) -> (u32, u32, u32) {
+    let (x, y) = (blocks(n, tile_n), blocks(m, tile_m));
+    let wanted = SPLIT_BLOCKS.div_ceil(x.saturating_mul(y).max(1));
+    let most = u32::try_from(k / MIN_SPLIT_K).unwrap_or(u32::MAX).max(1);
+    (x, y, wanted.min(most))
 }
 
 /// The sum of squares of `n` numbers: blocks of [`BLOCK`] threads, each thread taking several
@@ -142,91 +165,151 @@ pub const ENTRIES: [&str; 23] = [
 
 /// The CUDA C source of every kernel, to be compiled as one unit.
 pub const SOURCE: &str = r#"
-#define MM_BM 64
-#define MM_BN 64
-#define MM_BK 16
-#define MM_TM 4
-#define MM_TN 4
 #define MAXHD 128
 
+// begin matmul
 // c = a' x b' (+ beta c). a' is m x k with a'[r][i] = a[r * a_rs + i * a_cs]; b' is k x n with
 // b'[i][j] = b[i * b_rs + j * b_cs]. A matrix stored as it is has strides (width, 1); a
-// transposed one has them swapped. Blocks of 16 x 16 threads, a 64 x 64 tile of c each.
+// transposed one has them swapped: one of each pair is 1. Blocks of 16 x 16 threads, TM x TN
+// outputs of c each. Two buffers in shared memory, so that the next tile of each operand is
+// fetched while the current one is multiplied. A grid with layers in z gives each layer a part
+// of k to add into c, which must then hold beta * c already.
+#ifndef PM_HELPERS
+#define PM_HELPERS
+// Four numbers side by side from p[off], of which the first `count` exist; the rest read as zero.
+// One 16-byte load when all four are there and aligned.
+static __device__ __forceinline__ float4 pm_load4(const float* p, long long off, int count) {
+    if (count >= 4 && (((unsigned long long)(p + off)) & 15ULL) == 0) {
+        return *(const float4*)(p + off);
+    }
+    float4 v;
+    v.x = count > 0 ? p[off] : 0.0f;
+    v.y = count > 1 ? p[off + 1] : 0.0f;
+    v.z = count > 2 ? p[off + 2] : 0.0f;
+    v.w = count > 3 ? p[off + 3] : 0.0f;
+    return v;
+}
+// A tile of an operand is 16 steps of k by `width` of its other side. Element (kc, w) of the
+// operand is p[kc * ks + w * ws], where ks or ws is 1. Each thread of the 256 fetches width / 64
+// runs of four, along the side whose stride that is.
+static __device__ __forceinline__ void pm_fetch(float4* got, int width, const float* p, int ks, int ws,
+                                                int t, int kend, int base, int wmax, int tid) {
+    for (int l = 0; l < width / 64; l++) {
+        int q = tid + l * 256;
+        if (ks == 1) {
+            int w = base + q / 4;
+            int kc = t + (q % 4) * 4;
+            got[l] = pm_load4(p, (long long)w * ws + kc, w < wmax ? kend - kc : 0);
+        } else {
+            int kc = t + q / (width / 4);
+            int w = base + (q % (width / 4)) * 4;
+            got[l] = pm_load4(p, (long long)kc * ks + w, kc < kend ? wmax - w : 0);
+        }
+    }
+}
+// Puts what pm_fetch got where the sums read it: tile[step of k][w].
+static __device__ __forceinline__ void pm_place(float* tile, const float4* got, int width, int ks, int tid) {
+    for (int l = 0; l < width / 64; l++) {
+        int q = tid + l * 256;
+        int at = ks == 1 ? (q % 4) * 4 * width + q / 4 : (q / (width / 4)) * width + (q % (width / 4)) * 4;
+        int step = ks == 1 ? width : 1;
+        tile[at] = got[l].x;
+        tile[at + step] = got[l].y;
+        tile[at + 2 * step] = got[l].z;
+        tile[at + 3 * step] = got[l].w;
+    }
+}
+#endif
+
 extern "C" __global__ void matmul(const float* a, const float* b, float* c, int m, int k, int n,
                                   int a_rs, int a_cs, int b_rs, int b_cs, float beta) {
-    __shared__ float as[MM_BK][MM_BM];
-    __shared__ float bs[MM_BK][MM_BN];
+    const int TM = 4;
+    const int TN = 4;
+    const int BM = 16 * TM;
+    const int BN = 16 * TN;
+    const int BK = 16;
+    __shared__ float as[2][BK][BM];
+    __shared__ float bs[2][BK][BN];
     int tx = threadIdx.x;
     int ty = threadIdx.y;
     int tid = ty * 16 + tx;
-    int row_base = blockIdx.y * MM_BM;
-    int col_base = blockIdx.x * MM_BN;
-    float acc[MM_TM][MM_TN];
-    for (int x = 0; x < MM_TM; x++) {
-        for (int y = 0; y < MM_TN; y++) {
+    int row_base = blockIdx.y * BM;
+    int col_base = blockIdx.x * BN;
+    // The part of k this layer of blocks takes, in whole tiles.
+    int layers = (int)gridDim.z;
+    int part = ((k + layers - 1) / layers + BK - 1) / BK * BK;
+    int k0 = (int)blockIdx.z * part;
+    if (k0 >= k) {
+        return;
+    }
+    int kend = k0 + part < k ? k0 + part : k;
+    float acc[TM][TN];
+    #pragma unroll
+    for (int x = 0; x < TM; x++) {
+        #pragma unroll
+        for (int y = 0; y < TN; y++) {
             acc[x][y] = 0.0f;
         }
     }
-    for (int t = 0; t < k; t += MM_BK) {
-        for (int l = 0; l < 4; l++) {
-            int idx = tid + l * 256;
-            int ar;
-            int ac;
-            if (a_cs == 1) {
-                ar = idx / MM_BK;
-                ac = idx % MM_BK;
-            } else {
-                ar = idx % MM_BM;
-                ac = idx / MM_BM;
-            }
-            int gr = row_base + ar;
-            int gc = t + ac;
-            as[ac][ar] = (gr < m && gc < k) ? a[(long long)gr * a_rs + (long long)gc * a_cs] : 0.0f;
+    float4 ga[BM / 64];
+    float4 gb[BN / 64];
+    pm_fetch(ga, BM, a, a_cs, a_rs, k0, kend, row_base, m, tid);
+    pm_fetch(gb, BN, b, b_rs, b_cs, k0, kend, col_base, n, tid);
+    pm_place(&as[0][0][0], ga, BM, a_cs, tid);
+    pm_place(&bs[0][0][0], gb, BN, b_rs, tid);
+    __syncthreads();
+    int now = 0;
+    for (int t = k0; t < kend; t += BK) {
+        int next = t + BK;
+        // Issued here and needed only after the sums, so the memory is read while they run.
+        if (next < kend) {
+            pm_fetch(ga, BM, a, a_cs, a_rs, next, kend, row_base, m, tid);
+            pm_fetch(gb, BN, b, b_rs, b_cs, next, kend, col_base, n, tid);
         }
-        for (int l = 0; l < 4; l++) {
-            int idx = tid + l * 256;
-            int br;
-            int bc;
-            if (b_cs == 1) {
-                br = idx / MM_BN;
-                bc = idx % MM_BN;
-            } else {
-                br = idx % MM_BK;
-                bc = idx / MM_BK;
+        for (int i = 0; i < BK; i++) {
+            float ra[TM];
+            float rb[TN];
+            #pragma unroll
+            for (int x = 0; x < TM; x++) {
+                ra[x] = as[now][i][ty * TM + x];
             }
-            int gr = t + br;
-            int gc = col_base + bc;
-            bs[br][bc] = (gr < k && gc < n) ? b[(long long)gr * b_rs + (long long)gc * b_cs] : 0.0f;
-        }
-        __syncthreads();
-        for (int i = 0; i < MM_BK; i++) {
-            float ra[MM_TM];
-            float rb[MM_TN];
-            for (int x = 0; x < MM_TM; x++) {
-                ra[x] = as[i][ty * MM_TM + x];
+            #pragma unroll
+            for (int y = 0; y < TN; y++) {
+                rb[y] = bs[now][i][tx * TN + y];
             }
-            for (int y = 0; y < MM_TN; y++) {
-                rb[y] = bs[i][tx * MM_TN + y];
-            }
-            for (int x = 0; x < MM_TM; x++) {
-                for (int y = 0; y < MM_TN; y++) {
+            #pragma unroll
+            for (int x = 0; x < TM; x++) {
+                #pragma unroll
+                for (int y = 0; y < TN; y++) {
                     acc[x][y] += ra[x] * rb[y];
                 }
             }
         }
+        if (next < kend) {
+            pm_place(&as[now ^ 1][0][0], ga, BM, a_cs, tid);
+            pm_place(&bs[now ^ 1][0][0], gb, BN, b_rs, tid);
+        }
         __syncthreads();
+        now ^= 1;
     }
-    for (int x = 0; x < MM_TM; x++) {
-        for (int y = 0; y < MM_TN; y++) {
-            int r = row_base + ty * MM_TM + x;
-            int cc = col_base + tx * MM_TN + y;
+    #pragma unroll
+    for (int x = 0; x < TM; x++) {
+        #pragma unroll
+        for (int y = 0; y < TN; y++) {
+            int r = row_base + ty * TM + x;
+            int cc = col_base + tx * TN + y;
             if (r < m && cc < n) {
                 long long o = (long long)r * n + cc;
-                c[o] = acc[x][y] + (beta != 0.0f ? beta * c[o] : 0.0f);
+                if (layers == 1) {
+                    c[o] = acc[x][y] + (beta != 0.0f ? beta * c[o] : 0.0f);
+                } else {
+                    atomicAdd(c + o, acc[x][y]);
+                }
             }
         }
     }
 }
+// end matmul
 
 // out[r] = table[ids[r]], one thread for each of the n x d numbers.
 extern "C" __global__ void embed_fwd(const float* table, const int* ids, float* out, int n, int d) {
@@ -992,12 +1075,32 @@ mod tests {
 
     #[test]
     fn the_matrix_product_has_a_64_by_64_tile_for_each_block_with_columns_first() {
-        assert_eq!(matmul(2048, 192).grid, (3, 32, 1));
-        assert_eq!(matmul(64, 64).grid, (1, 1, 1));
-        assert_eq!(matmul(65, 64).grid, (1, 2, 1));
-        assert_eq!(matmul(64, 65).grid, (2, 1, 1));
-        assert_eq!(matmul(1, 1).grid, (1, 1, 1));
-        assert_eq!(matmul(5, 5).block, (16, 16, 1));
+        let grid = |m, k, n| matmul(m, k, n, 0.0).0.grid;
+        assert_eq!(grid(2048, 192, 192), (3, 32, 1));
+        assert_eq!(grid(64, 16, 64), (1, 1, 1));
+        assert_eq!(grid(65, 16, 64), (1, 2, 1));
+        assert_eq!(grid(64, 16, 65), (2, 1, 1));
+        assert_eq!(grid(1, 1, 1), (1, 1, 1));
+        assert_eq!(matmul(5, 5, 5, 0.0).0.block, (16, 16, 1));
+        // A weight gradient: nine blocks, and a k of 2048 allows eight layers.
+        assert_eq!(grid(192, 2048, 192), (3, 3, 8));
+        // 24 blocks want four layers to reach 80.
+        assert_eq!(grid(192, 2048, 512), (8, 3, 4));
+        // Enough blocks already, or k too short.
+        assert_eq!(grid(4096, 2048, 192), (3, 64, 1));
+        assert_eq!(grid(64, 511, 64), (1, 1, 1));
+        assert_eq!(grid(64, 512, 64), (1, 1, 2));
+        assert_eq!(grid(64, 100_000, 64), (1, 1, 80));
+        // Layers add into c: it is zeroed first for a beta of 0, left as it is for 1, and any
+        // other beta is not cut. A product that is not cut is never zeroed.
+        let of = |k, beta| {
+            let (launch, zero) = matmul(64, k, 64, beta);
+            (launch.grid.2, zero)
+        };
+        assert_eq!(of(512, 0.0), (2, true));
+        assert_eq!(of(512, 1.0), (2, false));
+        assert_eq!(of(512, 0.5), (1, false));
+        assert_eq!(of(16, 0.0), (1, false));
         assert!(SOURCE.contains("int tid = ty * 16 + tx;"));
     }
 

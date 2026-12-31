@@ -218,6 +218,20 @@ fn a_batch_that_needs_several_blocks_for_every_kernel_trains_as_the_cpu_model_do
     compare(&config(false, 8, 8), Hyper { clip_norm: 0.5, ..HYPER }, 4, 16, 2, true);
 }
 
+#[test]
+fn a_step_whose_products_are_cut_along_k_trains_as_the_cpu_model_does() {
+    // A feed-forward width of 512 makes the sums through it long enough to be cut into two layers
+    // of blocks, which only add into c. Those products start a scratch buffer that still holds
+    // the step before, so the step has to zero it: the second step is wrong if it does not.
+    let config = ModelConfig { d_ff: 512, ..config(true, 2, 2) };
+    let cut = |k, beta| {
+        let (launch, zero_first) = ops::matmul(config.d_model, k, config.d_model, beta);
+        (launch.grid.2, zero_first)
+    };
+    assert_eq!((cut(512, 1.0), cut(512, 0.0)), ((2, false), (2, true)));
+    compare(&config, Hyper { clip_norm: 1.0e3, ..HYPER }, 2, 8, 3, false);
+}
+
 /// A model with a head of `hd` numbers and times up to 80, for the tiled attention.
 fn wide(hd: usize, heads: usize, kv_heads: usize) -> ModelConfig {
     ModelConfig { d_model: hd * heads, d_ff: 48, max_seq_len: 80, ..config(true, heads, kv_heads) }

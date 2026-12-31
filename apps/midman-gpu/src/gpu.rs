@@ -14,7 +14,7 @@
 #![allow(unsafe_code)]
 
 use crate::cpu;
-use crate::kernels::{by_columns, strides, Kernel, KERNELS};
+use crate::kernels::{by_columns, strides, Kernel, BLOCK, ENTRY, KERNELS};
 use crate::probe::{gflops, measure, Row, Shape};
 use cudarc::cublas::safe::{Gemm, GemmConfig};
 use cudarc::cublas::{sys::cublasOperation_t, CudaBlas};
@@ -80,14 +80,14 @@ pub fn open() -> Result<Gpu, String> {
         let stream = ctx.default_stream();
         let mut functions = Vec::new();
         for kernel in KERNELS {
-            let ptx = compile_ptx(kernel.source)
+            let ptx = compile_ptx(kernel.source())
                 .map_err(|e| format!("NVRTC could not compile the {} kernel: {e}", kernel.name))?;
             let module = ctx
                 .load_module(ptx)
                 .map_err(|e| format!("cannot load the {} kernel: {e}", kernel.name))?;
-            let function = module.load_function(kernel.entry).map_err(|e| {
-                format!("cannot find {} in the {} kernel: {e}", kernel.entry, kernel.name)
-            })?;
+            let function = module
+                .load_function(ENTRY)
+                .map_err(|e| format!("cannot find {ENTRY} in the {} kernel: {e}", kernel.name))?;
             functions.push((kernel, function));
         }
         let blas = open_blas(&stream);
@@ -156,11 +156,8 @@ impl Product<'_> {
         if grid.2 > 1 {
             self.stream.memset_zeros(&mut self.c).map_err(|e| fail("cannot clear c", e))?;
         }
-        let cfg = LaunchConfig {
-            grid_dim: grid,
-            block_dim: (kernel.block.0, kernel.block.1, 1),
-            shared_mem_bytes: 0,
-        };
+        let cfg =
+            LaunchConfig { grid_dim: grid, block_dim: (BLOCK.0, BLOCK.1, 1), shared_mem_bytes: 0 };
         let (mi, ki, ni) = (to_i32(m)?, to_i32(k)?, to_i32(n)?);
         let [a_rs, a_cs, b_rs, b_cs] = strides(m, k, n, a_t, b_t);
         let (a_rs, a_cs, b_rs, b_cs) = (to_i32(a_rs)?, to_i32(a_cs)?, to_i32(b_rs)?, to_i32(b_cs)?);
