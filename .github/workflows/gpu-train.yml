@@ -43,6 +43,7 @@ on:
           - mini
           - tiny
           - small
+          - plus
           - base
           - medium
           - large
