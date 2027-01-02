@@ -54,13 +54,13 @@ class Case(unittest.TestCase):
 
 
 class DefaultFileTests(Case):
-    def test_the_file_of_the_repository_passes_and_is_the_run_on_more_data(self):
+    def test_the_file_of_the_repository_passes_and_is_the_big_run(self):
         status, out, err = self.run_file(DEFAULT_FILE)
         self.assertEqual((status, err), (0, ""))
-        for piece in ("-f mode=start", "-f batch=16", "-f minutes=30", "-f code_mb=120", "-f docs_mb=21", "'run_more=--devices 2'", "-f data_more=request_percent=40"):
+        for piece in ("-f mode=start", "-f preset=plus", "-f batch=16", "-f minutes=660", "-f code_mb=300", "-f docs_mb=60", "--devices 2", "--eval-every 2500", "-f data_more=request_percent=40"):
             self.assertIn(piece, out)
-        self.assertIn("training: --preset mini --steps 16000 --batch 16", out)
-        self.assertIn("request_percent=40; reserve=code:synth=15 code:shell=10 docs:english=80", out)
+        self.assertIn("training: --preset plus --steps 95000 --batch 16", out)
+        self.assertIn("request_percent=40; reserve=code:synth=8 code:shell=10 docs:english=65 docs:chat=10", out)
         self.assertEqual(self.started, [])
         self.assertIn("Checked only: nothing was started.", self.summary())
 

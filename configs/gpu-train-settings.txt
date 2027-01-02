@@ -3,22 +3,30 @@
 # devices, and the data inputs of train.yml (request_percent, manifest, max_source_share,
 # holdout_percent, quality_filter, near_dup, min_code_kb, fim_rate).
 #
-# This set is the run on more data: four times the code of the runs before it (the held-out
-# loss of Rust code stopped falling at about step 11,500 of 16,000 on 30 MB). The values are
-# choices, not measurements: change them here.
+# This set is the biggest run so far, sized to one whole Kaggle session (12 hours): the Plus
+# model (34 million parameters at this vocabulary, ten times Mini) on two and a half times the
+# data of the runs before it, with conversations, so that it can be talked to. The time budget is
+# the most allowed and is cut to what the session has left; the steps are set so that the
+# learning-rate schedule is about over when the time is. The values are estimates: no model of
+# this size has run yet.
 
-preset = mini
-steps = 16000
+preset = plus
+steps = 95000
 batch = 16
 seq = 256
-minutes = 30
+minutes = 660
 devices = 2
-max_lr = 2e-3
+max_lr = 1e-3
 seed = 1
-code_mb = 120
-# 21 MB of documentation, 16 of it English books: about an eighth of the whole run.
-docs_mb = 21
+# 300 MB of code: 8 percent the in-house corpus (with its conversations) and 10 percent shell.
+code_mb = 300
+# 60 MB of documentation: up to 39 of it English books and 6 human conversations (OASST1), as far
+# as they reach. Natural language is about an eighth of the run.
+docs_mb = 60
 vocab = 4096
-reserve = code:synth=15 code:shell=10 docs:english=80
+reserve = code:synth=8 code:shell=10 docs:english=65 docs:chat=10
 # Percent of the in-house corpus written as a request or with an example (0 = none).
 request_percent = 40
+# A run this long looks at its held-out text and saves every 2500 steps (about a quarter of an
+# hour), not every 500, and warms up over 2000.
+run_more = --eval-every 2500 --save-every 2500 --warmup 2000

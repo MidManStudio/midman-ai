@@ -13,6 +13,7 @@
 //! Nothing here is written by another model: the text is made by this program from
 //! templates, and `verify.rs` compiles and runs it to show that it is correct.
 
+use crate::chat;
 use crate::families::{Family, FAMILIES, GROUP_WEIGHTS};
 use crate::requests::{ask_comment, example_comment, guarded};
 use midman_foundation::Rng;
@@ -352,6 +353,9 @@ pub struct Config {
     /// the corpus without them, and draws nothing from the generator, so it is the same corpus
     /// as before the phrasings existed.
     pub request_percent: usize,
+    /// How much conversation is written besides the training files, in percent of
+    /// `train_bytes` (see `chat.rs`). 0 writes none and draws nothing from the generator.
+    pub chat_percent: usize,
 }
 
 /// The corpus and how it came out.
@@ -363,6 +367,10 @@ pub struct Corpus {
     pub held_in: Vec<Doc>,
     /// Held-out files from families that are not in the training files.
     pub held_out: Vec<Doc>,
+    /// Conversations, each the text of one file.
+    pub chat: Vec<String>,
+    /// How many conversations asked for a function of each family, in the order of `FAMILIES`.
+    pub chats_per_family: Vec<usize>,
     /// Functions written.
     pub functions: usize,
     /// How many times a family's result was accepted although it had already been written as
@@ -412,7 +420,7 @@ const NOT_VERBS: [&str; 5] = ["This", "Its", "Is", "Has", "Was"];
 
 /// Whether a comment is a sentence that starts with a verb in the third person (`Returns the
 /// sum.`), the form the request wording is made from.
-fn is_verb_sentence(comment: &str) -> bool {
+pub(crate) fn is_verb_sentence(comment: &str) -> bool {
     let first = comment.split(' ').next().unwrap_or("");
     first.chars().next().is_some_and(char::is_uppercase)
         && first.ends_with('s')
@@ -491,7 +499,7 @@ fn is_one_call(call: &str, name: &str) -> bool {
 /// on one call of `name` and short enough for a comment: `add(2, 3)` and `5`; `true` or `false`
 /// for `assert!(name(..))` and `assert!(!name(..))`. The values come from the checks the program
 /// worked out itself, so the example is true by construction.
-fn example_of(name: &str, tests: &[String]) -> Option<(String, String)> {
+pub(crate) fn example_of(name: &str, tests: &[String]) -> Option<(String, String)> {
     tests.iter().find_map(|test| {
         let statement = test.trim().strip_suffix(';')?;
         let (call, want) = if let Some(inner) =
@@ -623,6 +631,32 @@ impl Maker<'_> {
         Doc { text, checks, functions, families: made }
     }
 
+    /// Conversations of about `bytes`: mostly requests for what the families of `pool` make,
+    /// some small talk. A function asked for counts as written, so no held-out file repeats it.
+    fn chats(&mut self, pool: &[usize], bytes: usize) -> (Vec<String>, Vec<usize>) {
+        let mut out = Vec::new();
+        let mut per_family = vec![0; self.families.len()];
+        let mut size = 0;
+        while size < bytes {
+            self.gen.begin();
+            let text = if self.gen.chance(chat::SMALL_TALK_PERCENT) {
+                chat::small_talk(&mut self.gen)
+            } else {
+                let (which, made) = self.family_funcs(pool, MAX_COPIES);
+                match chat::about(&mut self.gen, &made) {
+                    Some(text) => {
+                        per_family[which] += 1;
+                        text
+                    }
+                    None => continue,
+                }
+            };
+            size += text.len();
+            out.push(text);
+        }
+        (out, per_family)
+    }
+
     fn docs(&mut self, pool: &[usize], bytes: usize, max_copies: u8) -> Vec<Doc> {
         let mut out = Vec::new();
         let mut size = 0;
@@ -653,6 +687,9 @@ pub fn generate(config: &Config) -> Corpus {
         families,
     };
     let train = maker.docs(&train_pool, config.train_bytes, MAX_COPIES);
+    // Before the held-out files, which may not repeat what a conversation asks for.
+    let chat_bytes = config.train_bytes / 100 * config.chat_percent;
+    let (chat, chats_per_family) = maker.chats(&train_pool, chat_bytes);
     // The held-out files from the training families come after the training files and may
     // not repeat anything written before them: a held-out function that is a training function
     // would measure memory, not what was learned.
@@ -662,6 +699,8 @@ pub fn generate(config: &Config) -> Corpus {
         train,
         held_in,
         held_out,
+        chat,
+        chats_per_family,
         functions: maker.functions,
         repeated: maker.repeated,
         task_copies: maker.task_copies,
@@ -669,6 +708,30 @@ pub fn generate(config: &Config) -> Corpus {
         examples: maker.examples,
         per_family: maker.per_family,
     }
+}
+
+/// Writes each conversation of `chats` into `dir` (`000000.md`, ...: the data tools treat `.md`
+/// as prose, so long lines are kept and nothing is rearranged for fill-in-the-middle) and adds
+/// their paths to
+/// the end of the list of training files `list`. Returns the bytes written.
+///
+/// # Errors
+///
+/// The error of the file system, with the path.
+pub fn write_chats(dir: &Path, chats: &[String], list: &Path) -> Result<usize, String> {
+    std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    let mut paths = std::fs::read_to_string(list)
+        .map_err(|e| format!("cannot read {}: {e}", list.display()))?;
+    let mut bytes = 0;
+    for (i, chat) in chats.iter().enumerate() {
+        let path = dir.join(format!("{i:06}.md"));
+        std::fs::write(&path, chat).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+        paths.push_str(&path.display().to_string());
+        paths.push('\n');
+        bytes += chat.len();
+    }
+    std::fs::write(list, paths).map_err(|e| format!("cannot write {}: {e}", list.display()))?;
+    Ok(bytes)
 }
 
 /// Writes the files of `docs` into `dir` (`000000.rs`, `000001.rs`, ...) and the list of their
@@ -696,6 +759,7 @@ pub fn write_docs(dir: &Path, docs: &[Doc], list: &Path) -> Result<usize, String
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::chat;
     use crate::families::{FAMILIES, GROUP_WEIGHTS};
 
     fn func(params: &str, body: &str) -> Func {
@@ -734,6 +798,7 @@ mod tests {
             held_in_bytes: 20_000,
             held_out_bytes: 20_000,
             request_percent: 0,
+            chat_percent: 0,
         })
     }
 
@@ -884,6 +949,7 @@ mod tests {
             held_in_bytes: 300_000,
             held_out_bytes: 20_000,
             request_percent,
+            chat_percent: 0,
         });
         let key = |doc: &Doc| -> Vec<String> {
             doc.text
@@ -983,6 +1049,7 @@ mod tests {
             held_in_bytes: 20_000,
             held_out_bytes: 20_000,
             request_percent,
+            chat_percent: 0,
         })
     }
 
@@ -1356,6 +1423,63 @@ mod tests {
             per_family: vec![0; families.len()],
             families,
         }
+    }
+
+    fn with_chat(percent: usize) -> Corpus {
+        generate(&Config {
+            seed: 5,
+            train_bytes: 120_000,
+            held_in_bytes: 20_000,
+            held_out_bytes: 20_000,
+            request_percent: 40,
+            chat_percent: percent,
+        })
+    }
+
+    #[test]
+    fn conversations_are_a_share_of_the_training_bytes_and_leave_the_training_files_alone() {
+        let (without, with) = (with_chat(0), with_chat(20));
+        assert!(without.chat.is_empty());
+        let text = |docs: &[Doc]| docs.iter().map(|d| d.text.clone()).collect::<Vec<_>>();
+        assert_eq!(text(&without.train), text(&with.train));
+        let bytes: usize = with.chat.iter().map(String::len).sum();
+        assert!((24_000..25_000).contains(&bytes), "{bytes}");
+        assert!(with.chat.iter().all(|c| c.starts_with(chat::USER)));
+        // Mostly requests for code, some small talk.
+        let talk = with.chat.iter().filter(|c| !c.contains("```rust")).count();
+        assert!(talk > 0 && talk < with.chat.len() / 4, "{talk} of {}", with.chat.len());
+        // Conversations are not counted as functions of the corpus.
+        assert_eq!(with.per_family.iter().sum::<usize>(), with.functions);
+    }
+
+    #[test]
+    fn conversations_ask_only_the_training_families_and_the_held_out_files_do_not_repeat_them() {
+        let corpus = with_chat(40);
+        for (family, asked) in FAMILIES.iter().zip(&corpus.chats_per_family) {
+            assert!(!family.held_out || *asked == 0, "{}", family.name);
+        }
+        assert!(corpus.chats_per_family.iter().sum::<usize>() > 100);
+        // The same visibility and comment style, so that only the words and the code count.
+        let plain = |text: &str| text.replace("pub fn ", "fn ").replace("/// ", "// ");
+        let held: String = corpus.held_in.iter().map(|d| plain(&d.text)).collect();
+        let mut checked = 0;
+        for conversation in &corpus.chat {
+            let Some((asking, rest)) = conversation.split_once("```rust\n") else { continue };
+            let code = rest.split("```").next().unwrap();
+            // The function asked for is the last one; a helper before it may be shared.
+            let asked = plain(&code[code.rfind("pub fn ").unwrap()..]);
+            let does = asking.lines().nth(1).unwrap().split_once("function that ").unwrap().1;
+            let does = does.trim_end_matches(['.', '?']);
+            let comment = format!("{}{}.", does[..1].to_uppercase(), &does[1..]);
+            // What a held-out file would hold if it repeated this: the comment (as it was or
+            // as a request) over the function.
+            for comment in [comment.clone(), ask_comment(&comment)] {
+                let repeated = format!("// {comment}\n{asked}");
+                assert!(!held.contains(&repeated), "{repeated}");
+            }
+            checked += 1;
+        }
+        assert!(checked > 100, "{checked}");
     }
 
     #[test]

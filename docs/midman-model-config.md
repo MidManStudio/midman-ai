@@ -1,5 +1,7 @@
 # midman-model-config
 
+**The `plus` preset (drop 66):** width 576, 8 layers, 9 heads of 64, feed-forward 1536, window 512: 50,292,288 parameters at a vocabulary of 32,000 and 34,219,584 at 4,096. It sits between `small` and `base` because about 10 hours on two T4s can give a model of that size several passes over the data, and a `base` model less than two tokens a parameter.
+
 ## Overview
 The architecture configuration of a MidMan model. `ModelConfig` describes a decoder-only transformer, validates it, counts its parameters exactly, and reads and writes a strict TOML-compatible text format. `Preset` names seven standard sizes from about 0.1M to about 1B parameters.
 

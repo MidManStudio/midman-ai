@@ -7,6 +7,8 @@
 
 Run with `python3 -m unittest discover -s scripts -p 'test_*.py'`.
 """
+import gzip
+import hashlib
 import io
 import json
 import os
@@ -2792,3 +2794,142 @@ class ProseTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def chat_message(text, role="assistant", rank=None, replies=(), **extra):
+    message = {"text": text, "role": role, "lang": "en", "rank": rank, "replies": list(replies)}
+    message.update(extra)
+    return message
+
+
+def chat_tree(prompt):
+    return {"message_tree_id": "t", "prompt": prompt}
+
+
+class ChatDocumentTests(unittest.TestCase):
+    """Which messages of an OASST1 tree become a conversation, and in what form."""
+
+    def test_the_best_ranked_replies_are_followed_in_the_turn_format(self):
+        second = chat_message("Second best.", rank=1)
+        best = chat_message("Best answer.", rank=0, replies=[
+            chat_message("No answer to this one.", role="prompter"),
+            chat_message("And then?", role="prompter", replies=[chat_message("Then this.", rank=0)]),
+        ])
+        tree = chat_tree(chat_message("A question?\r\n", role="prompter",
+                                      replies=[chat_message("Unranked."), second, best]))
+        self.assertEqual(ingest.chat_document(tree),
+                         "<|user|>\nA question?\n<|assistant|>\nBest answer.\n"
+                         "<|user|>\nAnd then?\n<|assistant|>\nThen this.\n")
+
+    def test_a_message_that_may_not_be_learned_from_is_passed_over(self):
+        good = chat_message("Fine.", rank=5)
+        for bad in (
+            chat_message("Made by a model.", rank=0, synthetic=True),
+            chat_message("Removed.", rank=0, deleted=True),
+            chat_message("Refused.", rank=0, review_result=False),
+            chat_message("Auf Deutsch.", rank=0, lang="de"),
+            chat_message("Rude.", rank=0, labels={"hate_speech": {"value": 0.5, "count": 3}}),
+            chat_message("Spam.", rank=0, labels={"name": ["spam"], "value": [1.0], "count": [3]}),
+            chat_message("x" * (ingest.CHAT_MESSAGE_CHARS + 1), rank=0),
+            chat_message("A <|user|> inside.", rank=0),
+            chat_message("\u4f60" * 20, rank=0),
+            chat_message("   ", rank=0),
+        ):
+            tree = chat_tree(chat_message("Q?", role="prompter", replies=[bad, good]))
+            self.assertEqual(ingest.chat_document(tree), "<|user|>\nQ?\n<|assistant|>\nFine.\n", bad)
+        # A label at the limit is allowed, and one that is not on the list counts for nothing.
+        kept = chat_message("Kept.", rank=0, labels={"spam": {"value": ingest.CHAT_BAD_ABOVE},
+                                                      "humor": {"value": 1.0}})
+        self.assertIn("Kept.", ingest.chat_document(chat_tree(
+            chat_message("Q?", role="prompter", replies=[kept, good]))))
+        # Without a usable question or answer there is no conversation.
+        self.assertIsNone(ingest.chat_document(chat_tree(chat_message("Q?", role="prompter"))))
+        self.assertIsNone(ingest.chat_document(chat_tree(
+            chat_message("Q?", role="prompter", lang="fr", replies=[good]))))
+        self.assertIsNone(ingest.chat_document({}))
+
+    def test_a_conversation_stops_at_its_limits_of_turns_and_length(self):
+        def chain(depth, size):
+            answer = chat_message("a" * size, rank=0)
+            if depth > 1:
+                answer["replies"] = [chain(depth - 1, size)]
+            return chat_message("q", role="prompter", replies=[answer])
+
+        self.assertEqual(ingest.chat_document(chat_tree(chain(6, 10))).count("<|user|>"), ingest.CHAT_TURNS)
+        self.assertEqual(ingest.chat_document(chat_tree(chain(3, 1200))).count("<|user|>"), 2)
+
+
+class ChatFilesCommandTests(unittest.TestCase):
+    """`files --reserve docs:chat=N` with the dataset replaced by a small file on disk."""
+
+    def dataset(self, root, trees=200):
+        path = os.path.join(root, "trees.jsonl.gz")
+        with gzip.open(path, "wt", encoding="utf-8") as handle:
+            for i in range(trees):
+                reply = chat_message("Answer %d. " % i + "word " * 40, rank=0)
+                tree = chat_tree(chat_message("Question %d?" % i, role="prompter", replies=[reply]))
+                handle.write(json.dumps(tree) + "\n")
+        with open(path, "rb") as handle:
+            return "file://" + path, hashlib.sha256(handle.read()).hexdigest()
+
+    def run_files(self, root, url, sha256, extra):
+        records = [{"id": "t/rusty", "url": "https://github.com/t/rusty", "revision": "a" * 40,
+                    "license": "MIT", "fetched": "2026-11-05", "category": "rust"}]
+        write_files(root, {"src/t__rusty/d%02d.md" % i: "y " * 500 for i in range(30)})
+        with open(os.path.join(root, "m.txt"), "w", encoding="utf-8") as handle:
+            handle.write(ingest.manifest_text(records))
+        with open(os.path.join(root, "a.txt"), "w", encoding="utf-8") as handle:
+            handle.write("t/rusty\n")
+        out, held, err = os.path.join(root, "f.tsv"), os.path.join(root, "h.tsv"), io.StringIO()
+        with mock.patch.object(ingest, "OASST_URL", url), mock.patch.object(ingest, "OASST_SHA256", sha256), \
+                redirect_stdout(io.StringIO()), redirect_stderr(err):
+            code = ingest.main(["files", "--manifest", os.path.join(root, "m.txt"),
+                                "--accepted", os.path.join(root, "a.txt"), "--dest", os.path.join(root, "src"),
+                                "--out", out, "--kind", "docs", "--holdout-percent", "10",
+                                "--holdout-out", held, "--sample-seed", "2", "--max-source-share", "0.05"] + extra)
+        def read(name):
+            with open(name, encoding="utf-8") as handle:
+                return [line.rstrip("\n").split("\t") for line in handle]
+
+        return code, read(out), read(held), err.getvalue()
+
+    def test_a_share_of_the_documentation_is_conversations_and_some_are_held_out(self):
+        with tempfile.TemporaryDirectory() as root:
+            url, sha256 = self.dataset(root)
+            code, rows, held, err = self.run_files(
+                root, url, sha256, ["--sample-mb", "0.05", "--reserve", "docs:chat=50"])
+            self.assertEqual(code, 0, err)
+            chats = [r for r in rows if r[0] == "chat"]
+            # About half of the 45,000 bytes of the training part: far more than the 5 percent
+            # one source may give, because each conversation is its own source.
+            size = sum(os.path.getsize(r[3]) for r in chats)
+            self.assertTrue(20_000 <= size <= 24_000, size)
+            self.assertTrue(all(r[1] == "docs" and r[3].endswith(".md") and
+                                r[2].startswith("openassistant/oasst1:") for r in chats))
+            with open(chats[0][3], encoding="utf-8") as handle:
+                self.assertTrue(handle.read().startswith("<|user|>\nQuestion "))
+            self.assertTrue(any(r[0] == "chat" for r in held), held)
+            self.assertFalse({r[3] for r in held} & {r[3] for r in rows})
+            self.assertIn("files: reserve chat docs: wanted", err)
+            self.assertNotIn("NO human conversations", err)
+
+    def test_nothing_is_fetched_unless_asked_and_a_bad_download_is_reported_and_passed_over(self):
+        with tempfile.TemporaryDirectory() as root:
+            url, sha256 = self.dataset(root, trees=5)
+            code, rows, _, err = self.run_files(root, "file:///nowhere", sha256, ["--sample-mb", "0.05"])
+            self.assertEqual((code, {r[0] for r in rows}), (0, {"rust"}), err)
+            self.assertNotIn("conversations", err)
+            code, rows, _, err = self.run_files(
+                root, url, "0" * 64, ["--sample-mb", "0.05", "--reserve", "docs:chat=50"])
+            self.assertEqual((code, {r[0] for r in rows}), (0, {"rust"}), err)
+            self.assertIn("files: NO human conversations: the download of " + url + " has SHA-256 " + sha256, err)
+            self.assertFalse(os.path.exists(os.path.join(root, "src", "_oasst", "ready.trees.jsonl.gz")))
+            code, rows, _, err = self.run_files(
+                root, "file:///nowhere", sha256, ["--sample-mb", "0.05", "--reserve", "docs:chat=50"])
+            self.assertEqual(code, 0, err)
+            self.assertIn("files: NO human conversations", err)
+
+    def test_code_has_no_conversations(self):
+        with self.assertRaises(ingest.IngestError):
+            ingest.parse_reserve(["code:chat=5"])
+        self.assertEqual(ingest.parse_reserve(["docs:chat=5"]), {"docs": {"chat": 5.0}})

@@ -57,6 +57,27 @@ Commands: `compile-rate`, `synth`, `help`, `version`. Every command takes `--jso
 
 **Tests:** Three unit tests: names unique and prompts well formed, every reference closes at its last brace and only there, and `source` is the prompt and the body. The references are run through the judge by the judge's tests and by `--self-check`.
 
+### `chat.rs`
+**What it does:** Writes conversations for the in-house corpus, so the model learns to be talked to (drop 66). A turn is plain text:
+
+```text
+<|user|>
+Write a function that returns the sum of a and b.
+<|assistant|>
+Sure.
+...
+```
+
+About 12 percent of the conversations are small talk (greetings, who and what the model is, thanks, goodbyes) and the rest ask for a function the training families make, in six wordings, with the answer in a `rust` fence and sometimes a follow-up (what it does, an example, thanks). `synth` writes them as `chat/NNNNNN.md` and adds them to `train.txt`, `--chat-percent` of `--mb` (default 20, 0 for none).
+
+**Decisions:**
+- **Plain markers, not special tokens.** The eight special tokens stay as approved; `<|user|>` occurs in no other file of the corpus, and the tokenizer learns it like any frequent string.
+- **`.md`.** The data tools treat it as prose: long lines are kept and nothing is rearranged for fill-in-the-middle.
+- **Before the held-out files,** so that none of them repeats what a conversation asks for.
+- **Several exchanges of small talk in a file,** because the shard builder drops a file that is an exact copy of another.
+
+**Tests:** 5 unit tests in the module, 2 in `synth.rs` (the share of the bytes with the training files unchanged, training families only, no held-out repeat) and the integration test of `--chat-percent`.
+
 ### `requests.rs`
 **What it does:** The request suite: twenty-four functions, each asked for in seven phrasings, as 168 tasks named `function/style`. The first 96 keep the function's name (`add/plain`, `add/doc`, `add/ask`, `add/example`, then the next function); the other 72 call it `solve` (`add/neutral`, `add/neutral-ask`, `add/blind`, then the next function). The functions are the twelve basic tasks of `tasks.rs` and twelve more: `distance`, `is_positive`, `triple`, `count_vowels`, `first_char`, `shout`, `has_digit`, `largest`, `double_all`, `count_positive`, `is_leap_year` and `repeat_text`. The phrasings are `plain` (the comment line of the basic tasks), `doc` (the same words as a `///` doc comment), `ask` (`// Write a function that returns the sum of a and b.`) `example` (the comment, then `// For example, add(2, 3) returns 5.`), and `neutral`, `neutral-ask` and `blind` as in the overview, with the calls in the test renamed as well. `Suite` names the list a run uses (`tasks`, the default, or `requests`), `requests()` makes the 96 tasks once, `by_style` counts the samples of a run for each phrasing, and `render_styles_text`, `render_styles_markdown` and `styles_value` show that table as text, Markdown and JSON. `guarded()` lists the tasks whose reference bodies the training corpus must not contain.
 

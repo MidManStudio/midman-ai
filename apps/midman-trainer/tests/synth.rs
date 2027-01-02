@@ -124,13 +124,29 @@ fn a_small_run_writes_three_sets_with_lists_and_reports_what_it_checked() {
         files += n;
         assert!(n > 0 && count(s, "bytes") >= least && count(s, "functions") >= n, "{name}: {s:?}");
         let list = d.join(format!("{name}.txt"));
-        assert_eq!(files_of(&list).len() as i64, n);
+        // The list of training files holds the conversations too, after the files of code.
+        let chats = if name == "train" { count(&report, "chats") } else { 0 };
+        assert_eq!(files_of(&list).len() as i64, n + chats);
         let first = std::fs::read_to_string(
             std::fs::read_to_string(&list).unwrap().lines().next().unwrap(),
         )
         .unwrap();
         assert!(first.starts_with("// ") || first.starts_with("/// "), "{first}");
     }
+    assert_eq!(count(&report, "chat_percent"), 20);
+    assert!(count(&report, "chats") > 0 && count(&report, "chat_bytes") >= 8_000);
+    let listed = std::fs::read_to_string(d.join("train.txt")).unwrap();
+    let talks: Vec<&str> = listed.lines().filter(|p| p.ends_with(".md")).collect();
+    assert_eq!(talks.len() as i64, count(&report, "chats"));
+    let bytes: usize = talks
+        .iter()
+        .map(|p| {
+            let text = std::fs::read_to_string(p).unwrap();
+            assert!(text.starts_with("<|user|>\n") && text.contains("<|assistant|>\n"), "{text}");
+            text.len()
+        })
+        .sum();
+    assert_eq!(bytes as i64, count(&report, "chat_bytes"));
     let verified = report.get("verified").unwrap();
     assert_eq!(count(verified, "percent"), 100);
     assert_eq!(count(verified, "checked"), files);
@@ -381,4 +397,20 @@ fn the_real_binary_makes_the_corpus() {
             && d.join("held-out.txt").exists()
     );
     let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn conversations_can_be_turned_off_and_their_share_is_checked() {
+    let d = dir("nochat");
+    let (code, out, err) = synth(&d, &["--mb", "0.02", "--held-mb", "0.01", "--chat-percent", "0"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("chat: 0 conversations, 0.00 MB (--chat-percent 0)"), "{out}");
+    assert!(!d.join("chat").exists());
+    assert!(std::fs::read_to_string(d.join("train.txt"))
+        .unwrap()
+        .lines()
+        .all(|p| p.ends_with(".rs")));
+    let (code, _, err) = synth(&d, &["--chat-percent", "101"]);
+    assert_eq!(code, 2);
+    assert!(err.contains("--chat-percent is 101, not from 0 to 100"), "{err}");
 }

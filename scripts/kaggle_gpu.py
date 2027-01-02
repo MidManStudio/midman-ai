@@ -94,7 +94,7 @@ RUN_MORE_WHOLE = ("--warmup", "--save-every", "--eval-every", "--eval-batches", 
 # The most cards a run is spread over (`MAX_DEVICES` of `parallel.rs`; a test keeps the two equal).
 MAX_DEVICES = 8
 RUN_MORE_NUMBER = ("--min-lr", "--weight-decay", "--clip")
-PRESETS = ("smoke", "tiny", "mini", "small", "base", "medium", "large")
+PRESETS = ("smoke", "tiny", "mini", "small", "plus", "base", "medium", "large")
 
 # The states `kaggle kernels status` reports in which the kernel is done.
 FINISHED = ("COMPLETE", "ERROR", "CANCEL_ACKNOWLEDGED", "CANCEL_REQUESTED")

@@ -25,6 +25,9 @@ pub enum Preset {
     Mini,
     /// About 23M parameters.
     Small,
+    /// About 50M parameters (34M at a vocabulary of 4096): what one long session on two T4s can
+    /// train well.
+    Plus,
     /// About 110M parameters.
     Base,
     /// About 316M parameters, with grouped-query attention.
@@ -35,11 +38,12 @@ pub enum Preset {
 
 impl Preset {
     /// Every preset, smallest first.
-    pub const ALL: [Preset; 7] = [
+    pub const ALL: [Preset; 8] = [
         Preset::Smoke,
         Preset::Tiny,
         Preset::Mini,
         Preset::Small,
+        Preset::Plus,
         Preset::Base,
         Preset::Medium,
         Preset::Large,
@@ -52,6 +56,7 @@ impl Preset {
             Preset::Tiny => "tiny",
             Preset::Mini => "mini",
             Preset::Small => "small",
+            Preset::Plus => "plus",
             Preset::Base => "base",
             Preset::Medium => "medium",
             Preset::Large => "large",
@@ -63,7 +68,7 @@ impl Preset {
         match self {
             Preset::Smoke => 256,
             Preset::Tiny | Preset::Mini => 4_096,
-            Preset::Small | Preset::Base | Preset::Medium | Preset::Large => 32_000,
+            Preset::Small | Preset::Plus | Preset::Base | Preset::Medium | Preset::Large => 32_000,
         }
     }
 
@@ -75,6 +80,7 @@ impl Preset {
             Preset::Tiny => (128, 4, 4, 4, 344, 256),
             Preset::Mini => (192, 6, 6, 6, 512, 256),
             Preset::Small => (384, 6, 6, 6, 1024, 512),
+            Preset::Plus => (576, 8, 9, 9, 1536, 512),
             Preset::Base => (768, 12, 12, 12, 2048, 1024),
             Preset::Medium => (1024, 24, 16, 8, 2816, 2048),
             Preset::Large => (2048, 20, 16, 8, 5632, 2048),
@@ -135,11 +141,12 @@ mod tests {
     #[test]
     fn parameter_counts_match_an_independent_calculation() {
         // Totals computed separately in Python from the same formula.
-        let expected: [(Preset, u64); 7] = [
+        let expected: [(Preset, u64); 8] = [
             (Preset::Smoke, 117_056),
             (Preset::Tiny, 1_315_968),
             (Preset::Mini, 3_443_136),
             (Preset::Small, 22_909_824),
+            (Preset::Plus, 50_292_288),
             (Preset::Base, 109_529_856),
             (Preset::Medium, 315_933_696),
             (Preset::Large, 1_009_338_368),

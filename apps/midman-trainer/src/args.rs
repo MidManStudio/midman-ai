@@ -71,6 +71,7 @@ impl Command {
                 "seed",
                 "verify-percent",
                 "request-percent",
+                "chat-percent",
                 "max-failure-percent",
                 "rustc",
                 "timeout",
@@ -104,6 +105,8 @@ pub struct Flags {
     pub held_mb: Option<f64>,
     pub verify_percent: Option<u32>,
     pub request_percent: Option<u32>,
+    /// `--chat-percent`.
+    pub chat_percent: Option<u32>,
     pub max_failure_percent: Option<f64>,
 }
 
@@ -217,7 +220,7 @@ pub fn parse(args: &[String]) -> Result<Parsed, TrainerError> {
             "preset" => {
                 flags.preset = Some(value.parse().map_err(|_| {
                     TrainerError::usage(format!(
-                        "`{value}` is not a preset (smoke, tiny, mini, small, base, medium, large)"
+                        "`{value}` is not a preset (smoke, tiny, mini, small, plus, base, medium, large)"
                     ))
                 })?);
             }
@@ -252,6 +255,7 @@ pub fn parse(args: &[String]) -> Result<Parsed, TrainerError> {
             "held-mb" => flags.held_mb = Some(number(name, &value)?),
             "verify-percent" => flags.verify_percent = Some(number(name, &value)?),
             "request-percent" => flags.request_percent = Some(number(name, &value)?),
+            "chat-percent" => flags.chat_percent = Some(number(name, &value)?),
             "max-failure-percent" => flags.max_failure_percent = Some(number(name, &value)?),
             _ => unreachable!("every allowed flag is handled"),
         }

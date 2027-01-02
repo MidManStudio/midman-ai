@@ -13,6 +13,7 @@
 //! [`run`] takes the streams as arguments so the whole command line can be tested in-process.
 
 mod args;
+pub mod chat;
 mod commands;
 mod error;
 pub mod eval;

@@ -31,6 +31,7 @@ what `fetch` takes. That keeps one copy of the policy, in `midman-data`.
 import argparse
 import html.parser
 import datetime
+import gzip
 import hashlib
 import json
 import os
@@ -1480,6 +1481,130 @@ def read_skip_paths(text):
 RESERVE_SPEC = re.compile(r"^(code|docs):([a-z]+)=([0-9]+(?:\.[0-9]+)?)$")
 
 
+# Human conversations: OpenAssistant's OASST1 "ready" trees (Apache-2.0, written and ranked by
+# volunteers), one file pinned by its hash. See docs/ci-and-workflows.md.
+CHAT = "chat"
+OASST_URL = "https://huggingface.co/datasets/OpenAssistant/oasst1/resolve/main/2023-04-12_oasst_ready.trees.jsonl.gz"
+OASST_SHA256 = "2a9a8fd343e9b28e04a895a669d3253f82d93e9c174d440199ae19d5fafbdff7"
+OASST_ID = "openassistant/oasst1"
+CHAT_MESSAGE_CHARS = 1500
+CHAT_CHARS = 2500
+CHAT_TURNS = 3
+# A message with one of these labels above the value is left out.
+CHAT_BAD_LABELS = ("spam", "pii", "not_appropriate", "hate_speech", "sexual_content")
+CHAT_BAD_ABOVE = 0.3
+
+
+def chat_label(message, name):
+    """The value of a label of a message (0 if it has none), in either way the dataset writes them."""
+    labels = message.get("labels") or {}
+    if isinstance(labels.get("name"), list):
+        return dict(zip(labels["name"], labels.get("value") or [])).get(name) or 0
+    entry = labels.get(name)
+    return (entry.get("value") if isinstance(entry, dict) else entry) or 0
+
+
+def chat_text(message):
+    """The text of a message that may be learned from, or None.
+
+    English, written by a person (not `synthetic`), not deleted or refused in review, without a
+    bad label, not too long, and without the turn markers' own opening.
+    """
+    if message.get("lang") != "en" or message.get("deleted") or message.get("synthetic"):
+        return None
+    if message.get("review_result") is False:
+        return None
+    if any(chat_label(message, name) > CHAT_BAD_ABOVE for name in CHAT_BAD_LABELS):
+        return None
+    text = (message.get("text") or "").replace("\r\n", "\n").strip()
+    if not text or len(text) > CHAT_MESSAGE_CHARS or "<|" in text:
+        return None
+    # Text marked English that is mostly not ASCII is usually another language.
+    if sum(ord(c) > 127 for c in text) > len(text) // 10:
+        return None
+    return text
+
+
+def best_reply(message):
+    """The usable reply ranked first (a reply with no rank comes after those with one), with its
+    text, or None."""
+    replies = sorted(message.get("replies") or [], key=lambda r: (r.get("rank") is None, r.get("rank") or 0))
+    for reply in replies:
+        text = chat_text(reply)
+        if text is not None:
+            return reply, text
+    return None
+
+
+def chat_document(tree):
+    """One conversation of a tree in the turn format, or None: the prompt and the best answers,
+    for up to CHAT_TURNS exchanges and CHAT_CHARS characters."""
+    asked = tree.get("prompt") or {}
+    question = chat_text(asked)
+    out, length, turns = "", 0, 0
+    while question is not None and turns < CHAT_TURNS:
+        found = best_reply(asked)
+        if found is None:
+            break
+        reply, answer = found
+        if length + len(question) + len(answer) > CHAT_CHARS:
+            break
+        out += "<|user|>\n" + question + "\n<|assistant|>\n" + answer + "\n"
+        length += len(question) + len(answer)
+        turns += 1
+        # The next question is the first follow-up that has an answer.
+        question = None
+        for follow in reply.get("replies") or []:
+            text = chat_text(follow)
+            if text is not None and best_reply(follow) is not None:
+                asked, question = follow, text
+                break
+    return out or None
+
+
+def fetch_checked(url, sha256, path):
+    """Downloads `url` to `path` unless it is there with the right hash, and checks the hash."""
+    def hash_of(name):
+        digest = hashlib.sha256()
+        with open(name, "rb") as handle:
+            for block in iter(lambda: handle.read(1 << 20), b""):
+                digest.update(block)
+        return digest.hexdigest()
+
+    if os.path.isfile(path) and hash_of(path) == sha256:
+        return
+    part = path + ".part"
+    request = urllib.request.Request(url, headers={"User-Agent": "midman-ai-ingest"})
+    with urllib.request.urlopen(request, timeout=120) as response, open(part, "wb") as out:
+        shutil.copyfileobj(response, out)
+    found = hash_of(part)
+    if found != sha256:
+        os.remove(part)
+        raise IngestError("the download of " + url + " has SHA-256 " + found + ", not " + sha256)
+    os.replace(part, path)
+
+
+def conversation_files(dest):
+    """Writes each conversation of the pinned dataset as a file of `dest`/_oasst and returns
+    `(id, path, size)` for each, the id being the dataset's and the tree's."""
+    root = os.path.join(dest, "_oasst")
+    os.makedirs(root, exist_ok=True)
+    archive = os.path.join(root, "ready.trees.jsonl.gz")
+    fetch_checked(OASST_URL, OASST_SHA256, archive)
+    made = []
+    with gzip.open(archive, "rt", encoding="utf-8") as handle:
+        for number, line in enumerate(handle):
+            document = chat_document(json.loads(line))
+            if document is None:
+                continue
+            # .md: prose to the quality filter and never rearranged for fill-in-the-middle.
+            path = os.path.join(root, "%06d.md" % number)
+            with open(path, "w", encoding="utf-8", newline="\n") as out:
+                out.write(document)
+            made.append((OASST_ID + ":%06d" % number, path, len(document.encode("utf-8"))))
+    return made
+
+
 def parse_reserve(specs, groups=()):
     """The `--reserve KIND:NAME=PERCENT` options as `{kind: {name: percent}}`.
 
@@ -1499,7 +1624,7 @@ def parse_reserve(specs, groups=()):
                 "a category, a number)"
             )
         kind, category, text = found.groups()
-        if category not in CATEGORY_FILES and category not in groups:
+        if category not in CATEGORY_FILES and category not in groups and (kind, category) != ("docs", CHAT):
             raise IngestError("--reserve `" + spec + "`: no category or group `" + category + "`")
         percent = float(text)
         if percent > 100:
@@ -1600,6 +1725,17 @@ def cmd_files(args):
                 continue
         for kind in kinds:
             by_kind[kind].extend(rows[kind])
+    # Conversations are fetched only when a share of the documentation is asked for them. Each is
+    # its own source, so the limit on a source does not apply and some are held out.
+    if "docs" in kinds and CHAT in reserves.get("docs", {}):
+        try:
+            conversations = conversation_files(args.dest)
+        except (IngestError, OSError, ValueError) as err:
+            conversations = []
+            sys.stderr.write("files: NO human conversations: %s\n" % err)
+        for ident, path, size in conversations:
+            line = "\t".join([CHAT, "docs", ident, path]) + "\n"
+            by_kind["docs"].append((ident, ident, size, (CHAT, line, size, ident)))
     counts = {}
     sizes = {}
     wanted_reserve = {}

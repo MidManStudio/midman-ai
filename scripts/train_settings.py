@@ -31,7 +31,7 @@ import ingest
 INPUTS = chain.INPUTS
 
 # The presets of `midman-model-config`; a test compares this with `configs/models/`.
-PRESETS = ("smoke", "tiny", "mini", "small", "base", "medium", "large")
+PRESETS = ("smoke", "tiny", "mini", "small", "plus", "base", "medium", "large")
 
 # Inputs that are whole numbers, with the lowest and the highest value allowed (None: no limit).
 WHOLE = {

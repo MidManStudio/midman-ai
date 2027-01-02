@@ -1027,10 +1027,10 @@ class PrepareTrainTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder, redirect_stdout(io.StringIO()):
             args = ["prepare-train", "--dir", folder, "--username", "u", "--repo", "r", "--ref", "f", "--preset", "tiny", "--steps", "1", "--batch", "1", "--seq", "1", "--minutes", "1", "--max-lr", "1"]
             self.assertEqual(kaggle_gpu.main(args), 0)
-        for preset in ("smoke", "tiny", "mini", "small", "base", "medium", "large"):
+        for preset in ("smoke", "tiny", "mini", "small", "plus", "base", "medium", "large"):
             with tempfile.TemporaryDirectory() as folder, redirect_stdout(io.StringIO()):
                 self.assertEqual(kaggle_gpu.main(self.arguments(folder, "--preset", preset)), 0, preset)
-        self.assertEqual(kaggle_gpu.PRESETS, ("smoke", "tiny", "mini", "small", "base", "medium", "large"))
+        self.assertEqual(kaggle_gpu.PRESETS, ("smoke", "tiny", "mini", "small", "plus", "base", "medium", "large"))
         for number in ("1e-5", ".05", "5.", "2E+3", "0.003"):
             self.prepare("--max-lr", number)
 
